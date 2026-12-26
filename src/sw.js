@@ -6,7 +6,7 @@
  * and cross-origin requests. Never caches API responses or E2EE blobs.
  */
 
-const CACHE_NAME = "campfire-shell-v0.8.0";
+const CACHE_NAME = "campfire-shell-v0.9.0";
 export const APP_SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -23,6 +23,7 @@ export const APP_SHELL_ASSETS = [
   "/src/livekit_adapter.js",
   "/src/avatar_crop.js",
   "/src/toys.js",
+  "/src/campsite.js",
 ];
 
 const APP_SHELL_SET = new Set(APP_SHELL_ASSETS);

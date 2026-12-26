@@ -1,5 +1,5 @@
 /**
- * Same-origin REST client matching Campfire server protocol v0.10 (Phase 8 Federation).
+ * Same-origin REST client matching Campfire server protocol v0.11 (Phase 9 Discovery Graph & Nexus).
  * Never logs or appends auth tokens to URLs / query strings.
  * Enforces strict origin token isolation so home Bearer tokens/cookies are NEVER
  * sent to peered servers during discovery or guest passport exchange.
@@ -251,6 +251,63 @@ export class CampfireApiClient {
     return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/guest/leave`, {
       method: "POST",
       body: {},
+    });
+  }
+
+  // --- Phase 9 "The Campsite" Discovery Graph & Nexus Directory ---
+  getServerCard() {
+    return this.request("/api/v1/federation/card", { auth: false });
+  }
+
+  getFederationDirectory() {
+    return this.request("/api/v1/federation/directory");
+  }
+
+  fetchNexusDirectory(
+    relayUrl,
+    { q = "", tag = "", theme = "", minOpenSeats = "", limit = "", offset = "" } = {},
+  ) {
+    const safeBase = enforceSecurePeerUrl(relayUrl, { label: "Nexus relay URL" });
+    const parsed = new URL(safeBase);
+    if (parsed.username || parsed.password || parsed.hash) {
+      throw new ApiError("Nexus relay URL must not contain credentials or fragments.", {
+        code: "invalid_peer_url",
+      });
+    }
+    const params = new URLSearchParams();
+    if (q !== undefined && q !== null && String(q).trim() !== "") {
+      params.set("q", String(q).trim());
+    }
+    if (tag !== undefined && tag !== null && String(tag).trim() !== "") {
+      params.set("tag", String(tag).trim().toLowerCase());
+    }
+    if (theme !== undefined && theme !== null && String(theme).trim() !== "") {
+      params.set("theme", String(theme).trim().toLowerCase());
+    }
+    if (
+      minOpenSeats !== undefined &&
+      minOpenSeats !== null &&
+      String(minOpenSeats).trim() !== ""
+    ) {
+      const n = Number.parseInt(String(minOpenSeats), 10);
+      if (Number.isFinite(n) && n > 0) params.set("min_open_seats", String(n));
+    }
+    if (limit !== undefined && limit !== null && String(limit).trim() !== "") {
+      const n = Number.parseInt(String(limit), 10);
+      if (Number.isFinite(n) && n > 0) params.set("limit", String(n));
+    }
+    if (offset !== undefined && offset !== null && String(offset).trim() !== "") {
+      const n = Number.parseInt(String(offset), 10);
+      if (Number.isFinite(n) && n >= 0) params.set("offset", String(n));
+    }
+    const qs = params.toString();
+    const path = qs ? `/api/v1/nexus/directory?${qs}` : "/api/v1/nexus/directory";
+    return this.request(path, {
+      auth: false,
+      accessToken: null,
+      baseUrl: safeBase,
+      credentials: "omit",
+      headers: { Accept: "application/json" },
     });
   }
 

@@ -11,6 +11,13 @@
 import { ApiError, CampfireApiClient, constantTimeEqual, enforceSecurePeerUrl } from "./api.js";
 import { cropAvatarToCircularData } from "./avatar_crop.js";
 import { EncryptedCache } from "./cache.js";
+import {
+  buildMutualEdges,
+  filterDirectoryCards,
+  renderConstellationCanvas,
+  summarizeCardRooms,
+  validateAndVerifyServerCardEnvelope,
+} from "./campsite.js";
 import { computeSafetyFingerprint, generateAesKeyBytes, getPqStatus, isPqAvailable, PQC_SUITE_VERSION } from "./crypto.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
 import { renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
@@ -489,11 +496,26 @@ export class CampfireApp {
       guestMinEpochByChannel: {},
       channelMembersByChannel: {},
       friendHandleInput: "",
-      modal: null, // null | "themes" | "verify" | "profile" | "new_group" | "group_members" | "ai_agents"
+      modal: null, // null | "themes" | "verify" | "profile" | "new_group" | "group_members" | "ai_agents" | "campsite"
       verifyFingerprint: "",
       themeImportError: "",
       demoMode: false,
+      campsiteSource: "neighborhood", // "neighborhood" | "nexus"
+      campsiteView: "map", // "map" | "list"
+      campsiteRelayUrl: "",
+      campsiteQuery: "",
+      campsiteTag: "",
+      campsiteTheme: "",
+      campsiteMinOpenSeats: "",
+      campsiteCards: [],
+      campsiteEdges: [],
+      campsiteSelectedDomain: "",
+      campsiteLoading: false,
+      campsiteError: "",
+      campsiteTotal: 0,
     };
+    this._campsiteCanvas = null;
+    this._lastCampsiteNodes = [];
 
     this.registerServiceWorker();
     this.render();
@@ -1177,6 +1199,512 @@ export class CampfireApp {
       this.setNotice("danger", formatFederationError(err, "Unable to enter federated channel."));
       return null;
     }
+  }
+
+  async openCampsiteModal() {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "Return home to explore The Campsite discovery directory.");
+      return;
+    }
+    this.state.modal = "campsite";
+    this.render();
+    if (this.state.campsiteCards.length === 0 && !this.state.campsiteLoading && !this.state.demoMode) {
+      await this.refreshCampsiteDirectory();
+    }
+  }
+
+  async refreshCampsiteDirectory({ verifierFn = null } = {}) {
+    this.state.campsiteLoading = true;
+    this.state.campsiteError = "";
+    this.render();
+    try {
+      const source = this.state.campsiteSource;
+      const rawEntries = [];
+      let total = 0;
+
+      if (source === "nexus") {
+        const relayUrl = String(this.state.campsiteRelayUrl || "").trim();
+        if (!relayUrl) {
+          throw new ApiError("Enter an https:// Nexus relay URL first.", {
+            code: "invalid_peer_url",
+          });
+        }
+        const payload = await this.api.fetchNexusDirectory(relayUrl, {
+          q: this.state.campsiteQuery,
+          tag: this.state.campsiteTag,
+          theme: this.state.campsiteTheme,
+          minOpenSeats: this.state.campsiteMinOpenSeats,
+        });
+        const list = Array.isArray(payload?.cards) ? payload.cards : [];
+        for (const item of list) {
+          rawEntries.push({ envelope: item, hopDistance: 2, isLocal: false });
+        }
+        total = Number.isFinite(Number(payload?.total)) ? Number(payload.total) : list.length;
+      } else {
+        const payload = await this.api.getFederationDirectory();
+        if (payload?.local_card) {
+          rawEntries.push({ envelope: payload.local_card, hopDistance: 0, isLocal: true });
+        }
+        const list = Array.isArray(payload?.cards) ? payload.cards : [];
+        for (const item of list) {
+          rawEntries.push({
+            envelope: item,
+            hopDistance: Number(item?.hop_distance) === 2 ? 2 : 1,
+            isLocal: false,
+          });
+        }
+        total = rawEntries.length;
+      }
+
+      const verifiedCards = [];
+      const seenDomains = new Set();
+      let rejectedCount = 0;
+      for (const raw of rawEntries) {
+        const res = await validateAndVerifyServerCardEnvelope(raw.envelope, { verifierFn });
+        if (!res.ok) {
+          rejectedCount += 1;
+          continue;
+        }
+        if (seenDomains.has(res.domain)) continue;
+        seenDomains.add(res.domain);
+        verifiedCards.push({
+          card: res.card,
+          signature: res.signature,
+          domain: res.domain,
+          hop_distance: raw.hopDistance,
+          isLocal: raw.isLocal,
+          signatureVerified: res.signatureVerified,
+        });
+      }
+
+      this.state.campsiteCards = verifiedCards;
+      this.state.campsiteEdges = buildMutualEdges(verifiedCards);
+      this.state.campsiteTotal = total || verifiedCards.length;
+      if (
+        !this.state.campsiteSelectedDomain ||
+        !seenDomains.has(this.state.campsiteSelectedDomain)
+      ) {
+        this.state.campsiteSelectedDomain = verifiedCards[0]?.domain || "";
+      }
+      if (verifiedCards.length === 0 && rejectedCount > 0) {
+        this.state.campsiteError = `${rejectedCount} server card(s) failed verification and were hidden.`;
+      }
+    } catch (err) {
+      this.state.campsiteCards = [];
+      this.state.campsiteEdges = [];
+      this.state.campsiteSelectedDomain = "";
+      this.state.campsiteTotal = 0;
+      this.state.campsiteError =
+        err?.message || "Failed to load Campfire discovery directory.";
+    } finally {
+      this.state.campsiteLoading = false;
+      this.render();
+    }
+  }
+
+  async visitCampsiteCard(entry) {
+    if (!entry?.card) return false;
+    const card = entry.card;
+    const domain = String(card.domain || "").trim().toLowerCase();
+    const existing = this.state.federationPeers.find(
+      (p) => String(p.rawDomain || p.domain || "").trim().toLowerCase() === domain,
+    );
+    const peer = existing || {
+      domain,
+      base_url: card.api_base_url,
+      community_name: card.community_name,
+      fingerprint_sha384: card.server_sig_fingerprint_sha384,
+      status: "peered",
+    };
+    const ok = await this.visitPortal(peer);
+    if (ok && this.state.modal === "campsite") {
+      this.state.modal = null;
+      this.render();
+    }
+    return ok;
+  }
+
+  _drawCampsiteCanvas() {
+    if (this.state.modal !== "campsite" || this.state.campsiteView !== "map") {
+      this._lastCampsiteNodes = [];
+      return;
+    }
+    const canvas = this._campsiteCanvas;
+    if (!canvas) return;
+    const filtered = filterDirectoryCards(this.state.campsiteCards, {
+      query: this.state.campsiteQuery,
+      tag: this.state.campsiteTag,
+      theme: this.state.campsiteTheme,
+      minOpenSeats: this.state.campsiteMinOpenSeats,
+    });
+    const rendered = renderConstellationCanvas(
+      canvas,
+      filtered,
+      this.state.campsiteEdges,
+      this.state.campsiteSelectedDomain,
+    );
+    this._lastCampsiteNodes = rendered.nodes || [];
+  }
+
+  renderCampsiteModal(close) {
+    const filtered = filterDirectoryCards(this.state.campsiteCards, {
+      query: this.state.campsiteQuery,
+      tag: this.state.campsiteTag,
+      theme: this.state.campsiteTheme,
+      minOpenSeats: this.state.campsiteMinOpenSeats,
+    });
+    const selectedEntry =
+      filtered.find((e) => e.domain === this.state.campsiteSelectedDomain) || filtered[0] || null;
+    if (selectedEntry && selectedEntry.domain !== this.state.campsiteSelectedDomain) {
+      this.state.campsiteSelectedDomain = selectedEntry.domain;
+    }
+
+    const applyFilters = () => {
+      this.render();
+    };
+    const handleFilterKey = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        applyFilters();
+      }
+    };
+    const relayInput = el("input", {
+      type: "url",
+      placeholder: "https://nexus.campfire.example",
+      value: this.state.campsiteRelayUrl,
+      "aria-label": "Nexus relay URL",
+      onInput: (e) => {
+        this.state.campsiteRelayUrl = e.target.value;
+      },
+      onKeyDown: (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void this.refreshCampsiteDirectory();
+        }
+      },
+    });
+    const queryInput = el("input", {
+      type: "search",
+      placeholder: "Search communities or rooms...",
+      value: this.state.campsiteQuery,
+      "aria-label": "Search communities",
+      onInput: (e) => {
+        this.state.campsiteQuery = e.target.value;
+      },
+      onChange: applyFilters,
+      onKeyDown: handleFilterKey,
+    });
+    const tagInput = el("input", {
+      type: "text",
+      placeholder: "tag (e.g. cozy)",
+      value: this.state.campsiteTag,
+      "aria-label": "Filter by tag",
+      onInput: (e) => {
+        this.state.campsiteTag = e.target.value;
+      },
+      onChange: applyFilters,
+      onKeyDown: handleFilterKey,
+    });
+    const themeInput = el("input", {
+      type: "text",
+      placeholder: "theme (e.g. forest)",
+      value: this.state.campsiteTheme,
+      "aria-label": "Filter by theme",
+      onInput: (e) => {
+        this.state.campsiteTheme = e.target.value;
+      },
+      onChange: applyFilters,
+      onKeyDown: handleFilterKey,
+    });
+    const seatsInput = el("input", {
+      type: "number",
+      min: "0",
+      max: "16",
+      placeholder: "min seats",
+      value: this.state.campsiteMinOpenSeats,
+      "aria-label": "Minimum open seats",
+      onInput: (e) => {
+        this.state.campsiteMinOpenSeats = e.target.value;
+      },
+      onChange: applyFilters,
+      onKeyDown: handleFilterKey,
+    });
+
+    const isMap = this.state.campsiteView === "map";
+    let mainArea;
+    if (this.state.campsiteLoading) {
+      this._campsiteCanvas = null;
+      mainArea = el("div", { className: "campsite-empty muted" }, ["Loading verified server cards..."]);
+    } else if (filtered.length === 0) {
+      this._campsiteCanvas = null;
+      mainArea = el("div", { className: "campsite-empty muted" }, [
+        this.state.campsiteCards.length === 0
+          ? "No listed communities loaded yet. Click Load to query the selected source."
+          : "No communities match the active filters.",
+      ]);
+    } else if (isMap) {
+      const canvas = el("canvas", {
+        className: "campsite-canvas",
+        width: "640",
+        height: "300",
+        role: "img",
+        "aria-label": "2D Campsite Constellation Map",
+        onClick: (e) => {
+          const rect = canvas.getBoundingClientRect?.();
+          if (!rect || rect.width <= 0 || rect.height <= 0) return;
+          const x = ((e.clientX - rect.left) / rect.width) * Number(canvas.width || 640);
+          const y = ((e.clientY - rect.top) / rect.height) * Number(canvas.height || 300);
+          let hit = null;
+          let bestDist = Infinity;
+          for (const node of this._lastCampsiteNodes || []) {
+            const dx = x - node.x;
+            const dy = y - node.y;
+            const d = Math.hypot(dx, dy);
+            if (d <= node.radius + 10 && d < bestDist) {
+              bestDist = d;
+              hit = node;
+            }
+          }
+          if (hit) {
+            this.state.campsiteSelectedDomain = hit.domain;
+            this.render();
+          }
+        },
+      });
+      this._campsiteCanvas = canvas;
+      mainArea = el("div", { className: "campsite-map-wrap" }, [canvas]);
+    } else {
+      this._campsiteCanvas = null;
+      mainArea = el(
+        "div",
+        { className: "campsite-list" },
+        filtered.map((entry) => {
+          const c = entry.card;
+          const stats = summarizeCardRooms(c);
+          const safeDomain = sanitizePeerDomain(c.domain) || "unknown";
+          const safeName = sanitizeRemoteDisplay(c.community_name || safeDomain, 120);
+          const safeDesc = sanitizeRemoteDisplay(c.description || "", 200);
+          const active = selectedEntry && entry.domain === selectedEntry.domain;
+          const hopLabel = entry.isLocal ? "Home" : `Hop ${entry.hop_distance || 1}`;
+          return el(
+            "button",
+            {
+              type: "button",
+              className: active ? "campsite-list-item active" : "campsite-list-item",
+              onClick: () => {
+                this.state.campsiteSelectedDomain = entry.domain;
+                this.render();
+              },
+            },
+            [
+              el("div", { className: "campsite-list-head" }, [
+                el("span", { className: "campsite-list-name" }, [safeName]),
+                el("span", { className: "badge" }, [hopLabel]),
+                el("span", { className: stats.openSeats > 0 ? "badge live" : "badge" }, [
+                  `${stats.totalOccupants}/${stats.totalCapacity} seated`,
+                ]),
+              ]),
+              el("div", { className: "muted campsite-list-domain" }, [safeDomain]),
+              safeDesc ? el("div", { className: "campsite-list-desc" }, [safeDesc]) : null,
+            ],
+          );
+        }),
+      );
+    }
+
+    let previewPanel = null;
+    if (selectedEntry) {
+      const c = selectedEntry.card;
+      const safeDomain = sanitizePeerDomain(c.domain) || "unknown";
+      const safeName = sanitizeRemoteDisplay(c.community_name || safeDomain, 120);
+      const safeDesc = sanitizeRemoteDisplay(c.description || "No description provided.", 500);
+      const safeTags = Array.isArray(c.tags)
+        ? c.tags.slice(0, 12).map((t) => sanitizeRemoteDisplay(t, 24)).filter(Boolean)
+        : [];
+      const safeRooms = Array.isArray(c.listed_rooms) ? c.listed_rooms.slice(0, 32) : [];
+      const rawLink = typeof c.public_link === "string" ? sanitizeUrl(c.public_link) : null;
+      const safePublicLink = rawLink && rawLink.startsWith("https://") ? rawLink : null;
+      const hopLabel = selectedEntry.isLocal ? "Home Server" : `Hop ${selectedEntry.hop_distance || 1}`;
+      const isPeeredLocal = this.state.federationPeers.some(
+        (p) =>
+          p.status === "peered" &&
+          String(p.rawDomain || p.domain || "").trim().toLowerCase() === selectedEntry.domain,
+      );
+
+      previewPanel = el("div", { className: "campsite-preview" }, [
+        el("div", { className: "campsite-preview-head" }, [
+          el("div", {}, [
+            el("h3", { className: "campsite-preview-title" }, [safeName]),
+            el("div", { className: "muted" }, [safeDomain]),
+          ]),
+          el("div", { className: "row-inline" }, [
+            el("span", { className: "badge" }, [hopLabel]),
+            el("span", { className: "badge" }, [c.require_invite ? "Invite Only" : "Open"]),
+            isPeeredLocal ? el("span", { className: "badge live" }, ["Peered"]) : null,
+          ]),
+        ]),
+        el("div", { className: "campsite-preview-desc" }, [safeDesc]),
+        safeTags.length > 0
+          ? el(
+              "div",
+              { className: "row-inline" },
+              safeTags.map((t) => el("span", { className: "badge" }, [`#${t}`])),
+            )
+          : null,
+        safePublicLink
+          ? el("div", {}, [
+              el(
+                "a",
+                { href: safePublicLink, target: "_blank", rel: "noopener noreferrer" },
+                [safePublicLink],
+              ),
+            ])
+          : null,
+        el("div", { className: "section-label" }, [
+          `Listed Public Rooms (${safeRooms.length})`,
+        ]),
+        safeRooms.length > 0
+          ? el(
+              "div",
+              { className: "campsite-rooms" },
+              safeRooms.map((r) => {
+                const occ = Math.max(0, Number(r?.occupant_count) || 0);
+                const maxOcc = Math.max(0, Number(r?.max_occupants) || 0);
+                const roomName = sanitizeRemoteDisplay(r?.name || "room", 100);
+                const roomType = sanitizeRemoteDisplay(r?.type || "campfire", 24);
+                const roomTheme = r?.theme_tag ? sanitizeRemoteDisplay(r.theme_tag, 40) : "";
+                return el("div", { className: "campsite-room-row" }, [
+                  el("span", { className: "campsite-room-name" }, [
+                    `# ${roomName}`,
+                  ]),
+                  el("span", { className: "row-inline" }, [
+                    roomTheme ? el("span", { className: "badge" }, [roomTheme]) : null,
+                    el("span", { className: "badge" }, [roomType]),
+                    el("span", { className: occ > 0 ? "badge live" : "badge" }, [
+                      `${occ}/${maxOcc}`,
+                    ]),
+                  ]),
+                ]);
+              }),
+            )
+          : el("div", { className: "muted" }, ["No public rooms listed."]),
+        el("div", { className: "row-inline" }, [
+          !selectedEntry.isLocal
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "primary",
+                  onClick: () => {
+                    void this.visitCampsiteCard(selectedEntry);
+                  },
+                },
+                ["Visit via Portal"],
+              )
+            : null,
+          el("button", { type: "button", onClick: close }, ["Close"]),
+        ]),
+      ]);
+    }
+
+    return [
+      el("div", { className: "campsite-toolbar" }, [
+        el("div", { className: "row-inline" }, [
+          el(
+            "button",
+            {
+              type: "button",
+              className: this.state.campsiteSource === "neighborhood" ? "primary" : "",
+              onClick: () => {
+                this.state.campsiteSource = "neighborhood";
+                void this.refreshCampsiteDirectory();
+              },
+            },
+            ["Neighborhood (1–2 hops)"],
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: this.state.campsiteSource === "nexus" ? "primary" : "",
+              onClick: () => {
+                this.state.campsiteSource = "nexus";
+                this.render();
+              },
+            },
+            ["Nexus / Campsite Relay"],
+          ),
+        ]),
+        el("div", { className: "row-inline" }, [
+          el(
+            "button",
+            {
+              type: "button",
+              className: isMap ? "primary" : "",
+              onClick: () => {
+                this.state.campsiteView = "map";
+                this.render();
+              },
+            },
+            ["2D Constellation Map"],
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: !isMap ? "primary" : "",
+              onClick: () => {
+                this.state.campsiteView = "list";
+                this.render();
+              },
+            },
+            ["Searchable List"],
+          ),
+        ]),
+      ]),
+      this.state.campsiteSource === "nexus"
+        ? el("div", { className: "campsite-relay-row" }, [
+            relayInput,
+            el(
+              "button",
+              {
+                type: "button",
+                className: "primary",
+                onClick: () => {
+                  void this.refreshCampsiteDirectory();
+                },
+              },
+              ["Load"],
+            ),
+          ])
+        : el("div", { className: "row-inline" }, [
+            el(
+              "button",
+              {
+                type: "button",
+                onClick: () => {
+                  void this.refreshCampsiteDirectory();
+                },
+              },
+              ["Refresh Neighborhood"],
+            ),
+            el("span", { className: "muted" }, [
+              `${filtered.length} shown · ${this.state.campsiteEdges.length} mutual portals`,
+            ]),
+          ]),
+      el("div", { className: "campsite-filters" }, [
+        queryInput,
+        tagInput,
+        themeInput,
+        seatsInput,
+        el("button", { type: "button", onClick: applyFilters }, ["Filter"]),
+      ]),
+      this.state.campsiteError
+        ? el("div", { className: "banner danger" }, [this.state.campsiteError])
+        : null,
+      mainArea,
+      previewPanel,
+    ];
   }
 
   async visitPortal(peerInput) {
@@ -2876,7 +3404,8 @@ export class CampfireApp {
       (this.state.modal === "profile" ||
         this.state.modal === "new_group" ||
         this.state.modal === "group_members" ||
-        this.state.modal === "ai_agents")
+        this.state.modal === "ai_agents" ||
+        this.state.modal === "campsite")
     ) {
       return null;
     }
@@ -2889,6 +3418,7 @@ export class CampfireApp {
 
     let body;
     let title = "";
+    let cardClass = "modal-card";
     if (this.state.modal === "verify") {
       title = "Safety Fingerprint";
       body = [
@@ -3158,6 +3688,10 @@ export class CampfireApp {
           el("button", { type: "button", onClick: close }, ["Close"]),
         ]),
       ];
+    } else if (this.state.modal === "campsite") {
+      title = "Explore Campsite";
+      cardClass = "modal-card modal-card-wide";
+      body = this.renderCampsiteModal(close);
     } else if (this.state.modal === "themes") {
       title = "Theme Settings (13-Token Parity)";
       const allCustomIds = Object.keys(this.themeState.customThemes).sort();
@@ -3231,7 +3765,7 @@ export class CampfireApp {
     }
 
     return el("div", { className: "modal-backdrop", onClick: (e) => e.target === e.currentTarget && close() }, [
-      el("div", { className: "modal-card", role: "dialog", "aria-modal": "true" }, [
+      el("div", { className: cardClass, role: "dialog", "aria-modal": "true" }, [
         el("div", { className: "modal-header" }, [
           el("h2", {}, [title]),
           el("button", { className: "ghost", onClick: close }, ["✕"]),
@@ -3332,6 +3866,20 @@ export class CampfireApp {
               },
               ["Toys"],
             ),
+            !this.state.guestMode
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "ghost",
+                    "aria-label": "Explore Campsite",
+                    onClick: () => {
+                      void this.openCampsiteModal();
+                    },
+                  },
+                  ["Explore"],
+                )
+              : null,
             el("button", { className: "ghost", onClick: () => this.openVerifyModal() }, ["Verify"]),
             el(
               "button",
@@ -3380,6 +3928,7 @@ export class CampfireApp {
     );
     const modal = this.renderModal();
     if (modal) this.root.appendChild(modal);
+    this._drawCampsiteCanvas();
   }
 }
 
