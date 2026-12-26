@@ -7,22 +7,35 @@ import { fileURLToPath } from "node:url";
 import { CampfireApiClient } from "../src/api.js";
 import { CampfireApp } from "../src/app.js";
 import {
+  ALLOWED_TOY_IDS,
   applyToyEvent,
   buildAddTurnEvent,
   buildAdvanceTurnEvent,
   buildClearTurnEvent,
   buildTimerEvent,
   computeTimerRemainingMs,
+  createDiceRollEvent,
   createInitialToysState,
+  createTimerEvent,
+  createTurnEvent,
   DICE_HISTORY_CAP,
   formatTimerMs,
   MAX_DICE_COUNT,
+  MAX_DICE_MODIFIER,
   MAX_DICE_SIDES,
+  MAX_TURN_SCORE,
+  MIN_DICE_MODIFIER,
+  MIN_TURN_SCORE,
   rollDice,
   TIMER_MAX_MS,
   TIMER_MIN_MS,
   TURN_TRACKER_CAP,
   validateToyEvent,
+  WHITEBOARD_COLOR_SLOTS,
+  WHITEBOARD_MAX_POINTS,
+  WHITEBOARD_MAX_STROKES,
+  WHITEBOARD_MAX_WIDTH,
+  WHITEBOARD_MIN_WIDTH,
 } from "../src/toys.js";
 import { CampfireWsClient, PHASE6_WS_EVENTS } from "../src/ws.js";
 
@@ -107,11 +120,16 @@ function createMinimalDomEnv() {
   return { root, findText, restore };
 }
 
-test("toys.js validates toy_event strictly and rejects invalid toy_id and out-of-bounds payloads", () => {
-  // Invalid toy_id values
-  for (const badToy of ["", "evil_plugin", "whiteboard", "__proto__", "constructor", null, 123]) {
-    const res = validateToyEvent({ v: 1, kind: "toy_event", toy: badToy });
-    assert.equal(res.ok, false, `Should reject toy_id=${String(badToy)}`);
+test("toys.js validates canonical nested and flat fallback toy_event payloads strictly", () => {
+  assert.deepEqual(ALLOWED_TOY_IDS, ["dice_tray", "turn_tracker", "whiteboard", "timer"]);
+
+  // Invalid toy_id values (both nested and flat)
+  for (const badToy of ["", "evil_plugin", "__proto__", "constructor", null, 123]) {
+    assert.equal(validateToyEvent({ v: 1, kind: "toy_event", toy: badToy }).ok, false);
+    assert.equal(
+      validateToyEvent({ v: 1, kind: "toy_event", toy: { toy_id: badToy, action: "clear", data: {} } }).ok,
+      false,
+    );
   }
 
   // Missing or wrong kind / version / non-object
@@ -120,10 +138,57 @@ test("toys.js validates toy_event strictly and rejects invalid toy_id and out-of
   assert.equal(validateToyEvent({ v: 1, kind: "text", toy: "dice_tray", results: [1] }).ok, false);
   assert.equal(validateToyEvent({ v: 2, kind: "toy_event", toy: "dice_tray", results: [1] }).ok, false);
 
-  // Dice bounds: reject >100 dice, 0 dice, >1000 sides, <2 sides, result out of range, bad total
+  // Nested canonical dice_tray (Godot/SDK format)
+  const nestedDice = validateToyEvent({
+    v: 1,
+    kind: "toy_event",
+    body: "Rolled 2d6+3 = 13",
+    toy: {
+      toy_id: "dice_tray",
+      action: "roll",
+      data: { roll_id: "r-1", notation: "2d6+3", count: 2, sides: 6, results: [4, 6], modifier: 3, total: 13 },
+    },
+  });
+  assert.equal(nestedDice.ok, true);
+  assert.equal(nestedDice.event.kind, "toy_event");
+  assert.equal(nestedDice.event.body, "Rolled 2d6+3 = 13");
+  assert.equal(nestedDice.event.toy.toy_id, "dice_tray");
+  assert.equal(nestedDice.event.toy.action, "roll");
+  assert.equal(nestedDice.event.toy.data.total, 13);
+
+  // Flat fallback dice_tray decodes to canonical nested format
+  const flatDice = validateToyEvent({
+    v: 1,
+    kind: "toy_event",
+    toy: "dice_tray",
+    notation: "2d6+3",
+    results: [4, 6],
+    modifier: 3,
+    total: 13,
+  });
+  assert.equal(flatDice.ok, true);
+  assert.equal(flatDice.event.toy.toy_id, "dice_tray");
+  assert.equal(flatDice.event.toy.action, "roll");
+  assert.equal(flatDice.event.toy.data.total, 13);
+
+  // Dice clear action
+  assert.equal(
+    validateToyEvent({ v: 1, kind: "toy_event", toy: { toy_id: "dice_tray", action: "clear", data: {} } }).ok,
+    true,
+  );
+  assert.equal(
+    validateToyEvent({ v: 1, kind: "toy_event", toy: { toy_id: "dice_tray", action: "hack", data: {} } }).ok,
+    false,
+  );
+
+  // Dice bounds: reject >100 dice, 0 dice, >1000 sides, <2 sides, result out of range, modifier outside -999..999, bad total
   const tooManyDice = Array(MAX_DICE_COUNT + 1).fill(1);
   assert.equal(
-    validateToyEvent({ v: 1, kind: "toy_event", toy: "dice_tray", count: 101, sides: 6, results: tooManyDice }).ok,
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "dice_tray", action: "roll", data: { count: 101, sides: 6, results: tooManyDice } },
+    }).ok,
     false,
   );
   assert.equal(
@@ -146,11 +211,15 @@ test("toys.js validates toy_event strictly and rejects invalid toy_id and out-of
     validateToyEvent({
       v: 1,
       kind: "toy_event",
-      toy: "dice_tray",
-      sides: 6,
-      results: [2, 3],
-      modifier: 1,
-      total: 99,
+      toy: { toy_id: "dice_tray", action: "roll", data: { sides: 6, results: [2], modifier: MAX_DICE_MODIFIER + 1 } },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "dice_tray", action: "roll", data: { sides: 6, results: [2], modifier: MIN_DICE_MODIFIER - 1 } },
     }).ok,
     false,
   );
@@ -159,15 +228,15 @@ test("toys.js validates toy_event strictly and rejects invalid toy_id and out-of
       v: 1,
       kind: "toy_event",
       toy: "dice_tray",
-      notation: "2d6+3",
-      results: [4, 6],
-      modifier: 3,
-      total: 13,
+      sides: 6,
+      results: [2, 3],
+      modifier: 1,
+      total: 99,
     }).ok,
-    true,
+    false,
   );
 
-  // Turn tracker bounds: reject >32 turns, duplicate IDs, bad action
+  // Turn tracker bounds: reject >32 turns, duplicate IDs, bad action, score outside -99..999
   const tooManyTurns = Array.from({ length: TURN_TRACKER_CAP + 1 }, (_, i) => ({
     id: `t-${i}`,
     label: `P${i}`,
@@ -194,14 +263,34 @@ test("toys.js validates toy_event strictly and rejects invalid toy_id and out-of
     validateToyEvent({ v: 1, kind: "toy_event", toy: "turn_tracker", action: "exec" }).ok,
     false,
   );
+  assert.equal(
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "turn_tracker", action: "add", data: { entry_id: "x", name: "Low", initiative: MIN_TURN_SCORE - 1 } },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "turn_tracker", action: "add", data: { entry_id: "x", name: "High", initiative: MAX_TURN_SCORE + 1 } },
+    }).ok,
+    false,
+  );
 
-  // Timer bounds: reject <10s, >180m, remaining > duration, invalid ends_at
+  // Timer bounds: reject <10s, >180m, remaining > duration, removed "resume" action, invalid ends_at
   assert.equal(
     validateToyEvent({ v: 1, kind: "toy_event", toy: "timer", action: "start", duration_ms: TIMER_MIN_MS - 1 }).ok,
     false,
   );
   assert.equal(
     validateToyEvent({ v: 1, kind: "toy_event", toy: "timer", action: "start", duration_ms: TIMER_MAX_MS + 1 }).ok,
+    false,
+  );
+  assert.equal(
+    validateToyEvent({ v: 1, kind: "toy_event", toy: "timer", action: "resume", duration_ms: 60_000 }).ok,
     false,
   );
   assert.equal(
@@ -226,31 +315,52 @@ test("toys.js validates toy_event strictly and rejects invalid toy_id and out-of
     }).ok,
     false,
   );
-  assert.equal(
-    validateToyEvent({
-      v: 1,
-      kind: "toy_event",
-      toy: "timer",
+  // Defensive ISO ends_at accepted and normalized to ends_at_ms
+  const isoTimer = validateToyEvent({
+    v: 1,
+    kind: "toy_event",
+    toy: {
+      toy_id: "timer",
       action: "start",
-      duration_ms: 60_000,
-      ends_at_ms: 1_760_000_000_000,
-    }).ok,
-    true,
-  );
+      data: { duration_ms: 60_000, remaining_ms: 60_000, ends_at: "2026-01-01T00:01:00.000Z" },
+    },
+  });
+  assert.equal(isoTimer.ok, true);
+  assert.equal(isoTimer.event.toy.data.ends_at_ms, Date.parse("2026-01-01T00:01:00.000Z"));
+
+  // Flat fallback timer with ends_at_ms
+  const flatTimer = validateToyEvent({
+    v: 1,
+    kind: "toy_event",
+    toy: "timer",
+    action: "start",
+    duration_ms: 60_000,
+    ends_at_ms: 1_760_000_000_000,
+  });
+  assert.equal(flatTimer.ok, true);
+  assert.equal(flatTimer.event.toy.data.ends_at_ms, 1_760_000_000_000);
 });
 
-test("dice_tray uses CSPRNG bounds and caps history at 50", () => {
+test("dice_tray emits canonical nested events, uses CSPRNG bounds, enforces -999..999 modifier, and caps history at 50", () => {
   assert.throws(() => rollDice({ count: 0, sides: 6 }), RangeError);
   assert.throws(() => rollDice({ count: 101, sides: 6 }), RangeError);
   assert.throws(() => rollDice({ count: 1, sides: 1 }), RangeError);
   assert.throws(() => rollDice({ count: 1, sides: 1001 }), RangeError);
+  assert.throws(() => rollDice({ count: 1, sides: 6, modifier: 1000 }), RangeError);
+  assert.throws(() => rollDice({ count: 1, sides: 6, modifier: -1000 }), RangeError);
+  assert.equal(createDiceRollEvent, rollDice);
 
   let state = createInitialToysState();
   for (let i = 0; i < DICE_HISTORY_CAP + 12; i += 1) {
     const ev = rollDice({ count: 2, sides: 20, modifier: 3, rollId: `roll-${i}`, nowMs: 1000 + i });
-    assert.equal(ev.results.length, 2);
-    assert.equal(ev.notation, "2d20+3");
-    for (const r of ev.results) {
+    assert.equal(ev.v, 1);
+    assert.equal(ev.kind, "toy_event");
+    assert.equal(typeof ev.body, "string");
+    assert.equal(ev.toy.toy_id, "dice_tray");
+    assert.equal(ev.toy.action, "roll");
+    assert.equal(ev.toy.data.results.length, 2);
+    assert.equal(ev.toy.data.notation, "2d20+3");
+    for (const r of ev.toy.data.results) {
       assert.equal(r >= 1 && r <= 20, true);
     }
     const next = applyToyEvent(state, ev, 1000 + i);
@@ -258,15 +368,47 @@ test("dice_tray uses CSPRNG bounds and caps history at 50", () => {
     state = next.state;
   }
   assert.equal(state.diceHistory.length, DICE_HISTORY_CAP);
-  assert.equal(state.diceHistory[0].roll_id, "roll-12");
-  assert.equal(state.diceHistory[DICE_HISTORY_CAP - 1].roll_id, `roll-${DICE_HISTORY_CAP + 11}`);
+  assert.equal(state.diceHistory[0].toy.data.roll_id, "roll-12");
+  assert.equal(state.diceHistory[DICE_HISTORY_CAP - 1].toy.data.roll_id, `roll-${DICE_HISTORY_CAP + 11}`);
+
+  // Clear action empties dice history
+  const cleared = applyToyEvent(state, {
+    v: 1,
+    kind: "toy_event",
+    toy: { toy_id: "dice_tray", action: "clear", data: {} },
+  });
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.state.diceHistory.length, 0);
 });
 
-test("turn_tracker sorts desc, advances/wraps rounds, respects cap 32, and clears", () => {
+test("turn_tracker supports add/remove/sort_desc/next/start/advance/reset/clear, Godot aliases, and cap 32", () => {
   let state = createInitialToysState();
-  state = applyToyEvent(state, buildAddTurnEvent(state.turnTracker, { id: "a", label: "Alice", score: 12 })).state;
-  state = applyToyEvent(state, buildAddTurnEvent(state.turnTracker, { id: "b", label: "Bob", score: 19 })).state;
-  state = applyToyEvent(state, buildAddTurnEvent(state.turnTracker, { id: "c", label: "Cara", score: 7 })).state;
+
+  // Canonical nested builders emit { v, kind, body, toy: { toy_id, action, data } }
+  const addA = buildAddTurnEvent(state.turnTracker, { id: "a", label: "Alice", score: 12 });
+  assert.equal(addA.toy.toy_id, "turn_tracker");
+  assert.equal(typeof addA.body, "string");
+  state = applyToyEvent(state, addA).state;
+
+  // Godot-style nested `add` with aliases entry_id / name / initiative
+  state = applyToyEvent(state, {
+    v: 1,
+    kind: "toy_event",
+    toy: {
+      toy_id: "turn_tracker",
+      action: "add",
+      data: { entry_id: "b", name: "Bob", initiative: 19 },
+    },
+  }).state;
+  state = applyToyEvent(state, {
+    v: 1,
+    kind: "toy_event",
+    toy: {
+      toy_id: "turn_tracker",
+      action: "add",
+      data: { entry_id: "c", name: "Cara", initiative: 7 },
+    },
+  }).state;
 
   assert.deepEqual(
     state.turnTracker.entries.map((e) => e.label),
@@ -275,20 +417,61 @@ test("turn_tracker sorts desc, advances/wraps rounds, respects cap 32, and clear
   assert.equal(state.turnTracker.activeIndex, 0);
   assert.equal(state.turnTracker.round, 1);
 
+  // sort_desc resets activeIndex to 0 and keeps descending order
+  state = applyToyEvent(state, createTurnEvent({ action: "sort_desc" })).state;
+  assert.deepEqual(
+    state.turnTracker.entries.map((e) => e.id),
+    ["b", "a", "c"],
+  );
+
+  // next / advance wrap rounds
   state = applyToyEvent(state, buildAdvanceTurnEvent(state.turnTracker)).state;
   assert.equal(state.turnTracker.activeIndex, 1);
   assert.equal(state.turnTracker.round, 1);
 
-  state = applyToyEvent(state, buildAdvanceTurnEvent(state.turnTracker)).state;
-  state = applyToyEvent(state, buildAdvanceTurnEvent(state.turnTracker)).state;
+  state = applyToyEvent(state, createTurnEvent({ action: "advance" })).state;
+  assert.equal(state.turnTracker.activeIndex, 2);
+  state = applyToyEvent(state, createTurnEvent({ action: "next" })).state;
   assert.equal(state.turnTracker.activeIndex, 0);
   assert.equal(state.turnTracker.round, 2);
 
-  state = applyToyEvent(state, buildClearTurnEvent(state.turnTracker)).state;
+  // start sets explicit order/round/activeIndex
+  state = applyToyEvent(
+    state,
+    createTurnEvent({
+      action: "start",
+      order: [
+        { id: "x", label: "Xena", score: 22 },
+        { id: "y", label: "Yuri", score: -5 },
+      ],
+      activeIndex: 1,
+      round: 3,
+    }),
+  ).state;
+  assert.equal(state.turnTracker.entries.length, 2);
+  assert.equal(state.turnTracker.activeIndex, 1);
+  assert.equal(state.turnTracker.round, 3);
+
+  // remove deletes target entry and clamps activeIndex
+  state = applyToyEvent(state, {
+    v: 1,
+    kind: "toy_event",
+    toy: { toy_id: "turn_tracker", action: "remove", data: { entry_id: "y" } },
+  }).state;
+  assert.deepEqual(state.turnTracker.entries.map((e) => e.id), ["x"]);
+  assert.equal(state.turnTracker.activeIndex, 0);
+
+  // reset clears entries and resets round
+  state = applyToyEvent(state, createTurnEvent({ action: "reset" })).state;
   assert.equal(state.turnTracker.entries.length, 0);
   assert.equal(state.turnTracker.round, 1);
 
-  // Fill to cap and ensure 33rd throws
+  // clear builder
+  state = applyToyEvent(state, buildAddTurnEvent(state.turnTracker, { id: "z", label: "Zed", score: 10 })).state;
+  state = applyToyEvent(state, buildClearTurnEvent(state.turnTracker)).state;
+  assert.equal(state.turnTracker.entries.length, 0);
+
+  // Fill to cap and ensure 33rd throws / rejects
   let fullTracker = createInitialToysState().turnTracker;
   for (let i = 0; i < TURN_TRACKER_CAP; i += 1) {
     fullTracker = applyToyEvent(
@@ -298,16 +481,153 @@ test("turn_tracker sorts desc, advances/wraps rounds, respects cap 32, and clear
   }
   assert.equal(fullTracker.entries.length, TURN_TRACKER_CAP);
   assert.throws(() => buildAddTurnEvent(fullTracker, { id: "over", label: "Overflow", score: 1 }), RangeError);
+  assert.equal(
+    applyToyEvent(
+      { ...createInitialToysState(), turnTracker: fullTracker },
+      { v: 1, kind: "toy_event", toy: { toy_id: "turn_tracker", action: "add", data: { entry_id: "over", name: "Overflow", initiative: 1 } } },
+    ).ok,
+    false,
+  );
 });
 
-test("timer enforces 10s..180m and supports start/pause/resume/reset using UTC ends_at_ms", () => {
+test("whiteboard validates bounds (stroke|undo|clear, [0..1] coords, <=128 pts, <=200 strokes, width 1..10, color_slot allowlist)", () => {
+  for (const slot of WHITEBOARD_COLOR_SLOTS) {
+    const res = validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: {
+        toy_id: "whiteboard",
+        action: "stroke",
+        data: { stroke_id: `s-${slot}`, color_slot: slot, width: WHITEBOARD_MIN_WIDTH, points: [[0, 0], [1, 1]] },
+      },
+    });
+    assert.equal(res.ok, true, `Should accept color_slot=${slot}`);
+  }
+
+  // Reject invalid color_slot (including hex colors), action, width, point count, and out-of-range/non-finite coords
+  assert.equal(
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "whiteboard", action: "stroke", data: { color_slot: "crimson", width: 2, points: [[0, 0], [0.5, 0.5]] } },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "whiteboard", action: "stroke", data: { color_slot: "#" + "ff0000", width: 2, points: [[0, 0], [0.5, 0.5]] } },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "whiteboard", action: "erase", data: { stroke_id: "s-1" } },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "whiteboard", action: "stroke", data: { width: WHITEBOARD_MAX_WIDTH + 1, points: [[0, 0], [1, 1]] } },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "whiteboard", action: "stroke", data: { width: 0, points: [[0, 0], [1, 1]] } },
+    }).ok,
+    false,
+  );
+  const tooManyPts = Array.from({ length: WHITEBOARD_MAX_POINTS + 1 }, (_, i) => [i / (WHITEBOARD_MAX_POINTS + 1), 0.5]);
+  assert.equal(
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "whiteboard", action: "stroke", data: { width: 3, points: tooManyPts } },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateToyEvent({
+      v: 1,
+      kind: "toy_event",
+      toy: { toy_id: "whiteboard", action: "stroke", data: { width: 3, points: [[0.5, 0.5]] } },
+    }).ok,
+    false,
+  );
+  for (const badPt of [[-0.01, 0.5], [1.01, 0.5], [0.5, Number.NaN], [Number.POSITIVE_INFINITY, 0.2], [0.5]]) {
+    assert.equal(
+      validateToyEvent({
+        v: 1,
+        kind: "toy_event",
+        toy: { toy_id: "whiteboard", action: "stroke", data: { width: 2, points: [[0, 0], badPt] } },
+      }).ok,
+      false,
+    );
+  }
+
+  // Reducer caps at 200 strokes, supports undo (pop & by stroke_id), and clear
+  let state = createInitialToysState();
+  for (let i = 0; i < WHITEBOARD_MAX_STROKES + 5; i += 1) {
+    const res = applyToyEvent(state, {
+      v: 1,
+      kind: "toy_event",
+      toy: {
+        toy_id: "whiteboard",
+        action: "stroke",
+        data: { stroke_id: `st-${i}`, color_slot: "accent", width: 2, points: [[0.1, 0.1], [0.9, 0.9]] },
+      },
+    });
+    assert.equal(res.ok, true);
+    state = res.state;
+  }
+  assert.equal(state.whiteboard.strokes.length, WHITEBOARD_MAX_STROKES);
+  assert.equal(state.whiteboard.strokes[0].stroke_id, "st-5");
+
+  // Undo last
+  state = applyToyEvent(state, {
+    v: 1,
+    kind: "toy_event",
+    toy: { toy_id: "whiteboard", action: "undo", data: {} },
+  }).state;
+  assert.equal(state.whiteboard.strokes.length, WHITEBOARD_MAX_STROKES - 1);
+
+  // Undo specific stroke_id
+  state = applyToyEvent(state, {
+    v: 1,
+    kind: "toy_event",
+    toy: { toy_id: "whiteboard", action: "undo", data: { stroke_id: "st-5" } },
+  }).state;
+  assert.equal(state.whiteboard.strokes.some((s) => s.stroke_id === "st-5"), false);
+
+  // Clear
+  state = applyToyEvent(state, {
+    v: 1,
+    kind: "toy_event",
+    toy: { toy_id: "whiteboard", action: "clear", data: {} },
+  }).state;
+  assert.equal(state.whiteboard.strokes.length, 0);
+});
+
+test("timer enforces 10s..180m and supports canonical start/pause/reset using UTC ends_at_ms", () => {
+  assert.equal(createTimerEvent, buildTimerEvent);
   assert.throws(() => buildTimerEvent({ action: "start", durationMs: 9_999 }), RangeError);
   assert.throws(() => buildTimerEvent({ action: "start", durationMs: TIMER_MAX_MS + 1 }), RangeError);
+  assert.throws(() => buildTimerEvent({ action: "resume", durationMs: 60_000 }), Error);
 
   const t0 = 1_760_000_000_000;
   let state = createInitialToysState();
   const startEv = buildTimerEvent({ action: "start", durationMs: 120_000, nowMs: t0 });
-  assert.equal(startEv.ends_at_ms, t0 + 120_000);
+  assert.equal(startEv.toy.toy_id, "timer");
+  assert.equal(startEv.toy.action, "start");
+  assert.equal(startEv.toy.data.ends_at_ms, t0 + 120_000);
   state = applyToyEvent(state, startEv, t0).state;
   assert.equal(state.timer.status, "running");
   assert.equal(computeTimerRemainingMs(state.timer, t0 + 30_000), 90_000);
@@ -320,7 +640,8 @@ test("timer enforces 10s..180m and supports start/pause/resume/reset using UTC e
   assert.equal(state.timer.endsAtMs, null);
   assert.equal(state.timer.remainingMs, 90_000);
 
-  const resumeEv = buildTimerEvent({ action: "resume", durationMs: 120_000, remainingMs: 90_000, nowMs: t0 + 50_000 });
+  // Resume is expressed via canonical action: "start" with remainingMs
+  const resumeEv = buildTimerEvent({ action: "start", durationMs: 120_000, remainingMs: 90_000, nowMs: t0 + 50_000 });
   state = applyToyEvent(state, resumeEv, t0 + 50_000).state;
   assert.equal(state.timer.status, "running");
   assert.equal(state.timer.endsAtMs, t0 + 140_000);

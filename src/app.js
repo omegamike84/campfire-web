@@ -1561,7 +1561,7 @@ export class CampfireApp {
                     type: "button",
                     onClick: () => {
                       const ev = buildTimerEvent({
-                        action: "resume",
+                        action: "start",
                         durationMs: timer.durationMs,
                         remainingMs: timer.remainingMs,
                         nowMs: Date.now(),
