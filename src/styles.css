@@ -155,6 +155,21 @@ code {
   color: var(--cf-success);
 }
 
+.banner.guest {
+  background: var(--cf-bg-elevated);
+  border-bottom: 2px solid var(--cf-accent);
+  color: var(--cf-text-primary);
+  flex-wrap: wrap;
+}
+
+.guest-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
 /* Auth Screen */
 .auth-screen {
   flex: 1;
@@ -414,6 +429,76 @@ button.badge.ai-agent {
 button.badge.ai-agent:hover:not(:disabled) {
   background: var(--cf-bg-surface);
   border-color: var(--cf-accent);
+}
+
+.badge.visitor {
+  border-color: var(--cf-accent);
+  color: var(--cf-accent);
+  background: var(--cf-bg-elevated);
+}
+
+.portal-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.15rem;
+  padding: 0.45rem 0.55rem;
+  background: transparent;
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+}
+
+.portal-item:hover:not(:disabled) {
+  background: var(--cf-bg-elevated);
+  border-color: var(--cf-accent);
+}
+
+.portal-item-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 0.4rem;
+  font-weight: 600;
+  font-size: 0.9em;
+}
+
+.portal-item-domain {
+  font-size: 0.78em;
+  color: var(--cf-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.friend-add-form {
+  display: flex;
+  gap: 0.35rem;
+  padding: 0.25rem 0.1rem 0.45rem;
+}
+
+.friend-add-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.35rem 0.5rem;
+  font-size: 0.86em;
+}
+
+.member-item-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.member-handle {
+  font-size: 0.76em;
+  color: var(--cf-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ai-agent-list {

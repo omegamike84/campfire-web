@@ -13,7 +13,7 @@ import { cropAvatarToCircularData } from "./avatar_crop.js";
 import { EncryptedCache } from "./cache.js";
 import { computeSafetyFingerprint, generateAesKeyBytes, getPqStatus, isPqAvailable, PQC_SUITE_VERSION } from "./crypto.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
-import { renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
+import { escapeHtml, renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
 import {
   applyThemeToDocument,
   CUSTOM_PREFIX,
@@ -49,12 +49,113 @@ import {
   TURN_TRACKER_CAP,
   validateToyEvent,
 } from "./toys.js";
-import { CampfireWsClient, extractWsPayload } from "./ws.js";
+import { buildPeerWsUrl, CampfireWsClient, extractWsPayload } from "./ws.js";
 
 const MIN_GROUP_DM_PICK = 2;
 const MAX_GROUP_DM_PICK = 15;
 const MAX_AI_MEMORY_EVENTS = 20;
 const MAX_AI_MEMORY_JSON_CHARS = 16384;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+
+export const FEDERATION_ERROR_MESSAGES = Object.freeze({
+  friend_acceptance_required:
+    "Friend request must be accepted before exchanging federated DMs with this user.",
+  peer_not_trusted:
+    "That server is not a trusted peer under your server's federation policy.",
+  federated_group_dms_not_supported:
+    "Federated group DMs are not supported in V1. Use a 1:1 DM for remote friends.",
+  guest_stream_broadcast_forbidden:
+    "Visiting guests are not permitted to start screen broadcasts on this server.",
+  federation_disabled:
+    "Federation is currently disabled on this server.",
+  peer_suspended:
+    "Connection to that federated server has been suspended.",
+});
+
+export function formatFederationError(err, fallback = "Federation request failed.") {
+  if (!err) return fallback;
+  const code = typeof err === "string" ? err : err.code || err.detail || err.message || "";
+  if (typeof code === "string" && Object.hasOwn(FEDERATION_ERROR_MESSAGES, code)) {
+    return FEDERATION_ERROR_MESSAGES[code];
+  }
+  const msg = typeof err === "string" ? err : err.message;
+  if (typeof msg === "string" && Object.hasOwn(FEDERATION_ERROR_MESSAGES, msg)) {
+    return FEDERATION_ERROR_MESSAGES[msg];
+  }
+  return msg || fallback;
+}
+
+export function sanitizePeerDomain(raw) {
+  const cleaned = String(raw ?? "")
+    .replace(CONTROL_CHARS_RE, "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "")
+    .slice(0, 255);
+  if (!cleaned) return "";
+  return escapeHtml(cleaned);
+}
+
+export function sanitizeRemoteDisplay(raw, maxLen = 64) {
+  const cleaned = String(raw ?? "")
+    .replace(CONTROL_CHARS_RE, "")
+    .trim()
+    .slice(0, maxLen);
+  if (!cleaned) return "";
+  return escapeHtml(cleaned);
+}
+
+export function extractHandleDomain(handle) {
+  const s = String(handle ?? "").trim().toLowerCase();
+  const idx = s.lastIndexOf("@");
+  if (idx <= 0 || idx === s.length - 1) return "";
+  return sanitizePeerDomain(s.slice(idx + 1));
+}
+
+export function formatCanonicalHandle(username, homeDomain = "") {
+  const rawUser = String(username ?? "").replace(CONTROL_CHARS_RE, "").trim().toLowerCase();
+  if (!rawUser) return "";
+  if (rawUser.includes("@")) {
+    const at = rawUser.lastIndexOf("@");
+    const u = escapeHtml(rawUser.slice(0, at));
+    const d = sanitizePeerDomain(rawUser.slice(at + 1));
+    return d ? `${u}@${d}` : u;
+  }
+  const d = sanitizePeerDomain(homeDomain);
+  return d ? `${escapeHtml(rawUser)}@${d}` : escapeHtml(rawUser);
+}
+
+export function isRemoteHandle(handle, localHomeDomain = "") {
+  const domain = extractHandleDomain(handle);
+  if (!domain) return false;
+  const local = sanitizePeerDomain(localHomeDomain);
+  if (!local) return true;
+  return domain !== local;
+}
+
+export function formatVisitorBadge(homeDomain) {
+  const domain = sanitizePeerDomain(homeDomain) || "remote";
+  return `[Visitor · ${domain}]`;
+}
+
+export function normalizeFederationPeer(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const domain = sanitizePeerDomain(raw.domain);
+  if (!domain) return null;
+  const rawBaseUrl = typeof raw.base_url === "string" && raw.base_url.trim() ? sanitizeUrl(raw.base_url.trim()) : null;
+  return {
+    domain,
+    rawDomain: String(raw.domain ?? "").replace(CONTROL_CHARS_RE, "").trim().toLowerCase().replace(/\.+$/, ""),
+    base_url: rawBaseUrl,
+    community_name: sanitizeRemoteDisplay(raw.community_name || domain, 80) || domain,
+    fingerprint_sha384: String(raw.fingerprint_sha384 ?? "").replace(CONTROL_CHARS_RE, "").trim().toLowerCase(),
+    status: raw.status === "suspended" ? "suspended" : "peered",
+    allow_campfires: Boolean(raw.allow_campfires),
+    allow_text_channels: Boolean(raw.allow_text_channels),
+    allow_stream_broadcast: Boolean(raw.allow_stream_broadcast),
+    max_concurrent_guests: Number(raw.max_concurrent_guests ?? 0),
+  };
+}
 
 export const AI_AGENT_BOUNDARY_TOOLTIP =
   "Text-channel CEK only — zero voice, video, or 3D access.";
@@ -332,7 +433,13 @@ export class CampfireApp {
         this.state.wsStatus = status;
         this.render();
       },
+      onClose: (event) => {
+        if (event?.code === 4403) {
+          this.handleGuestEvicted(event?.reason || "forbidden");
+        }
+      },
     });
+    this._homeSession = null;
     this.livekit = new LiveKitAdapter({
       onState: (lkState) => {
         this.state.call = lkState;
@@ -376,6 +483,16 @@ export class CampfireApp {
       aiMemoryStatus: {},
       aiMemoryLoading: {},
       aiMemoryEvents: [],
+      homeDomain: "",
+      federationEnabled: false,
+      dmFederationPolicy: "peered_only",
+      federationPeers: [],
+      guestMode: false,
+      guestPeer: null,
+      guestEnteredChannelIds: [],
+      guestMinEpochByChannel: {},
+      channelMembersByChannel: {},
+      friendHandleInput: "",
       modal: null, // null | "themes" | "verify" | "profile" | "new_group" | "group_members" | "ai_agents"
       verifyFingerprint: "",
       themeImportError: "",
@@ -495,7 +612,80 @@ export class CampfireApp {
       );
       this.render();
     } else if (frame.type === "cek_rotation_required") {
-      this.setNotice("warning", `Key rotation required for channel ${payload.channel_id ?? "unknown"} (epoch + 1).`);
+      const reason = typeof payload.reason === "string" && payload.reason.trim() ? payload.reason.trim() : "";
+      const reasonSuffix = reason ? ` — ${reason.replaceAll("_", " ")}` : "";
+      this.setNotice(
+        "warning",
+        `Key rotation required for channel ${payload.channel_id ?? "unknown"} (epoch + 1${reasonSuffix}).`,
+      );
+    } else if (frame.type === "guest_entered") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      const userId = payload.user_id ? String(payload.user_id) : "";
+      const homeDomain = sanitizePeerDomain(payload.home_domain || extractHandleDomain(payload.handle)) || "remote";
+      const displayName = sanitizeRemoteDisplay(payload.display_name || payload.handle || "guest", 64) || "guest";
+      const handle = formatCanonicalHandle(payload.handle || displayName, homeDomain);
+      if (chId && userId) {
+        const list = Array.isArray(this.state.channelMembersByChannel[chId])
+          ? this.state.channelMembersByChannel[chId]
+          : [];
+        const entry = {
+          id: userId,
+          username: displayName,
+          display_name: displayName,
+          handle,
+          home_domain: homeDomain,
+          is_remote: true,
+          is_guest: true,
+          min_epoch: Number(payload.min_epoch ?? 0),
+        };
+        const idx = list.findIndex((m) => String(m.id) === userId);
+        const nextList = idx >= 0 ? list.map((m, i) => (i === idx ? entry : m)) : [...list, entry];
+        this.state.channelMembersByChannel = {
+          ...this.state.channelMembersByChannel,
+          [chId]: nextList,
+        };
+      }
+      this.setNotice("success", `${displayName} ${formatVisitorBadge(homeDomain)} joined.`);
+    } else if (frame.type === "guest_left") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      const userId = payload.user_id ? String(payload.user_id) : "";
+      const homeDomain = sanitizePeerDomain(payload.home_domain || extractHandleDomain(payload.handle)) || "remote";
+      const displayName = sanitizeRemoteDisplay(payload.display_name || payload.handle || "guest", 64) || "guest";
+      if (chId && userId && Array.isArray(this.state.channelMembersByChannel[chId])) {
+        this.state.channelMembersByChannel = {
+          ...this.state.channelMembersByChannel,
+          [chId]: this.state.channelMembersByChannel[chId].filter((m) => String(m.id) !== userId),
+        };
+      }
+      this.setNotice("warning", `${displayName} ${formatVisitorBadge(homeDomain)} left.`);
+    } else if (frame.type === "peer_suspended") {
+      const suspendedDomain = sanitizePeerDomain(payload.peer_domain);
+      if (this.state.guestMode) {
+        const guestHome = sanitizePeerDomain(this.state.guestPeer?.homeDomain);
+        if (!suspendedDomain || suspendedDomain === guestHome) {
+          void this.returnHome({
+            noticeKind: "danger",
+            noticeText: "Access for your home community was suspended by this server. Returned home.",
+          });
+          return;
+        }
+      }
+      if (suspendedDomain) {
+        this.state.federationPeers = this.state.federationPeers.map((p) =>
+          p.domain === suspendedDomain ? { ...p, status: "suspended" } : p,
+        );
+        const updatedMembers = {};
+        for (const [chId, list] of Object.entries(this.state.channelMembersByChannel)) {
+          updatedMembers[chId] = (Array.isArray(list) ? list : []).filter(
+            (m) => sanitizePeerDomain(m.home_domain) !== suspendedDomain,
+          );
+        }
+        this.state.channelMembersByChannel = updatedMembers;
+      }
+      this.setNotice(
+        "danger",
+        `Peer ${suspendedDomain || "unknown"} was suspended — visiting guests evicted and key rotation required.`,
+      );
     } else if (frame.type === "dm_thread_created" || frame.type === "dm_members_updated") {
       this._upsertDmThread(payload);
       this.render();
@@ -623,6 +813,10 @@ export class CampfireApp {
   }
 
   openAiAgentsModal(agent = null) {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "AI agent controls are disabled in guest mode.");
+      return;
+    }
     this.state.aiMemoryModalAgent = agent ? normalizeAiAgentBadge(agent) : null;
     this.state.modal = "ai_agents";
     this.render();
@@ -730,6 +924,10 @@ export class CampfireApp {
       const selfId = this.state.user?.id || "demo-user";
       const selfName = this.state.user?.username || "wanderer";
       const picked = this.state.friends.filter((f) => uniqueIds.includes(f.id));
+      if (picked.some((f) => f.isRemote || f.is_remote || isRemoteHandle(f.handle, this.state.homeDomain))) {
+        this.setNotice("warning", FEDERATION_ERROR_MESSAGES.federated_group_dms_not_supported);
+        return;
+      }
       const id = `dm-group-${Date.now()}`;
       const newDm = normalizeDmThread(
         {
@@ -763,8 +961,381 @@ export class CampfireApp {
       this.state.modal = null;
       this.setNotice("success", "Group DM created.");
     } catch (err) {
-      this.setNotice("danger", err?.message || "Failed to create group DM.");
+      this.setNotice("danger", formatFederationError(err, "Failed to create group DM."));
     }
+  }
+
+  async sendFriendRequest(rawHandle) {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "Friends are disabled while visiting a federated server.");
+      return null;
+    }
+    const handle = String(rawHandle ?? "").replace(CONTROL_CHARS_RE, "").trim().toLowerCase();
+    if (!handle) return null;
+    if (this.state.demoMode) {
+      const canonical = formatCanonicalHandle(handle, this.state.homeDomain || "campfire.local");
+      const domain = extractHandleDomain(canonical);
+      const isRemote = isRemoteHandle(canonical, this.state.homeDomain || "campfire.local");
+      const displayUser = canonical.split("@")[0];
+      const friend = {
+        id: `u-req-${Date.now()}`,
+        username: displayUser,
+        handle: canonical,
+        home_domain: domain || this.state.homeDomain || "campfire.local",
+        is_remote: isRemote,
+        isRemote,
+        status: "pending_out",
+        presence: "offline",
+        isBot: false,
+      };
+      this.state.friends = [...this.state.friends, friend];
+      this.state.friendHandleInput = "";
+      this.setNotice("success", `Friend request sent to ${canonical}.`);
+      return friend;
+    }
+    try {
+      const res = await this.api.sendFriendRequest(handle);
+      const canonical = formatCanonicalHandle(
+        res?.peer_handle || handle,
+        res?.peer_domain || this.state.homeDomain,
+      );
+      const domain = sanitizePeerDomain(res?.peer_domain || extractHandleDomain(canonical));
+      const isRemote = isRemoteHandle(canonical, this.state.homeDomain);
+      const entry = {
+        id: res?.peer_user_id || res?.id || canonical,
+        username: sanitizeRemoteDisplay(res?.display_name || res?.username || canonical.split("@")[0], 64),
+        handle: canonical,
+        home_domain: domain,
+        is_remote: isRemote,
+        isRemote,
+        status: res?.status || "pending_out",
+        presence: res?.presence || "offline",
+        isBot: Boolean(res?.is_bot),
+      };
+      const exists = this.state.friends.some((f) => f.id === entry.id || f.handle === entry.handle);
+      this.state.friends = exists
+        ? this.state.friends.map((f) => (f.id === entry.id || f.handle === entry.handle ? entry : f))
+        : [...this.state.friends, entry];
+      this.state.friendHandleInput = "";
+      this.setNotice("success", `Friend request sent to ${canonical}.`);
+      return res;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to send friend request."));
+      return null;
+    }
+  }
+
+  async startDmWithFriend(friend) {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "Direct messages are disabled while visiting a federated server.");
+      return null;
+    }
+    if (!friend) return null;
+    if (this.state.demoMode) {
+      const existing = this.state.dms.find((d) => !d.is_group && d.handle === friend.handle);
+      if (existing) {
+        this.state.activeChannelId = existing.channelId;
+        this.render();
+        return existing;
+      }
+      const dm = normalizeDmThread(
+        {
+          dm_id: `dm-${Date.now()}`,
+          channel_id: `ch-dm-${Date.now()}`,
+          is_group: false,
+          peer: friend.username,
+          handle: friend.handle,
+          presence: friend.presence,
+          participants: [
+            {
+              id: friend.id,
+              username: friend.username,
+              handle: friend.handle,
+              presence: friend.presence,
+            },
+          ],
+        },
+        this.state.user?.id,
+      );
+      this.state.dms = [...this.state.dms, dm];
+      this.state.activeChannelId = dm.channelId;
+      this.render();
+      return dm;
+    }
+    try {
+      const created = await this.api.createDm(
+        friend.handle ? { peerHandle: friend.handle } : { peerUserId: friend.id },
+      );
+      const normalized = normalizeDmThread(created, this.state.user?.id);
+      if (normalized) {
+        this._upsertDmThread(created);
+        this.state.activeChannelId = normalized.channelId;
+      }
+      this.render();
+      return created;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to open direct message."));
+      return null;
+    }
+  }
+
+  async selectChannel(channelId) {
+    if (!channelId) return;
+    this.state.activeChannelId = channelId;
+    this.state.sidebarOpen = false;
+    const ch = this.state.channels.find((c) => c.id === channelId);
+    if (ch) ch.unread = 0;
+    const dm = this.state.dms.find((d) => d.channelId === channelId);
+    if (dm) dm.unread = 0;
+    if (this.state.guestMode && ch) {
+      await this.enterGuestChannel(channelId);
+    }
+    this._syncToyTimerTick();
+    this.render();
+  }
+
+  async enterGuestChannel(channelId) {
+    if (!this.state.guestMode || !channelId) return null;
+    try {
+      const enterRes = await this.api.guestEnterChannel(channelId);
+      const enteredSet = new Set(this.state.guestEnteredChannelIds);
+      enteredSet.add(channelId);
+      this.state.guestEnteredChannelIds = Array.from(enteredSet);
+      this.state.guestMinEpochByChannel = {
+        ...this.state.guestMinEpochByChannel,
+        [channelId]: Number(enterRes?.min_epoch ?? enterRes?.current_key_epoch ?? 1),
+      };
+      // Only fetch envelopes/messages AFTER guest/enter succeeds (zero-history floor).
+      await this.api.getMyEnvelopes(channelId).catch(() => null);
+      const messagesRes = await this.api.listMessages(channelId).catch(() => null);
+      if (Array.isArray(messagesRes)) {
+        this.state.messagesByChannel = {
+          ...this.state.messagesByChannel,
+          [channelId]: messagesRes.map((m) => ({
+            id: m.id,
+            author: sanitizeRemoteDisplay(m.author_username || m.author || "member", 64),
+            home_domain: sanitizePeerDomain(m.home_domain || m.author_home_domain),
+            is_remote: Boolean(m.is_remote),
+            is_guest: Boolean(m.is_guest),
+            isBot: Boolean(m.is_bot),
+            time: m.created_at ? String(m.created_at).slice(11, 16) : "",
+            text: typeof m.text === "string" ? m.text : "[Encrypted message — PQ key envelope pending]",
+            reactions: [],
+          })),
+        };
+      }
+      if (enterRes?.cek_rotation_required) {
+        this.setNotice(
+          "warning",
+          `Waiting for room members to rotate channel key to epoch ${Number(enterRes.current_key_epoch ?? 0) + 1} for zero-history access.`,
+        );
+      }
+      this.render();
+      return enterRes;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Unable to enter federated channel."));
+      return null;
+    }
+  }
+
+  async visitPortal(peerInput) {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "Return home before visiting another federated server.");
+      return false;
+    }
+    const peer = normalizeFederationPeer(peerInput);
+    if (!peer || peer.status !== "peered") {
+      this.setNotice("danger", "Selected server is not an active peered portal.");
+      return false;
+    }
+    const homeApi = this.api;
+    const homeWs = this.ws;
+    const candidateBase = peer.base_url || `https://${peer.rawDomain}`;
+    try {
+      const safeCandidateBase = sanitizeUrl(candidateBase);
+      if (!safeCandidateBase) {
+        throw new Error("Invalid peer discovery URL.");
+      }
+      // 1. Discover /.well-known/campfire-server without sending home auth/cookies.
+      const wellKnown = await homeApi.discoverWellKnown(safeCandidateBase);
+      if (wellKnown?.federation_enabled === false) {
+        throw new Error("federation_disabled");
+      }
+      if (
+        peer.fingerprint_sha384 &&
+        wellKnown?.server_sig_fingerprint_sha384 &&
+        String(wellKnown.server_sig_fingerprint_sha384).trim().toLowerCase() !== peer.fingerprint_sha384
+      ) {
+        throw new Error("Peer server PQ key fingerprint mismatch — connection refused.");
+      }
+      const peerBaseUrl = sanitizeUrl(wellKnown?.api_base_url || safeCandidateBase);
+      if (!peerBaseUrl) {
+        throw new Error("Peer returned an invalid API base URL.");
+      }
+
+      // 2. Mint short-lived PQ Guest Passport on HOME server.
+      const minted = await homeApi.mintGuestPassport({
+        targetDomain: peer.rawDomain,
+        ttlSeconds: 300,
+      });
+
+      // 3. Exchange passport on PEER server using isolated client (zero home token leak).
+      const peerApi = homeApi.createPeerClient(peerBaseUrl);
+      const exchanged = await peerApi.exchangeGuestPassport(minted.passport);
+      peerApi.setTokens({ accessToken: exchanged.access_token, refreshToken: null });
+
+      // 4. Snapshot home state for clean Return Home restoration.
+      this._homeSession = {
+        api: homeApi,
+        ws: homeWs,
+        user: this.state.user,
+        homeDomain: this.state.homeDomain,
+        channels: this.state.channels,
+        activeChannelId: this.state.activeChannelId,
+        friends: this.state.friends,
+        dms: this.state.dms,
+        federationPeers: this.state.federationPeers,
+        messagesByChannel: this.state.messagesByChannel,
+        toysByChannel: this.state.toysByChannel,
+        channelMembersByChannel: this.state.channelMembersByChannel,
+        aiAgentsEnabled: this.state.aiAgentsEnabled,
+        federationEnabled: this.state.federationEnabled,
+        dmFederationPolicy: this.state.dmFederationPolicy,
+        avatarDataUrl: this.state.avatarDataUrl,
+        demoMode: this.state.demoMode,
+      };
+
+      // 5. Disconnect home WS while visiting peer; switch active API & WS to guest session.
+      homeWs.disconnect();
+      this.api = peerApi;
+      this.ws = new CampfireWsClient({
+        url: buildPeerWsUrl(peerBaseUrl),
+        getToken: () => peerApi.getAccessToken(),
+        onEvent: (frame) => this.handleWsEvent(frame),
+        onStatus: (status) => {
+          this.state.wsStatus = status;
+          this.render();
+        },
+        onClose: (event) => {
+          if (event?.code === 4403) {
+            this.handleGuestEvicted(event?.reason || "forbidden");
+          }
+        },
+      });
+
+      const guestHomeDomain = sanitizePeerDomain(
+        exchanged?.user?.home_domain || this.state.homeDomain || extractHandleDomain(this.state.user?.handle),
+      ) || "home";
+      const accessible = Array.isArray(exchanged?.accessible_channels) ? exchanged.accessible_channels : [];
+
+      this.state.guestMode = true;
+      this.state.guestPeer = {
+        domain: peer.domain,
+        communityName: peer.community_name,
+        baseUrl: peerBaseUrl,
+        homeDomain: guestHomeDomain,
+        peerDomain: peer.domain,
+      };
+      this.state.guestEnteredChannelIds = [];
+      this.state.guestMinEpochByChannel = {};
+      this.state.user = exchanged.user;
+      this.state.homeDomain = peer.domain;
+      this.state.friends = [];
+      this.state.dms = [];
+      this.state.federationPeers = [];
+      this.state.messagesByChannel = {};
+      this.state.toysByChannel = {};
+      this.state.channelMembersByChannel = {};
+      this.state.modal = null;
+      this.state.channels = accessible.map((c) => ({
+        id: c.id,
+        name: sanitizeRemoteDisplay(c.name, 64) || "channel",
+        kind: c.type || c.channel_type || "text",
+        hasBots: false,
+        botCount: 0,
+        botNames: [],
+        aiAgents: [],
+        unread: 0,
+        epoch: Number(c.current_key_epoch ?? 1),
+      }));
+      this.state.activeChannelId = this.state.channels[0]?.id ?? null;
+
+      if (this.state.activeChannelId) {
+        await this.enterGuestChannel(this.state.activeChannelId);
+      }
+      this.ws.connect();
+      this.setNotice(
+        "success",
+        `Visiting ${peer.community_name} (${peer.domain}) as ${formatVisitorBadge(guestHomeDomain)}.`,
+      );
+      return true;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to visit federated portal."));
+      return false;
+    }
+  }
+
+  async returnHome({ noticeText = "Returned home.", noticeKind = "success" } = {}) {
+    if (!this.state.guestMode) return;
+    const peerApi = this.api;
+    const peerWs = this.ws;
+    const enteredIds = [...this.state.guestEnteredChannelIds];
+
+    for (const chId of enteredIds) {
+      await peerApi.guestLeaveChannel(chId).catch(() => {});
+    }
+    peerWs.disconnect();
+    await this.livekit.leave().catch(() => {});
+    peerApi.clearTokens();
+
+    const saved = this._homeSession;
+    this._homeSession = null;
+
+    this.state.guestMode = false;
+    this.state.guestPeer = null;
+    this.state.guestEnteredChannelIds = [];
+    this.state.guestMinEpochByChannel = {};
+    this.state.modal = null;
+    this.state.toysOpen = false;
+    this._stopToyTimerTick();
+
+    if (saved) {
+      this.api = saved.api;
+      this.ws = saved.ws;
+      this.state.user = saved.user;
+      this.state.homeDomain = saved.homeDomain;
+      this.state.channels = saved.channels;
+      this.state.activeChannelId = saved.activeChannelId;
+      this.state.friends = saved.friends;
+      this.state.dms = saved.dms;
+      this.state.federationPeers = saved.federationPeers;
+      this.state.messagesByChannel = saved.messagesByChannel;
+      this.state.toysByChannel = saved.toysByChannel;
+      this.state.channelMembersByChannel = saved.channelMembersByChannel;
+      this.state.aiAgentsEnabled = saved.aiAgentsEnabled;
+      this.state.federationEnabled = saved.federationEnabled;
+      this.state.dmFederationPolicy = saved.dmFederationPolicy;
+      this.state.avatarDataUrl = saved.avatarDataUrl;
+      this.state.demoMode = saved.demoMode;
+      if (!saved.demoMode && this.api.getAccessToken()) {
+        this.ws.connect();
+      }
+    }
+    this.setNotice(noticeKind, noticeText);
+  }
+
+  handleGuestEvicted(reason = "forbidden") {
+    if (this.state.guestMode) {
+      const msg =
+        reason === "peer_suspended"
+          ? "Peer connection was suspended by the host server. Returned home."
+          : reason === "banned"
+            ? "Your guest access was banned by the host server. Returned home."
+            : "Guest session ended (4403 forbidden). Returned home.";
+      void this.returnHome({ noticeKind: "danger", noticeText: msg });
+      return;
+    }
+    this.setNotice("danger", `Connection closed by server (4403: ${sanitizeRemoteDisplay(reason, 64) || "forbidden"}).`);
   }
 
   async addMemberToGroupDm(dm, userId) {
@@ -852,9 +1423,14 @@ export class CampfireApp {
       try {
         const info = await this.api.getServerInfo();
         this.state.aiAgentsEnabled = Boolean(info?.ai_agents_enabled);
+        this.state.homeDomain = sanitizePeerDomain(info?.home_domain || user?.home_domain);
+        this.state.federationEnabled = Boolean(info?.federation_enabled);
+        this.state.dmFederationPolicy =
+          typeof info?.dm_federation_policy === "string" ? info.dm_federation_policy : "peered_only";
       } catch {
         // Fail closed when server info cannot be loaded.
         this.state.aiAgentsEnabled = false;
+        this.state.federationEnabled = false;
       }
       try {
         const channels = await this.api.listChannels();
@@ -892,6 +1468,16 @@ export class CampfireApp {
         }
       } catch {
         // Non-fatal if DMs list is unavailable.
+      }
+      if (this.state.federationEnabled) {
+        try {
+          const peers = await this.api.listFederationPeers();
+          if (Array.isArray(peers)) {
+            this.state.federationPeers = peers.map(normalizeFederationPeer).filter(Boolean);
+          }
+        } catch {
+          // Non-fatal if peer list is unavailable.
+        }
       }
       this.ws.connect();
     }
@@ -944,6 +1530,17 @@ export class CampfireApp {
     this.state.aiMemoryStatus = {};
     this.state.aiMemoryLoading = {};
     this.state.aiMemoryEvents = [];
+    this.state.homeDomain = "";
+    this.state.federationEnabled = false;
+    this.state.dmFederationPolicy = "peered_only";
+    this.state.federationPeers = [];
+    this.state.guestMode = false;
+    this.state.guestPeer = null;
+    this.state.guestEnteredChannelIds = [];
+    this.state.guestMinEpochByChannel = {};
+    this.state.channelMembersByChannel = {};
+    this.state.friendHandleInput = "";
+    this._homeSession = null;
     this.state.call = this.livekit.getState();
     this.state.view = "auth";
     this.state.modal = null;
@@ -1001,6 +1598,10 @@ export class CampfireApp {
       return;
     }
     if (raw.startsWith("/poll ")) {
+      if (this.state.guestMode) {
+        this.setNotice("warning", "Poll creation is disabled while visiting as a guest.");
+        return;
+      }
       const parts = raw.slice(6).split("|").map((s) => s.trim()).filter(Boolean);
       if (parts.length >= 3) {
         const [question, ...labels] = parts;
@@ -1070,6 +1671,10 @@ export class CampfireApp {
   }
 
   async handleAvatarFile(file) {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "Avatar upload is disabled while visiting a federated server.");
+      return;
+    }
     try {
       const result = await cropAvatarToCircularData(file);
       const dataUrl = `data:${result.mime};base64,${result.base64}`;
@@ -1091,15 +1696,19 @@ export class CampfireApp {
       );
       return;
     }
-    const res = await this.livekit.join({
-      channelId: this.state.activeChannelId,
-      livekitUrl: "",
-      token: "",
-      roomName: this.state.activeChannelId,
-      mode,
-    });
-    if (!res.ok) {
-      this.setNotice("warning", res.message);
+    try {
+      const res = await this.livekit.join({
+        channelId: this.state.activeChannelId,
+        livekitUrl: "",
+        token: "",
+        roomName: this.state.activeChannelId,
+        mode,
+      });
+      if (!res.ok) {
+        this.setNotice("warning", formatFederationError(res.message || res));
+      }
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to join call."));
     }
   }
 
@@ -1148,6 +1757,28 @@ export class CampfireApp {
     a.download = `${label.toLowerCase().replace(/\s+/g, "_")}.json`;
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  renderGuestBanner() {
+    if (!this.state.guestMode || !this.state.guestPeer) return null;
+    const homeDomain = sanitizePeerDomain(this.state.guestPeer.homeDomain) || "home";
+    const peerDomain = sanitizePeerDomain(this.state.guestPeer.domain) || "remote";
+    const community = sanitizeRemoteDisplay(this.state.guestPeer.communityName || peerDomain, 80);
+    return el("div", { className: "banner guest", role: "status" }, [
+      el("div", { className: "guest-banner-main" }, [
+        el("span", { className: "badge visitor" }, [formatVisitorBadge(homeDomain)]),
+        el("span", {}, [`Visiting ${community} (${peerDomain})`]),
+      ]),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "primary compact-btn",
+          onClick: () => this.returnHome(),
+        },
+        ["Return Home"],
+      ),
+    ]);
   }
 
   renderNoticeBanner() {
@@ -1218,7 +1849,7 @@ export class CampfireApp {
           el("img", { src: "/icon.svg", alt: "Campfire logo" }),
           el("div", {}, [
             el("h1", {}, ["Campfire Lite"]),
-            el("div", { className: "muted" }, ["Zero-3D Web/PWA Client · Protocol v0.7"]),
+            el("div", { className: "muted" }, ["Zero-3D Web/PWA Client · Protocol v0.10"]),
           ]),
         ]),
         el("div", { className: pq.available ? "pq-notice ok" : "pq-notice" }, [
@@ -1285,9 +1916,13 @@ export class CampfireApp {
 
   renderSidebar() {
     const channelPrefix = (kind) => (kind === "campfire" ? "🔥" : kind === "video" ? "🎥" : "#");
+    const isGuest = Boolean(this.state.guestMode);
+    const serverTitle = isGuest && this.state.guestPeer
+      ? sanitizeRemoteDisplay(this.state.guestPeer.communityName || this.state.guestPeer.domain, 64)
+      : "Campfire Server";
     return el("aside", { className: this.state.sidebarOpen ? "sidebar open" : "sidebar" }, [
       el("div", { className: "pane-header" }, [
-        el("span", { className: "pane-title" }, ["Campfire Server"]),
+        el("span", { className: "pane-title" }, [serverTitle]),
         el(
           "button",
           {
@@ -1308,11 +1943,7 @@ export class CampfireApp {
             {
               className: ch.id === this.state.activeChannelId ? "nav-item active" : "nav-item",
               onClick: () => {
-                this.state.activeChannelId = ch.id;
-                this.state.sidebarOpen = false;
-                ch.unread = 0;
-                this._syncToyTimerTick();
-                this.render();
+                void this.selectChannel(ch.id);
               },
             },
             [
@@ -1320,78 +1951,129 @@ export class CampfireApp {
                 `${channelPrefix(ch.kind)} ${ch.name}`,
               ]),
               el("span", { className: "row-inline" }, [
-                ch.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
+                !isGuest && ch.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
                 ch.unread > 0 ? el("span", { className: "badge unread" }, [String(ch.unread)]) : null,
               ]),
             ],
           ),
         ),
-        el("div", { className: "section-header" }, [
-          el("span", { className: "section-label" }, ["Direct Messages"]),
-          el(
-            "button",
-            {
-              type: "button",
-              className: "compact-btn",
-              onClick: () => {
-                this.state.groupDraftMemberIds = [];
-                this.state.modal = "new_group";
-                this.render();
-              },
-            },
-            ["New Group"],
-          ),
-        ]),
-        ...this.state.dms.map((dm) =>
-          el(
-            "button",
-            {
-              className: dm.channelId === this.state.activeChannelId ? "nav-item active" : "nav-item",
-              onClick: () => {
-                this.state.activeChannelId = dm.channelId;
-                this.state.sidebarOpen = false;
-                dm.unread = 0;
-                this._syncToyTimerTick();
-                this.render();
-              },
-            },
-            [
-              el("span", { className: "nav-item-main" }, [
-                makeAvatarNode(dm.is_group ? "G" : dm.peer, null, "sm"),
-                dm.peer,
-              ]),
-              el("span", { className: "row-inline" }, [
-                dm.is_group
-                  ? el("span", { className: "badge" }, [String(dm.memberCount || dm.participants?.length || 0)])
-                  : null,
-                dm.unread > 0 ? el("span", { className: "badge unread" }, [String(dm.unread)]) : null,
-              ]),
-            ],
-          ),
-        ),
+        !isGuest
+          ? el("div", { className: "section-header" }, [
+              el("span", { className: "section-label" }, ["Direct Messages"]),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "compact-btn",
+                  onClick: () => {
+                    this.state.groupDraftMemberIds = [];
+                    this.state.modal = "new_group";
+                    this.render();
+                  },
+                },
+                ["New Group"],
+              ),
+            ])
+          : null,
+        ...(!isGuest
+          ? this.state.dms.map((dm) => {
+              const dmDomain = extractHandleDomain(dm.handle);
+              const dmIsRemote = !dm.is_group && isRemoteHandle(dm.handle, this.state.homeDomain);
+              return el(
+                "button",
+                {
+                  className: dm.channelId === this.state.activeChannelId ? "nav-item active" : "nav-item",
+                  onClick: () => {
+                    void this.selectChannel(dm.channelId);
+                  },
+                },
+                [
+                  el("span", { className: "nav-item-main" }, [
+                    makeAvatarNode(dm.is_group ? "G" : dm.peer, null, "sm"),
+                    sanitizeRemoteDisplay(dm.peer, 64),
+                    dmIsRemote ? el("span", { className: "badge visitor" }, [formatVisitorBadge(dmDomain)]) : null,
+                  ]),
+                  el("span", { className: "row-inline" }, [
+                    dm.is_group
+                      ? el("span", { className: "badge" }, [String(dm.memberCount || dm.participants?.length || 0)])
+                      : null,
+                    dm.unread > 0 ? el("span", { className: "badge unread" }, [String(dm.unread)]) : null,
+                  ]),
+                ],
+              );
+            })
+          : []),
+        !isGuest && this.state.federationPeers.length > 0
+          ? el("div", { className: "section-label" }, ["Portals"])
+          : null,
+        ...(!isGuest
+          ? this.state.federationPeers.map((peer) => {
+              const safeDomain = sanitizePeerDomain(peer.domain);
+              const safeCommunity = sanitizeRemoteDisplay(peer.community_name || safeDomain, 80);
+              const isPeered = peer.status === "peered";
+              return el(
+                "button",
+                {
+                  type: "button",
+                  className: "portal-item",
+                  disabled: !isPeered,
+                  onClick: () => {
+                    void this.visitPortal(peer);
+                  },
+                },
+                [
+                  el("span", { className: "portal-item-title" }, [
+                    el("span", {}, [`🌐 ${safeCommunity}`]),
+                    el("span", { className: isPeered ? "badge live" : "badge" }, [
+                      isPeered ? "Visit" : "Suspended",
+                    ]),
+                  ]),
+                  el("span", { className: "portal-item-domain" }, [safeDomain]),
+                ],
+              );
+            })
+          : []),
       ]),
       el("div", { className: "profile-footer" }, [
         el("div", { className: "profile-info" }, [
-          makeAvatarNode(this.state.user?.username, this.state.avatarDataUrl),
+          makeAvatarNode(this.state.user?.username, isGuest ? null : this.state.avatarDataUrl),
           el("div", {}, [
-            el("div", { className: "profile-name" }, [this.state.user?.username || "guest"]),
-            el("div", { className: "muted" }, [this.state.demoMode ? "Preview" : this.state.wsStatus]),
+            el("div", { className: "profile-name" }, [
+              sanitizeRemoteDisplay(this.state.user?.username || "guest", 64),
+            ]),
+            isGuest && this.state.guestPeer
+              ? el("span", { className: "badge visitor" }, [
+                  formatVisitorBadge(this.state.guestPeer.homeDomain),
+                ])
+              : el("div", { className: "muted" }, [this.state.demoMode ? "Preview" : this.state.wsStatus]),
           ]),
         ]),
         el("div", { className: "row-inline" }, [
-          el(
-            "button",
-            {
-              className: "ghost",
-              title: "Profile & Avatar",
-              onClick: () => {
-                this.state.modal = "profile";
-                this.render();
-              },
-            },
-            ["⚙"],
-          ),
-          el("button", { className: "ghost", title: "Sign out & wipe cache", onClick: () => this.logout() }, ["⎋"]),
+          !isGuest
+            ? el(
+                "button",
+                {
+                  className: "ghost",
+                  title: "Profile & Avatar",
+                  onClick: () => {
+                    this.state.modal = "profile";
+                    this.render();
+                  },
+                },
+                ["⚙"],
+              )
+            : null,
+          isGuest
+            ? el(
+                "button",
+                {
+                  className: "ghost",
+                  title: "Return Home",
+                  onClick: () => this.returnHome(),
+                },
+                ["↩"],
+              )
+            : el("button", { className: "ghost", title: "Sign out & wipe cache", onClick: () => this.logout() }, ["⎋"]),
         ]),
       ]),
     ]);
@@ -1534,8 +2216,13 @@ export class CampfireApp {
           makeAvatarNode(m.author, m.author === this.state.user?.username ? this.state.avatarDataUrl : null),
           el("div", { className: "message-body" }, [
             el("div", { className: "message-meta" }, [
-              el("span", { className: "message-author" }, [m.author]),
-              aiAgent
+              el("span", { className: "message-author" }, [sanitizeRemoteDisplay(m.author, 64)]),
+              (m.isGuest || m.is_guest || m.isRemote || m.is_remote)
+                ? el("span", { className: "badge visitor" }, [
+                    formatVisitorBadge(m.homeDomain || m.home_domain || extractHandleDomain(m.handle)),
+                  ])
+                : null,
+              aiAgent && !this.state.guestMode
                 ? el(
                     "span",
                     {
@@ -1965,9 +2652,21 @@ export class CampfireApp {
   }
 
   renderRightRail() {
+    const isGuest = Boolean(this.state.guestMode);
+    const activeMembers = Array.isArray(this.state.channelMembersByChannel[this.state.activeChannelId])
+      ? this.state.channelMembersByChannel[this.state.activeChannelId]
+      : [];
+    const friendInput = el("input", {
+      type: "text",
+      placeholder: "username@domain",
+      value: this.state.friendHandleInput,
+      onInput: (e) => {
+        this.state.friendHandleInput = e.target.value;
+      },
+    });
     return el("aside", { className: this.state.railOpen ? "right-rail open" : "right-rail" }, [
       el("div", { className: "pane-header" }, [
-        el("span", { className: "pane-title" }, ["Home · Friends"]),
+        el("span", { className: "pane-title" }, [isGuest ? "Channel Visitors" : "Home · Friends"]),
         el(
           "button",
           {
@@ -1981,21 +2680,88 @@ export class CampfireApp {
         ),
       ]),
       el("div", { className: "rail-scroll" }, [
-        el("div", { className: "section-label" }, ["Friends"]),
-        ...this.state.friends.map((f) =>
-          el("div", { className: "nav-item" }, [
+        !isGuest ? el("div", { className: "section-label" }, ["Friends"]) : null,
+        !isGuest
+          ? el(
+              "form",
+              {
+                className: "friend-add-form",
+                onSubmit: (e) => {
+                  e.preventDefault();
+                  void this.sendFriendRequest(this.state.friendHandleInput);
+                },
+              },
+              [
+                friendInput,
+                el("button", { type: "submit", className: "compact-btn" }, ["Add"]),
+              ],
+            )
+          : null,
+        ...(!isGuest
+          ? this.state.friends.map((f) => {
+              const handle = formatCanonicalHandle(
+                f.handle || f.username,
+                f.home_domain || this.state.homeDomain,
+              );
+              const fDomain = sanitizePeerDomain(f.home_domain || extractHandleDomain(handle));
+              const fIsRemote = Boolean(f.is_remote || f.isRemote || isRemoteHandle(handle, this.state.homeDomain));
+              return el("div", { className: "nav-item" }, [
+                el("span", { className: "nav-item-main" }, [
+                  makeAvatarNode(f.username, null, "sm"),
+                  el("span", { className: "member-item-meta" }, [
+                    el("span", { className: "row-inline" }, [
+                      sanitizeRemoteDisplay(f.username, 64),
+                      fIsRemote && fDomain
+                        ? el("span", { className: "badge visitor" }, [formatVisitorBadge(fDomain)])
+                        : null,
+                      f.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
+                    ]),
+                    fIsRemote ? el("span", { className: "member-handle" }, [handle]) : null,
+                  ]),
+                ]),
+                el("span", { className: "row-inline" }, [
+                  !f.isBot && f.status === "accepted"
+                    ? el(
+                        "button",
+                        {
+                          type: "button",
+                          className: "compact-btn",
+                          title: `Message ${handle}`,
+                          onClick: () => void this.startDmWithFriend(f),
+                        },
+                        ["DM"],
+                      )
+                    : null,
+                  el(
+                    "span",
+                    { className: f.presence === "online" ? "badge live" : "badge" },
+                    [
+                      f.status === "pending_in"
+                        ? "Pending"
+                        : f.status === "pending_out"
+                          ? "Sent"
+                          : f.presence,
+                    ],
+                  ),
+                ]),
+              ]);
+            })
+          : []),
+        activeMembers.length > 0
+          ? el("div", { className: "section-label" }, ["Visitors in Channel"])
+          : null,
+        ...activeMembers.map((m) => {
+          const mDomain = sanitizePeerDomain(m.home_domain || extractHandleDomain(m.handle));
+          return el("div", { className: "nav-item" }, [
             el("span", { className: "nav-item-main" }, [
-              makeAvatarNode(f.username, null, "sm"),
-              f.username,
-              f.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
+              makeAvatarNode(m.display_name || m.username, null, "sm"),
+              el("span", { className: "member-item-meta" }, [
+                sanitizeRemoteDisplay(m.display_name || m.username, 64),
+                el("span", { className: "badge visitor" }, [formatVisitorBadge(mDomain)]),
+              ]),
             ]),
-            el(
-              "span",
-              { className: f.presence === "online" ? "badge live" : "badge" },
-              [f.status === "pending_in" ? "Pending" : f.presence],
-            ),
-          ]),
-        ),
+          ]);
+        }),
         el("div", { className: "section-label" }, ["Security & Appearance"]),
         el("button", { className: "nav-item", onClick: () => this.openVerifyModal() }, [
           "Safety Fingerprint",
@@ -2017,6 +2783,15 @@ export class CampfireApp {
 
   renderModal() {
     if (!this.state.modal) return null;
+    if (
+      this.state.guestMode &&
+      (this.state.modal === "profile" ||
+        this.state.modal === "new_group" ||
+        this.state.modal === "group_members" ||
+        this.state.modal === "ai_agents")
+    ) {
+      return null;
+    }
     const close = () => {
       this.state.modal = null;
       this.state.aiMemoryModalAgent = null;
@@ -2402,20 +3177,22 @@ export class CampfireApp {
               ["☰"],
             ),
             el("span", { className: "pane-title" }, [headerTitle]),
-            ...channelAiAgents.map((agent) =>
-              el(
-                "button",
-                {
-                  type: "button",
-                  className: agent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
-                  title: formatAiBoundaryTooltip(agent),
-                  "aria-label": `${formatAiChannelBadge(agent)} — open AI agent memory controls`,
-                  onClick: () => this.openAiAgentsModal(agent),
-                },
-                [formatAiChannelBadge(agent)],
-              ),
-            ),
-            ch?.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
+            ...(!this.state.guestMode
+              ? channelAiAgents.map((agent) =>
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      className: agent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
+                      title: formatAiBoundaryTooltip(agent),
+                      "aria-label": `${formatAiChannelBadge(agent)} — open AI agent memory controls`,
+                      onClick: () => this.openAiAgentsModal(agent),
+                    },
+                    [formatAiChannelBadge(agent)],
+                  ),
+                )
+              : []),
+            !this.state.guestMode && ch?.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
             ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
             dm?.is_group
               ? el("span", { className: "badge" }, [`${dm.memberCount || dm.participants?.length || 0} members`])
@@ -2488,7 +3265,7 @@ export class CampfireApp {
                   this.render();
                 },
               },
-              ["Friends"],
+              [this.state.guestMode ? "Visitors" : "Friends"],
             ),
           ]),
         ]),
@@ -2505,8 +3282,10 @@ export class CampfireApp {
     this.root.setAttribute("data-view", this.state.view);
     while (this.root.firstChild) this.root.removeChild(this.root.firstChild);
     const pqBanner = this.renderPqBanner();
+    const guestBanner = this.renderGuestBanner();
     const noticeBanner = this.renderNoticeBanner();
     if (pqBanner) this.root.appendChild(pqBanner);
+    if (guestBanner) this.root.appendChild(guestBanner);
     if (noticeBanner) this.root.appendChild(noticeBanner);
     this.root.appendChild(
       this.state.view === "workspace" ? this.renderWorkspace() : this.renderAuthView(),

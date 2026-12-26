@@ -1,7 +1,24 @@
 /**
- * Same-origin REST client matching Campfire server protocol v0.7.
+ * Same-origin REST client matching Campfire server protocol v0.10 (Phase 8 Federation).
  * Never logs or appends auth tokens to URLs / query strings.
+ * Enforces strict origin token isolation so home Bearer tokens/cookies are NEVER
+ * sent to peered servers during discovery or guest passport exchange.
  */
+
+import { sanitizeUrl } from "./sanitize.js";
+
+const ERROR_SLUG_RE = /^[a-z][a-z0-9_]+$/;
+
+export function normalizeBaseUrl(rawUrl) {
+  if (!rawUrl) return "";
+  const safe = sanitizeUrl(String(rawUrl));
+  if (!safe) {
+    throw new ApiError("Invalid server base URL (must be http:// or https://).", {
+      code: "invalid_peer_url",
+    });
+  }
+  return safe.replace(/\/+$/, "");
+}
 
 export class ApiError extends Error {
   constructor(message, { status = 0, code = "api_error", detail = null } = {}) {
@@ -14,11 +31,30 @@ export class ApiError extends Error {
 }
 
 export class CampfireApiClient {
-  constructor({ baseUrl = "", fetchImpl = null } = {}) {
-    this._baseUrl = baseUrl.replace(/\/+$/, "");
+  constructor({ baseUrl = "", fetchImpl = null, credentials = "same-origin" } = {}) {
+    this._baseUrl = baseUrl ? baseUrl.replace(/\/+$/, "") : "";
     this._fetch = fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
+    this._credentials = credentials;
     this._accessToken = null;
     this._refreshToken = null;
+  }
+
+  getBaseUrl() {
+    return this._baseUrl;
+  }
+
+  /**
+   * Create a separate API client bound to a federated peer server.
+   * Starts with NO auth tokens and defaults to credentials: "omit" so home
+   * cookies and Bearer tokens can never leak to the peer origin.
+   */
+  createPeerClient(peerBaseUrl) {
+    const clean = normalizeBaseUrl(peerBaseUrl);
+    return new CampfireApiClient({
+      baseUrl: clean,
+      fetchImpl: this._fetch,
+      credentials: "omit",
+    });
   }
 
   setTokens({ accessToken = null, refreshToken = null } = {}) {
@@ -39,20 +75,53 @@ export class CampfireApiClient {
     this._refreshToken = null;
   }
 
-  _url(path) {
+  _url(path, baseUrlOverride = null) {
     const clean = path.startsWith("/") ? path : `/${path}`;
-    return `${this._baseUrl}${clean}`;
+    const base = baseUrlOverride !== null ? baseUrlOverride.replace(/\/+$/, "") : this._baseUrl;
+    return `${base}${clean}`;
   }
 
-  async request(path, { method = "GET", body = undefined, headers = {}, auth = true, rawBody = undefined, responseType = "json" } = {}) {
+  _isCrossOriginOverride(baseUrlOverride) {
+    if (baseUrlOverride === null || baseUrlOverride === undefined || baseUrlOverride === "") {
+      return false;
+    }
+    return baseUrlOverride.replace(/\/+$/, "") !== this._baseUrl;
+  }
+
+  async request(
+    path,
+    {
+      method = "GET",
+      body = undefined,
+      headers = {},
+      auth = true,
+      rawBody = undefined,
+      responseType = "json",
+      baseUrl = null,
+      credentials = null,
+      accessToken = undefined,
+    } = {},
+  ) {
+    const hasOverride = baseUrl !== null && baseUrl !== undefined && String(baseUrl).trim() !== "";
+    const resolvedBase = hasOverride ? normalizeBaseUrl(baseUrl) : null;
+    const isPeerOverride = hasOverride && this._isCrossOriginOverride(resolvedBase);
+
     const reqHeaders = { Accept: "application/json", ...headers };
-    if (auth && this._accessToken) {
-      reqHeaders.Authorization = `Bearer ${this._accessToken}`;
+    if (auth) {
+      if (isPeerOverride && accessToken === undefined) {
+        throw new ApiError("Refusing to send home auth token to a different server origin.", {
+          code: "cross_origin_token_blocked",
+        });
+      }
+      const tokenToUse = accessToken !== undefined ? accessToken : this._accessToken;
+      if (tokenToUse) {
+        reqHeaders.Authorization = `Bearer ${tokenToUse}`;
+      }
     }
     const init = {
       method,
       headers: reqHeaders,
-      credentials: "same-origin",
+      credentials: credentials ?? (isPeerOverride ? "omit" : this._credentials),
     };
     if (rawBody !== undefined) {
       init.body = rawBody;
@@ -61,20 +130,26 @@ export class CampfireApiClient {
       init.body = JSON.stringify(body);
     }
 
-    const res = await this._fetch(this._url(path), init);
+    const res = await this._fetch(this._url(path, resolvedBase), init);
     if (res.status === 204) return null;
 
     if (!res.ok) {
       let detail = null;
+      let code = "api_error";
       let msg = `Request failed (${res.status})`;
       try {
         const errJson = await res.json();
         detail = errJson.detail ?? errJson;
-        if (typeof detail === "string") msg = detail;
+        if (typeof detail === "string") {
+          msg = detail;
+          if (ERROR_SLUG_RE.test(detail)) {
+            code = detail;
+          }
+        }
       } catch {
         // Ignore non-JSON error body.
       }
-      throw new ApiError(msg, { status: res.status, detail });
+      throw new ApiError(msg, { status: res.status, code, detail });
     }
 
     if (responseType === "blob") return res.blob();
@@ -90,6 +165,59 @@ export class CampfireApiClient {
 
   getHealth() {
     return this.request("/healthz", { auth: false });
+  }
+
+  // --- Phase 8 Federation ("Campfire Portals" & Guest Passports) ---
+  discoverWellKnown(baseUrl = "") {
+    const hasBase = typeof baseUrl === "string" && baseUrl.trim() !== "";
+    return this.request("/.well-known/campfire-server", {
+      auth: false,
+      baseUrl: hasBase ? baseUrl : null,
+      credentials: "omit",
+    });
+  }
+
+  listFederationPeers() {
+    return this.request("/api/v1/federation/peers");
+  }
+
+  mintGuestPassport({ targetDomain, channelId = null, ttlSeconds = 300 } = {}) {
+    const body = {
+      target_domain: String(targetDomain || "").trim().toLowerCase(),
+      ttl_seconds: Math.min(300, Math.max(30, Number(ttlSeconds) || 300)),
+    };
+    if (channelId) {
+      body.channel_id = channelId;
+    }
+    return this.request("/api/v1/federation/passports", {
+      method: "POST",
+      body,
+    });
+  }
+
+  exchangeGuestPassport(passport, peerBaseUrl = "") {
+    const hasBase = typeof peerBaseUrl === "string" && peerBaseUrl.trim() !== "";
+    return this.request("/api/v1/federation/guest/exchange", {
+      method: "POST",
+      body: { passport },
+      auth: false,
+      baseUrl: hasBase ? peerBaseUrl : null,
+      credentials: "omit",
+    });
+  }
+
+  guestEnterChannel(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/guest/enter`, {
+      method: "POST",
+      body: {},
+    });
+  }
+
+  guestLeaveChannel(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/guest/leave`, {
+      method: "POST",
+      body: {},
+    });
   }
 
   // --- Auth ---

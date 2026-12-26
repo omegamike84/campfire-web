@@ -19,6 +19,12 @@ export const PHASE7_WS_EVENTS = Object.freeze([
   "ai_memory_purge",
 ]);
 
+export const PHASE8_WS_EVENTS = Object.freeze([
+  "guest_entered",
+  "guest_left",
+  "peer_suspended",
+]);
+
 export const KNOWN_WS_EVENTS = Object.freeze(
   new Set([
     "auth_ok",
@@ -35,6 +41,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     "dm_thread_created",
     ...PHASE6_WS_EVENTS,
     ...PHASE7_WS_EVENTS,
+    ...PHASE8_WS_EVENTS,
   ]),
 );
 
@@ -60,12 +67,25 @@ export function buildWsUrl(locationLike = globalThis.location, path = "/api/v1/w
   return url.toString();
 }
 
+export function buildPeerWsUrl(peerBaseUrl, path = "/api/v1/ws") {
+  const parsed = new URL(String(peerBaseUrl || ""));
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("Peer WebSocket URL must use http: or https: base URL.");
+  }
+  const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
+  const url = new URL(path, `${proto}//${parsed.host}`);
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
+
 export class CampfireWsClient {
   constructor({
     url = null,
     getToken,
     onEvent = () => {},
     onStatus = () => {},
+    onClose = () => {},
     WebSocketImpl = null,
     heartbeatMs = 25000,
     maxReconnectDelayMs = 15000,
@@ -74,6 +94,7 @@ export class CampfireWsClient {
     this._getToken = getToken;
     this._onEvent = onEvent;
     this._onStatus = onStatus;
+    this._onClose = onClose;
     this._WebSocket = WebSocketImpl ?? globalThis.WebSocket;
     this._heartbeatMs = heartbeatMs;
     this._maxReconnectDelayMs = maxReconnectDelayMs;
@@ -140,6 +161,12 @@ export class CampfireWsClient {
       }
       if (event?.code === 4401) {
         this._onStatus("unauthorized");
+        this._onClose(event);
+        return;
+      }
+      if (event?.code === 4403) {
+        this._onStatus("forbidden");
+        this._onClose(event);
         return;
       }
       this._onStatus("reconnecting");
