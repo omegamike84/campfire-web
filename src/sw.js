@@ -1,0 +1,104 @@
+/**
+ * Campfire Service Worker — caches static app shell ONLY.
+ *
+ * SECURITY INVARIANT:
+ * Strictly bypasses /api/*, /livekit/*, auth/WS endpoints, non-GET requests,
+ * and cross-origin requests. Never caches API responses or E2EE blobs.
+ */
+
+const CACHE_NAME = "campfire-shell-v0.7.0";
+export const APP_SHELL_ASSETS = [
+  "/",
+  "/index.html",
+  "/manifest.webmanifest",
+  "/icon.svg",
+  "/src/styles.css",
+  "/src/app.js",
+  "/src/themes.js",
+  "/src/crypto.js",
+  "/src/cache.js",
+  "/src/sanitize.js",
+  "/src/api.js",
+  "/src/ws.js",
+  "/src/livekit_adapter.js",
+  "/src/avatar_crop.js",
+];
+
+const APP_SHELL_SET = new Set(APP_SHELL_ASSETS);
+const BYPASS_PREFIXES = ["/api/", "/api", "/livekit/", "/livekit", "/ws/", "/ws", "/healthz"];
+
+export function isAppShellAsset(urlOrPath, sameOrigin = "https://localhost") {
+  let parsed;
+  try {
+    parsed = new URL(urlOrPath, sameOrigin);
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== new URL(sameOrigin).origin) return false;
+  return APP_SHELL_SET.has(parsed.pathname);
+}
+
+export function shouldBypassCache(urlOrPath, method = "GET", sameOrigin = "https://localhost") {
+  if (String(method).toUpperCase() !== "GET") return true;
+  let parsed;
+  try {
+    parsed = new URL(urlOrPath, sameOrigin);
+  } catch {
+    return true;
+  }
+  if (parsed.protocol === "ws:" || parsed.protocol === "wss:") return true;
+  if (parsed.origin !== new URL(sameOrigin).origin) return true;
+  const p = parsed.pathname;
+  for (const prefix of BYPASS_PREFIXES) {
+    if (p === prefix || (prefix.endsWith("/") && p.startsWith(prefix))) {
+      return true;
+    }
+  }
+  if (p.includes("/auth/") || p.endsWith("/ws")) return true;
+  if (!APP_SHELL_SET.has(p)) return true;
+  return false;
+}
+
+if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
+  self.addEventListener("install", (event) => {
+    event.waitUntil(
+      caches
+        .open(CACHE_NAME)
+        .then((cache) => cache.addAll(APP_SHELL_ASSETS))
+        .then(() => self.skipWaiting()),
+    );
+  });
+
+  self.addEventListener("activate", (event) => {
+    event.waitUntil(
+      caches
+        .keys()
+        .then((keys) =>
+          Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
+        )
+        .then(() => self.clients.claim()),
+    );
+  });
+
+  self.addEventListener("fetch", (event) => {
+    const { request } = event;
+    if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      return;
+    }
+    if (shouldBypassCache(request.url, request.method, self.location.origin)) {
+      return;
+    }
+    event.respondWith(
+      caches.match(request).then((cached) => {
+        if (cached) return cached;
+        return fetch(request).then((response) => {
+          if (response.ok && response.type === "basic" && isAppShellAsset(request.url, self.location.origin)) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        });
+      }),
+    );
+  });
+}

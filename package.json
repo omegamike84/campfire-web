@@ -1,0 +1,15 @@
+{
+  "name": "@campfire/web",
+  "version": "0.7.0",
+  "description": "Campfire zero-3D Web/PWA Lite Client (zero external runtime dependencies, post-quantum fail-closed E2EE).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "private": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

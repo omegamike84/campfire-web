@@ -1,0 +1,19 @@
+{
+  "name": "Campfire Lite",
+  "short_name": "Campfire",
+  "description": "Zero-3D, post-quantum end-to-end encrypted chat, DMs, polls, audio campfires, and 2D video calls.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#171412",
+  "theme_color": "#ea8942",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,326 @@
+/**
+ * Same-origin REST client matching Campfire server protocol v0.7.
+ * Never logs or appends auth tokens to URLs / query strings.
+ */
+
+export class ApiError extends Error {
+  constructor(message, { status = 0, code = "api_error", detail = null } = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+export class CampfireApiClient {
+  constructor({ baseUrl = "", fetchImpl = null } = {}) {
+    this._baseUrl = baseUrl.replace(/\/+$/, "");
+    this._fetch = fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
+    this._accessToken = null;
+    this._refreshToken = null;
+  }
+
+  setTokens({ accessToken = null, refreshToken = null } = {}) {
+    this._accessToken = accessToken;
+    this._refreshToken = refreshToken;
+  }
+
+  getAccessToken() {
+    return this._accessToken;
+  }
+
+  getRefreshToken() {
+    return this._refreshToken;
+  }
+
+  clearTokens() {
+    this._accessToken = null;
+    this._refreshToken = null;
+  }
+
+  _url(path) {
+    const clean = path.startsWith("/") ? path : `/${path}`;
+    return `${this._baseUrl}${clean}`;
+  }
+
+  async request(path, { method = "GET", body = undefined, headers = {}, auth = true, rawBody = undefined, responseType = "json" } = {}) {
+    const reqHeaders = { Accept: "application/json", ...headers };
+    if (auth && this._accessToken) {
+      reqHeaders.Authorization = `Bearer ${this._accessToken}`;
+    }
+    const init = {
+      method,
+      headers: reqHeaders,
+      credentials: "same-origin",
+    };
+    if (rawBody !== undefined) {
+      init.body = rawBody;
+    } else if (body !== undefined) {
+      reqHeaders["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+
+    const res = await this._fetch(this._url(path), init);
+    if (res.status === 204) return null;
+
+    if (!res.ok) {
+      let detail = null;
+      let msg = `Request failed (${res.status})`;
+      try {
+        const errJson = await res.json();
+        detail = errJson.detail ?? errJson;
+        if (typeof detail === "string") msg = detail;
+      } catch {
+        // Ignore non-JSON error body.
+      }
+      throw new ApiError(msg, { status: res.status, detail });
+    }
+
+    if (responseType === "blob") return res.blob();
+    if (responseType === "arrayBuffer") return res.arrayBuffer();
+    if (responseType === "text") return res.text();
+    return res.json();
+  }
+
+  // --- Discovery & Health ---
+  getServerInfo() {
+    return this.request("/api/v1/info", { auth: false });
+  }
+
+  getHealth() {
+    return this.request("/healthz", { auth: false });
+  }
+
+  // --- Auth ---
+  loginChallenge(username) {
+    return this.request("/api/v1/auth/login-challenge", { method: "POST", body: { username }, auth: false });
+  }
+
+  register(payload) {
+    return this.request("/api/v1/auth/register", { method: "POST", body: payload, auth: false });
+  }
+
+  login(payload) {
+    return this.request("/api/v1/auth/login", { method: "POST", body: payload, auth: false });
+  }
+
+  refresh(refreshToken = this._refreshToken) {
+    return this.request("/api/v1/auth/refresh", {
+      method: "POST",
+      body: { refresh_token: refreshToken },
+      auth: false,
+    });
+  }
+
+  logout() {
+    return this.request("/api/v1/auth/logout", {
+      method: "POST",
+      body: this._refreshToken ? { refresh_token: this._refreshToken } : {},
+    });
+  }
+
+  getMe() {
+    return this.request("/api/v1/auth/me");
+  }
+
+  // --- Keys / Devices ---
+  listMyDevices() {
+    return this.request("/api/v1/keys/devices/me");
+  }
+
+  listUserKeys(userId) {
+    return this.request(`/api/v1/users/${encodeURIComponent(userId)}/keys`);
+  }
+
+  // --- Users & Avatars ---
+  listUsers() {
+    return this.request("/api/v1/users");
+  }
+
+  uploadMyAvatar(imageBase64) {
+    return this.request("/api/v1/users/me/avatar", {
+      method: "PUT",
+      body: { image_b64: imageBase64 },
+    });
+  }
+
+  deleteMyAvatar() {
+    return this.request("/api/v1/users/me/avatar", { method: "DELETE" });
+  }
+
+  getUserAvatarUrl(userId, sha = "") {
+    const base = this._url(`/api/v1/users/${encodeURIComponent(userId)}/avatar`);
+    return sha ? `${base}?v=${encodeURIComponent(sha)}` : base;
+  }
+
+  // --- Friends ---
+  listFriends() {
+    return this.request("/api/v1/friends");
+  }
+
+  sendFriendRequest(handle) {
+    return this.request("/api/v1/friends/request", {
+      method: "POST",
+      body: { handle },
+    });
+  }
+
+  acceptFriendRequest(peerUserId) {
+    return this.request(`/api/v1/friends/${encodeURIComponent(peerUserId)}/accept`, {
+      method: "POST",
+    });
+  }
+
+  removeFriend(peerUserId) {
+    return this.request(`/api/v1/friends/${encodeURIComponent(peerUserId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  blockUser(peerUserId) {
+    return this.request(`/api/v1/friends/${encodeURIComponent(peerUserId)}/block`, {
+      method: "POST",
+    });
+  }
+
+  unblockUser(peerUserId) {
+    return this.request(`/api/v1/friends/${encodeURIComponent(peerUserId)}/block`, {
+      method: "DELETE",
+    });
+  }
+
+  // --- DMs ---
+  listDms() {
+    return this.request("/api/v1/dms");
+  }
+
+  createDm({ peerUserId = undefined, peerHandle = undefined }) {
+    const body = {};
+    if (peerUserId) body.peer_user_id = peerUserId;
+    if (peerHandle) body.peer_handle = peerHandle;
+    return this.request("/api/v1/dms", { method: "POST", body });
+  }
+
+  getDmKeys(dmId) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/keys`);
+  }
+
+  // --- Channels & Read States ---
+  listChannels() {
+    return this.request("/api/v1/channels");
+  }
+
+  listChannelMembers(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/members`);
+  }
+
+  async getChannelCommands(channelId) {
+    const res = await this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/commands`);
+    return {
+      channel_id: res?.channel_id ?? channelId,
+      bots: Array.isArray(res?.bots) ? res.bots : [],
+    };
+  }
+
+  getMyEnvelopes(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/envelopes/me`);
+  }
+
+  listReadStates() {
+    return this.request("/api/v1/read-states");
+  }
+
+  markChannelRead(channelId, lastReadMessageId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/read`, {
+      method: "POST",
+      body: { last_read_message_id: lastReadMessageId },
+    });
+  }
+
+  // --- Messages & Reactions ---
+  listMessages(channelId, { limit = 50, before = "" } = {}) {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (before) params.set("before", before);
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/messages?${params.toString()}`);
+  }
+
+  sendMessage(channelId, envelope) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/messages`, {
+      method: "POST",
+      body: envelope,
+    });
+  }
+
+  deleteMessage(channelId, messageId) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  addReaction(channelId, messageId, reactionEnvelope) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}/reactions`,
+      { method: "POST", body: reactionEnvelope },
+    );
+  }
+
+  // --- Commands (dispatched as ciphertext message envelopes when channel E2EE is active) ---
+  sendCommandEnvelope(channelId, envelope) {
+    return this.sendMessage(channelId, { ...envelope, message_type: envelope.message_type ?? "default" });
+  }
+
+  // --- Polls ---
+  createPoll(channelId, pollEnvelope) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/polls`, {
+      method: "POST",
+      body: pollEnvelope,
+    });
+  }
+
+  votePoll(pollId, optionId) {
+    return this.request(`/api/v1/polls/${encodeURIComponent(pollId)}/vote`, {
+      method: "POST",
+      body: { option_id: optionId },
+    });
+  }
+
+  closePoll(pollId) {
+    return this.request(`/api/v1/polls/${encodeURIComponent(pollId)}/close`, {
+      method: "POST",
+    });
+  }
+
+  // --- Encrypted Attachments ---
+  uploadEncryptedAttachment(channelId, encryptedBytes, attachmentId = null) {
+    const headers = { "Content-Type": "application/octet-stream" };
+    if (attachmentId) headers["X-Attachment-Id"] = attachmentId;
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/attachments`, {
+      method: "POST",
+      rawBody: encryptedBytes,
+      headers,
+    });
+  }
+
+  downloadEncryptedAttachment(attachmentId) {
+    return this.request(`/api/v1/attachments/${encodeURIComponent(attachmentId)}`, {
+      responseType: "arrayBuffer",
+    });
+  }
+
+  // --- Rooms / Campfire Audio-Only & 2D Video ---
+  joinRoom(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/join`, {
+      method: "POST",
+      body: {},
+    });
+  }
+
+  leaveRoom(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/leave`, {
+      method: "POST",
+      body: {},
+    });
+  }
+}
