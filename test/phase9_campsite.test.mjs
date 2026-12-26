@@ -192,7 +192,8 @@ test("canonicalJsonCompact matches Python json.dumps byte-for-byte on Unicode, e
   const sample = {
     z: [1, -42, 0, true, false, null],
     a: "Hello 🔥 café 世界",
-    ctrl: 'quote " slash \\ \n\t\r\b\f\x00\x1f',
+    ctrl: 'quote " slash \\ \n\t\r\b\f\x00\x1f\x7f',
+    delOnly: "\x7f",
     nested: { b: 2, a: 1, "🔑": "value", "é": "latin" },
     intKey: 9007199254740991,
     negZero: -0,
@@ -209,8 +210,13 @@ test("canonicalJsonCompact matches Python json.dumps byte-for-byte on Unicode, e
   assert.equal(jsCanonical.includes('"negZero":0'), true);
   assert.equal(jsCanonical.includes("\\u0000"), true);
   assert.equal(jsCanonical.includes("\\u001f"), true);
+  assert.equal(jsCanonical.includes("\\u007f"), true);
+  assert.equal(jsCanonical.includes("\x7f"), false);
 
-  // Cross-verify byte-for-byte against Python 3 when present.
+  // Cross-verify byte-for-byte against Python 3 including 0x7F (DEL) and all 0x00..0xFF code points.
+  const allLatin1 = {
+    all: Array.from({ length: 256 }, (_, i) => String.fromCharCode(i)).join(""),
+  };
   const pyOut = execFileSync(
     "python3",
     [
@@ -224,6 +230,28 @@ test("canonicalJsonCompact matches Python json.dumps byte-for-byte on Unicode, e
     { input: JSON.stringify(sample), encoding: "utf8" },
   );
   assert.equal(jsCanonical, pyOut);
+  const pyAllOut = execFileSync(
+    "python3",
+    [
+      "-c",
+      [
+        "import json, sys",
+        "obj = json.loads(sys.stdin.read())",
+        "sys.stdout.write(json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=True))",
+      ].join("; "),
+    ],
+    { input: JSON.stringify(allLatin1), encoding: "utf8" },
+  );
+  assert.equal(canonicalJsonCompact(allLatin1), pyAllOut);
+  const pyDelOut = execFileSync(
+    "python3",
+    [
+      "-c",
+      'import json, sys; sys.stdout.write(json.dumps({"del": "\\x7f"}, sort_keys=True, separators=(",", ":"), ensure_ascii=True))',
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(canonicalJsonCompact({ del: "\x7f" }), pyDelOut);
   assert.throws(() => canonicalJsonCompact({ bad: Number.NaN }), TypeError);
 });
 
@@ -355,6 +383,33 @@ test("validateAndVerifyServerCardEnvelope enforces schema, HTTPS, origin, TTL, P
     (await validateAndVerifyServerCardEnvelope({ card: envelope.card, signature: toBase64(new Uint8Array(100)) }, { now })).code,
     "invalid_signature_length",
   );
+
+  // Fail closed when crypto.subtle is unavailable unless explicit test override is passed.
+  const origCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  Object.defineProperty(globalThis, "crypto", {
+    value: { subtle: undefined },
+    configurable: true,
+    writable: true,
+  });
+  try {
+    const noSubtleRes = await validateAndVerifyServerCardEnvelope(envelope, { now });
+    assert.equal(noSubtleRes.ok, false);
+    assert.equal(noSubtleRes.reason, "crypto_subtle_unavailable");
+    assert.equal(noSubtleRes.code, "crypto_subtle_unavailable");
+
+    const overrideRes = await validateAndVerifyServerCardEnvelope(envelope, {
+      now,
+      allowMissingSubtle: true,
+    });
+    assert.equal(overrideRes.ok, true);
+    assert.equal(overrideRes.signatureVerified, false);
+  } finally {
+    if (origCryptoDesc) {
+      Object.defineProperty(globalThis, "crypto", origCryptoDesc);
+    } else {
+      delete globalThis.crypto;
+    }
+  }
 });
 
 test("buildMutualEdges, filterDirectoryCards, layoutConstellationNodes & renderConstellationCanvas", () => {
@@ -588,6 +643,8 @@ test("CampfireApp Explore Campsite modal toggles Map/List, filters, renders XSS-
     app.state.user = { id: "u1", username: "alice" };
     app.state.channels = [{ id: "ch1", name: "general", kind: "text", epoch: 1 }];
     app.state.activeChannelId = "ch1";
+    // Start WITHOUT beta.example in federationPeers to verify no synthetic peering.
+    app.state.federationPeers = [];
 
     await app.openCampsiteModal();
     assert.equal(app.state.modal, "campsite");
@@ -600,6 +657,10 @@ test("CampfireApp Explore Campsite modal toggles Map/List, filters, renders XSS-
     const fullText = dom.collectText(dom.root);
     assert.ok(fullText.includes(xssPayload), "Expected raw textContent without double-escaping");
     assert.equal(fullText.includes("&lt;script&gt;"), false);
+    assert.ok(
+      fullText.includes("Unverified in browser"),
+      "Expected unmistakable unverified badge when signatureVerified is false",
+    );
     assert.equal(dom.findAll(dom.root, (n) => n.tagName === "SCRIPT").length, 0);
     // Defense-in-depth: even if state somehow held a javascript: public_link, UI drops it.
     app.state.campsiteCards[0].card.public_link = "javascript:alert(1)";
@@ -609,7 +670,7 @@ test("CampfireApp Explore Campsite modal toggles Map/List, filters, renders XSS-
       0,
     );
 
-    // Toggle to Searchable List view and select Beta Pines.
+    // Toggle to Searchable List view and select unpeered Beta Pines.
     const listBtn = dom.findAll(
       dom.root,
       (n) => n.tagName === "BUTTON" && dom.collectText(n) === "Searchable List",
@@ -617,6 +678,16 @@ test("CampfireApp Explore Campsite modal toggles Map/List, filters, renders XSS-
     assert.ok(listBtn);
     await listBtn.click();
     assert.equal(app.state.campsiteView, "list");
+
+    const listUnverifiedBadges = dom.findAll(
+      dom.root,
+      (n) =>
+        n.className === "badge warning" && dom.collectText(n) === "Unverified in browser",
+    );
+    assert.ok(
+      listUnverifiedBadges.length >= 2,
+      "Expected warning badge on unverified list items and preview panel",
+    );
 
     const betaBtn = dom.findAll(
       dom.root,
@@ -626,7 +697,54 @@ test("CampfireApp Explore Campsite modal toggles Map/List, filters, renders XSS-
     await betaBtn.click();
     assert.equal(app.state.campsiteSelectedDomain, "beta.example");
 
-    // One-click Visit via Portal passes verified card fingerprint & closes modal.
+    // Unpeered card MUST NOT offer "Visit via Portal" or synthesize status: "peered".
+    assert.equal(
+      dom.findAll(dom.root, (n) => n.tagName === "BUTTON" && dom.collectText(n) === "Visit via Portal").length,
+      0,
+    );
+    assert.ok(
+      dom.findAll(dom.root, (n) => n.className === "badge warning" && dom.collectText(n) === "Not peered").length >= 1,
+    );
+    const copyUrlBtn = dom.findAll(
+      dom.root,
+      (n) => n.tagName === "BUTTON" && dom.collectText(n) === "Copy URL",
+    )[0];
+    assert.ok(copyUrlBtn);
+    await copyUrlBtn.click();
+    assert.ok(String(app.state.notice?.text || "").includes("https://beta.example/welcome"));
+
+    const betaEntry = app.state.campsiteCards.find((e) => e.domain === "beta.example");
+    const blockedVisit = await app.visitCampsiteCard(betaEntry);
+    assert.equal(blockedVisit, false);
+    assert.equal(visited.length, 0);
+
+    // Also verify a pending (non-peered) entry cannot be spoofed as peered.
+    app.state.federationPeers = [
+      {
+        domain: "beta.example",
+        rawDomain: "beta.example",
+        base_url: "https://beta.example",
+        community_name: "Beta Pines",
+        fingerprint_sha384: beta.fp,
+        status: "pending",
+      },
+    ];
+    assert.equal(await app.visitCampsiteCard(betaEntry), false);
+    assert.equal(visited.length, 0);
+
+    // Once beta.example IS genuinely peered, "Visit via Portal" is shown and passes the real peer.
+    app.state.federationPeers = [
+      {
+        domain: "beta.example",
+        rawDomain: "beta.example",
+        base_url: "https://beta.example",
+        community_name: "Beta Pines",
+        fingerprint_sha384: beta.fp,
+        status: "peered",
+      },
+    ];
+    app.render();
+
     const visitBtn = dom.findAll(
       dom.root,
       (n) => n.tagName === "BUTTON" && dom.collectText(n) === "Visit via Portal",

@@ -404,6 +404,12 @@ code {
   color: var(--cf-success);
 }
 
+.badge.warning {
+  border-color: var(--cf-warning);
+  color: var(--cf-warning);
+  background: var(--cf-bg-elevated);
+}
+
 .badge.toy {
   border-color: var(--cf-accent);
   color: var(--cf-accent);

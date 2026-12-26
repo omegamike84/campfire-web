@@ -1307,16 +1307,18 @@ export class CampfireApp {
     const card = entry.card;
     const domain = String(card.domain || "").trim().toLowerCase();
     const existing = this.state.federationPeers.find(
-      (p) => String(p.rawDomain || p.domain || "").trim().toLowerCase() === domain,
+      (p) =>
+        p?.status === "peered" &&
+        String(p.rawDomain || p.domain || "").trim().toLowerCase() === domain,
     );
-    const peer = existing || {
-      domain,
-      base_url: card.api_base_url,
-      community_name: card.community_name,
-      fingerprint_sha384: card.server_sig_fingerprint_sha384,
-      status: "peered",
-    };
-    const ok = await this.visitPortal(peer);
+    if (!existing) {
+      this.setNotice(
+        "warning",
+        "This server is not an active peered portal. Copy its URL to connect directly.",
+      );
+      return false;
+    }
+    const ok = await this.visitPortal(existing);
     if (ok && this.state.modal === "campsite") {
       this.state.modal = null;
       this.render();
@@ -1500,6 +1502,17 @@ export class CampfireApp {
               el("div", { className: "campsite-list-head" }, [
                 el("span", { className: "campsite-list-name" }, [safeName]),
                 el("span", { className: "badge" }, [hopLabel]),
+                !entry.signatureVerified
+                  ? el(
+                      "span",
+                      {
+                        className: "badge warning",
+                        title:
+                          "Browser JS does not run native ML-DSA-65 verification unless a PQ verifier hook is configured.",
+                      },
+                      ["Unverified in browser"],
+                    )
+                  : el("span", { className: "badge live" }, ["Signature verified"]),
                 el("span", { className: stats.openSeats > 0 ? "badge live" : "badge" }, [
                   `${stats.totalOccupants}/${stats.totalCapacity} seated`,
                 ]),
@@ -1524,6 +1537,12 @@ export class CampfireApp {
       const safeRooms = Array.isArray(c.listed_rooms) ? c.listed_rooms.slice(0, 32) : [];
       const rawLink = typeof c.public_link === "string" ? sanitizeUrl(c.public_link) : null;
       const safePublicLink = rawLink && rawLink.startsWith("https://") ? rawLink : null;
+      const rawApiBase = typeof c.api_base_url === "string" ? sanitizeUrl(c.api_base_url) : null;
+      const safeCopyUrl =
+        safePublicLink ||
+        (rawApiBase && (rawApiBase.startsWith("https://") || rawApiBase.startsWith("http://"))
+          ? rawApiBase
+          : `https://${safeDomain}`);
       const hopLabel = selectedEntry.isLocal ? "Home Server" : `Hop ${selectedEntry.hop_distance || 1}`;
       const isPeeredLocal = this.state.federationPeers.some(
         (p) =>
@@ -1540,6 +1559,17 @@ export class CampfireApp {
           el("div", { className: "row-inline" }, [
             el("span", { className: "badge" }, [hopLabel]),
             el("span", { className: "badge" }, [c.require_invite ? "Invite Only" : "Open"]),
+            !selectedEntry.signatureVerified
+              ? el(
+                  "span",
+                  {
+                    className: "badge warning",
+                    title:
+                      "Browser JS does not run native ML-DSA-65 verification unless a PQ verifier hook is configured.",
+                  },
+                  ["Unverified in browser"],
+                )
+              : el("span", { className: "badge live" }, ["Signature verified"]),
             isPeeredLocal ? el("span", { className: "badge live" }, ["Peered"]) : null,
           ]),
         ]),
@@ -1589,7 +1619,7 @@ export class CampfireApp {
             )
           : el("div", { className: "muted" }, ["No public rooms listed."]),
         el("div", { className: "row-inline" }, [
-          !selectedEntry.isLocal
+          !selectedEntry.isLocal && isPeeredLocal
             ? el(
                 "button",
                 {
@@ -1601,7 +1631,31 @@ export class CampfireApp {
                 },
                 ["Visit via Portal"],
               )
-            : null,
+            : !selectedEntry.isLocal
+              ? el("div", { className: "row-inline" }, [
+                  el("span", { className: "badge warning" }, ["Not peered"]),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      onClick: async () => {
+                        const clip = globalThis.navigator?.clipboard;
+                        if (clip && typeof clip.writeText === "function") {
+                          try {
+                            await clip.writeText(safeCopyUrl);
+                            this.setNotice("info", `Copied URL: ${safeCopyUrl}`);
+                            return;
+                          } catch {
+                            // Fall through to manual copy notice.
+                          }
+                        }
+                        this.setNotice("info", `Server URL: ${safeCopyUrl}`);
+                      },
+                    },
+                    ["Copy URL"],
+                  ),
+                ])
+              : null,
           el("button", { type: "button", onClick: close }, ["Close"]),
         ]),
       ]);

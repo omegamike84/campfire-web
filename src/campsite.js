@@ -94,10 +94,10 @@ function escapeJsonStringAscii(str) {
       out += "\\r";
     } else if (code === 0x09) {
       out += "\\t";
-    } else if (code < 0x20 || code >= 0x80) {
+    } else if (code < 0x20 || code >= 0x7f) {
       // Iterating UTF-16 code units emits lowercase \uXXXX escapes and proper
-      // surrogate pairs (e.g. U+1F525 -> \ud83d\udd25), matching Python 3
-      // `json.dumps(..., ensure_ascii=True)` byte-for-byte.
+      // surrogate pairs (e.g. U+1F525 -> \ud83d\udd25) and escapes DEL (0x7f ->
+      // \u007f), matching Python 3 `json.dumps(..., ensure_ascii=True)` byte-for-byte.
       out += `\\u${code.toString(16).padStart(4, "0")}`;
     } else {
       out += str[i];
@@ -399,6 +399,7 @@ export async function validateAndVerifyServerCardEnvelope(
     expectedDomain = null,
     expectedFingerprint = null,
     now = new Date(),
+    allowMissingSubtle = false,
   } = {},
 ) {
   if (!isPlainObject(envelope)) {
@@ -532,7 +533,16 @@ export async function validateAndVerifyServerCardEnvelope(
   }
 
   const computedFp = await computeSha384Hex(pubKeyBytes);
-  if (computedFp !== null && !constantTimeEqual(computedFp, fpHex)) {
+  if (computedFp === null) {
+    if (!allowMissingSubtle) {
+      return {
+        ok: false,
+        code: "crypto_subtle_unavailable",
+        reason: "crypto_subtle_unavailable",
+        error: "crypto.subtle is unavailable; cannot verify server_sig_fingerprint_sha384.",
+      };
+    }
+  } else if (!constantTimeEqual(computedFp, fpHex)) {
     return {
       ok: false,
       code: "fingerprint_mismatch",
