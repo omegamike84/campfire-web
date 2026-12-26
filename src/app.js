@@ -525,24 +525,36 @@ export class CampfireApp {
         this.state.customRooms = this.state.customRooms.filter((r) => r.scene_id !== payload.scene_id);
       }
       this.render();
-    } else if (frame.type === "channel_updated" && payload.channel_id) {
-      const incomingAi = Array.isArray(payload.ai_agents)
-        ? payload.ai_agents.map(normalizeAiAgentBadge).filter(Boolean)
-        : null;
-      this.state.channels = this.state.channels.map((c) => {
-        if (c.id !== payload.channel_id) return c;
-        const botNames = Array.isArray(payload.bot_names) ? payload.bot_names : (c.botNames ?? []);
-        const botCount = Number(payload.bot_count ?? botNames.length ?? c.botCount ?? 0);
-        const hasBots = Boolean(payload.has_bots ?? botCount > 0);
-        return {
-          ...c,
-          hasBots,
-          botCount,
-          botNames,
-          aiAgents: incomingAi !== null ? incomingAi : this._getChannelAiAgents(c),
-        };
-      });
-      this.render();
+    } else if (frame.type === "channel_updated") {
+      const chObj =
+        payload.channel && typeof payload.channel === "object"
+          ? payload.channel
+          : payload;
+      const chId = chObj.id ?? chObj.channel_id;
+      if (chId) {
+        const incomingAi = Array.isArray(chObj.ai_agents)
+          ? chObj.ai_agents.map(normalizeAiAgentBadge).filter(Boolean)
+          : null;
+        this.state.channels = this.state.channels.map((c) => {
+          if (c.id !== chId) return c;
+          const botNames = Array.isArray(chObj.bot_names) ? chObj.bot_names : (c.botNames ?? []);
+          const botCount = Number(chObj.bot_count ?? botNames.length ?? c.botCount ?? 0);
+          const hasBots = Boolean(chObj.has_bots ?? botCount > 0);
+          return {
+            ...c,
+            hasBots,
+            botCount,
+            botNames,
+            aiAgents: incomingAi !== null ? incomingAi : this._getChannelAiAgents(c),
+          };
+        });
+        this.render();
+      }
+    } else if (frame.type === "server_settings_updated") {
+      if (typeof payload.ai_agents_enabled === "boolean") {
+        this.state.aiAgentsEnabled = payload.ai_agents_enabled;
+        this.render();
+      }
     } else if (
       frame.type === "ai_memory_request" ||
       frame.type === "ai_memory_forget" ||
@@ -603,20 +615,11 @@ export class CampfireApp {
 
   _resolveAiAgentForMessage(message, ch) {
     if (!message || typeof message !== "object") return null;
-    const direct = normalizeAiAgentBadge(message.aiAgent ?? message.ai_agent);
-    if (direct) return direct;
     const agents = this._getChannelAiAgents(ch);
     if (!agents.length) return null;
     const senderId = message.sender_user_id ?? message.senderId ?? null;
-    if (senderId) {
-      const byId = agents.find((a) => a.bot_user_id === String(senderId));
-      if (byId) return byId;
-    }
-    if (message.isBot && message.author) {
-      const author = String(message.author);
-      return agents.find((a) => a.username === author || a.display_name === author) ?? null;
-    }
-    return null;
+    if (!senderId) return null;
+    return agents.find((a) => a.bot_user_id === String(senderId)) ?? null;
   }
 
   openAiAgentsModal(agent = null) {

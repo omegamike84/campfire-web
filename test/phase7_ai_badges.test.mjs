@@ -307,6 +307,21 @@ test("channel header badge opens modal with View/Forget controls and safe XSS-fr
         { id: "m2", author: "ollama-helper", isBot: true, sender_user_id: "bot-local", time: "12:01", text: "Hi!" },
         // Human user impersonating display name must NOT get AI badge
         { id: "m3", author: "Scribe", isBot: false, sender_user_id: "u-impostor", time: "12:02", text: "Fake" },
+        // Bot or human with matching username/display_name but non-matching sender_user_id must NOT get AI badge
+        { id: "m4", author: "scribe", isBot: true, sender_user_id: "u-fake-bot", time: "12:03", text: "Spoofed bot name" },
+        // Spoofed message.aiAgent / message.ai_agent properties must NOT be trusted
+        {
+          id: "m5",
+          author: "alice",
+          isBot: false,
+          sender_user_id: "u-alice",
+          time: "12:04",
+          text: "Spoofed direct badge",
+          aiAgent: { bot_user_id: "bot-cloud", provider_type: "local", provider_label: "Ollama" },
+          ai_agent: { bot_user_id: "bot-cloud", provider_type: "cloud", provider_label: "FakeCloud" },
+        },
+        // Matching author name without sender_user_id must NOT get AI badge
+        { id: "m6", author: "ollama-helper", isBot: true, time: "12:05", text: "Missing sender_user_id" },
       ],
     };
     app.render();
@@ -368,6 +383,7 @@ test("WS ai_memory_* events do not leak other users data, channel_updated update
       "ai_memory_forget",
       "ai_memory_purge",
     ]);
+    assert.equal(KNOWN_WS_EVENTS.has("server_settings_updated"), true);
     for (const ev of PHASE7_WS_EVENTS) {
       assert.equal(KNOWN_WS_EVENTS.has(ev), true);
     }
@@ -425,26 +441,68 @@ test("WS ai_memory_* events do not leak other users data, channel_updated update
     });
     assert.equal(app.state.aiMemoryStatus["bot-2"]?.action, "view");
 
-    // channel_updated updates channel badges live
+    // channel_updated with nested {"channel": {...}} wire format updates channel badges live
     app.handleWsEvent({
       type: "channel_updated",
       payload: {
-        channel_id: "ch-1",
-        has_bots: true,
-        bot_count: 1,
-        bot_names: ["local-ai"],
-        ai_agents: [
-          {
-            bot_user_id: "bot-local",
-            username: "local-ai",
-            display_name: "Local AI",
-            provider_type: "local",
-            provider_label: "Ollama",
-          },
-        ],
+        channel: {
+          id: "ch-1",
+          has_bots: true,
+          bot_count: 1,
+          bot_names: ["local-ai"],
+          ai_agents: [
+            {
+              bot_user_id: "bot-local",
+              username: "local-ai",
+              display_name: "Local AI",
+              provider_type: "local",
+              provider_label: "Ollama",
+            },
+          ],
+        },
       },
     });
     assert.ok(env.findText(env.root).includes("[AI Agent · Local: Ollama]"));
+    assert.equal(app.state.channels[0].hasBots, true);
+    assert.equal(app.state.channels[0].botCount, 1);
+    assert.deepEqual(app.state.channels[0].botNames, ["local-ai"]);
+    assert.equal(app.state.channels[0].aiAgents.length, 1);
+
+    // channel_updated also clears badges when nested payload reports empty ai_agents
+    app.handleWsEvent({
+      type: "channel_updated",
+      payload: {
+        channel: {
+          id: "ch-1",
+          has_bots: false,
+          bot_count: 0,
+          bot_names: [],
+          ai_agents: [],
+        },
+      },
+    });
+    assert.equal(env.findText(env.root).includes("[AI Agent · Local: Ollama]"), false);
+    assert.equal(app.state.channels[0].hasBots, false);
+    assert.equal(app.state.channels[0].botCount, 0);
+    assert.deepEqual(app.state.channels[0].aiAgents, []);
+
+    // server_settings_updated toggles aiAgentsEnabled live without clobbering on unrelated updates
+    assert.equal(app.state.aiAgentsEnabled, true);
+    app.handleWsEvent({
+      type: "server_settings_updated",
+      payload: { community_name: "Campfire", ai_agents_enabled: false },
+    });
+    assert.equal(app.state.aiAgentsEnabled, false);
+    app.handleWsEvent({
+      type: "server_settings_updated",
+      payload: { community_name: "Campfire Updated" },
+    });
+    assert.equal(app.state.aiAgentsEnabled, false);
+    app.handleWsEvent({
+      type: "server_settings_updated",
+      payload: { ai_agents_enabled: true },
+    });
+    assert.equal(app.state.aiAgentsEnabled, true);
 
     // Event buffer is bounded
     for (let i = 0; i < 30; i += 1) {

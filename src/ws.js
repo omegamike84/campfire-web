@@ -26,6 +26,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     "presence_update",
     "occupancy_update",
     "channel_updated",
+    "server_settings_updated",
     "message_created",
     "message_updated",
     "message_deleted",
