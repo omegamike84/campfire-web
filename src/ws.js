@@ -13,12 +13,19 @@ export const PHASE6_WS_EVENTS = Object.freeze([
   "custom_room_updated",
 ]);
 
+export const PHASE7_WS_EVENTS = Object.freeze([
+  "ai_memory_request",
+  "ai_memory_forget",
+  "ai_memory_purge",
+]);
+
 export const KNOWN_WS_EVENTS = Object.freeze(
   new Set([
     "auth_ok",
     "pong",
     "presence_update",
     "occupancy_update",
+    "channel_updated",
     "message_created",
     "message_updated",
     "message_deleted",
@@ -26,6 +33,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     "cek_rotation_required",
     "dm_thread_created",
     ...PHASE6_WS_EVENTS,
+    ...PHASE7_WS_EVENTS,
   ]),
 );
 

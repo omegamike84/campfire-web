@@ -53,6 +53,73 @@ import { CampfireWsClient, extractWsPayload } from "./ws.js";
 
 const MIN_GROUP_DM_PICK = 2;
 const MAX_GROUP_DM_PICK = 15;
+const MAX_AI_MEMORY_EVENTS = 20;
+const MAX_AI_MEMORY_JSON_CHARS = 16384;
+
+export const AI_AGENT_BOUNDARY_TOOLTIP =
+  "Text-channel CEK only — zero voice, video, or 3D access.";
+
+export function normalizeAiAgentBadge(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const botUserId = raw.bot_user_id || raw.botUserId || raw.id || "";
+  if (!botUserId) return null;
+  const providerType =
+    String(raw.provider_type ?? raw.providerType ?? "cloud").toLowerCase() === "local"
+      ? "local"
+      : "cloud";
+  const rawLabel =
+    typeof (raw.provider_label ?? raw.providerLabel) === "string"
+      ? (raw.provider_label ?? raw.providerLabel).trim()
+      : "";
+  const providerLabel = rawLabel || (providerType === "local" ? "Ollama" : "Cloud");
+  const username = typeof raw.username === "string" ? raw.username.trim() : "";
+  const displayName =
+    typeof (raw.display_name ?? raw.displayName) === "string"
+      ? (raw.display_name ?? raw.displayName).trim()
+      : "";
+  return {
+    bot_user_id: String(botUserId),
+    username: username || displayName || "ai-agent",
+    display_name: displayName || username || "AI Agent",
+    provider_type: providerType,
+    provider_label: providerLabel,
+  };
+}
+
+export function formatAiChannelBadge(agent) {
+  const providerType =
+    String(agent?.provider_type ?? agent?.providerType ?? "cloud").toLowerCase() === "local"
+      ? "local"
+      : "cloud";
+  const rawLabel =
+    typeof (agent?.provider_label ?? agent?.providerLabel) === "string"
+      ? (agent.provider_label ?? agent.providerLabel).trim()
+      : "";
+  const kindLabel = providerType === "local" ? "Local" : "Cloud";
+  const provider = rawLabel || (providerType === "local" ? "Ollama" : "Cloud");
+  return `[AI Agent · ${kindLabel}: ${provider}]`;
+}
+
+export function formatAiMessageBadge(agent) {
+  const providerType =
+    String(agent?.provider_type ?? agent?.providerType ?? "cloud").toLowerCase() === "local"
+      ? "local"
+      : "cloud";
+  const rawLabel =
+    typeof (agent?.provider_label ?? agent?.providerLabel) === "string"
+      ? (agent.provider_label ?? agent.providerLabel).trim()
+      : "";
+  const kindLabel = providerType === "local" ? "Local" : "Cloud";
+  const provider = rawLabel || (providerType === "local" ? "Ollama" : "Cloud");
+  return `[AI · ${kindLabel}: ${provider}]`;
+}
+
+export function formatAiBoundaryTooltip(agent) {
+  const norm = normalizeAiAgentBadge(agent);
+  if (!norm) return AI_AGENT_BOUNDARY_TOOLTIP;
+  const kindLabel = norm.provider_type === "local" ? "Local" : "Cloud";
+  return `${norm.display_name} (${kindLabel}: ${norm.provider_label}) — ${AI_AGENT_BOUNDARY_TOOLTIP}`;
+}
 
 const SLASH_COMMANDS = [
   { name: "/help", description: "List available commands" },
@@ -304,7 +371,12 @@ export class CampfireApp {
       call: this.livekit.getState(),
       sidebarOpen: false,
       railOpen: false,
-      modal: null, // null | "themes" | "verify" | "profile" | "new_group" | "group_members"
+      aiAgentsEnabled: false,
+      aiMemoryModalAgent: null,
+      aiMemoryStatus: {},
+      aiMemoryLoading: {},
+      aiMemoryEvents: [],
+      modal: null, // null | "themes" | "verify" | "profile" | "new_group" | "group_members" | "ai_agents"
       verifyFingerprint: "",
       themeImportError: "",
       demoMode: false,
@@ -453,6 +525,195 @@ export class CampfireApp {
         this.state.customRooms = this.state.customRooms.filter((r) => r.scene_id !== payload.scene_id);
       }
       this.render();
+    } else if (frame.type === "channel_updated" && payload.channel_id) {
+      const incomingAi = Array.isArray(payload.ai_agents)
+        ? payload.ai_agents.map(normalizeAiAgentBadge).filter(Boolean)
+        : null;
+      this.state.channels = this.state.channels.map((c) => {
+        if (c.id !== payload.channel_id) return c;
+        const botNames = Array.isArray(payload.bot_names) ? payload.bot_names : (c.botNames ?? []);
+        const botCount = Number(payload.bot_count ?? botNames.length ?? c.botCount ?? 0);
+        const hasBots = Boolean(payload.has_bots ?? botCount > 0);
+        return {
+          ...c,
+          hasBots,
+          botCount,
+          botNames,
+          aiAgents: incomingAi !== null ? incomingAi : this._getChannelAiAgents(c),
+        };
+      });
+      this.render();
+    } else if (
+      frame.type === "ai_memory_request" ||
+      frame.type === "ai_memory_forget" ||
+      frame.type === "ai_memory_purge"
+    ) {
+      const selfId = this.state.user?.id ?? null;
+      const isSelfEvent = Boolean(selfId && payload.user_id && String(payload.user_id) === String(selfId));
+      const botId = payload.bot_user_id ? String(payload.bot_user_id) : "";
+      const action =
+        frame.type === "ai_memory_request"
+          ? "view"
+          : frame.type === "ai_memory_forget"
+            ? "forget"
+            : "ban_purge";
+      // Record metadata only — never leak other users' IDs, memory data, or secrets.
+      this.state.aiMemoryEvents = [
+        ...this.state.aiMemoryEvents.slice(-(MAX_AI_MEMORY_EVENTS - 1)),
+        {
+          type: frame.type,
+          action,
+          bot_user_id: botId || null,
+          isSelf: isSelfEvent,
+          receivedAt: new Date().toISOString(),
+        },
+      ];
+      if (isSelfEvent && botId) {
+        const msg =
+          action === "view"
+            ? "Memory view request queued for AI agent."
+            : action === "forget"
+              ? "Memory forget request queued for AI agent."
+              : "Memory purge requested for AI agent.";
+        this.state.aiMemoryStatus = {
+          ...this.state.aiMemoryStatus,
+          [botId]: {
+            ...(this.state.aiMemoryStatus[botId] ?? {}),
+            kind: action === "view" ? "warning" : "success",
+            action,
+            status: "pending",
+            text: msg,
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      }
+      this.render();
+    }
+  }
+
+  _getChannelAiAgents(ch) {
+    if (!ch || ch.kind !== "text") return [];
+    const list = Array.isArray(ch.aiAgents)
+      ? ch.aiAgents
+      : Array.isArray(ch.ai_agents)
+        ? ch.ai_agents
+        : [];
+    return list.map(normalizeAiAgentBadge).filter(Boolean);
+  }
+
+  _resolveAiAgentForMessage(message, ch) {
+    if (!message || typeof message !== "object") return null;
+    const direct = normalizeAiAgentBadge(message.aiAgent ?? message.ai_agent);
+    if (direct) return direct;
+    const agents = this._getChannelAiAgents(ch);
+    if (!agents.length) return null;
+    const senderId = message.sender_user_id ?? message.senderId ?? null;
+    if (senderId) {
+      const byId = agents.find((a) => a.bot_user_id === String(senderId));
+      if (byId) return byId;
+    }
+    if (message.isBot && message.author) {
+      const author = String(message.author);
+      return agents.find((a) => a.username === author || a.display_name === author) ?? null;
+    }
+    return null;
+  }
+
+  openAiAgentsModal(agent = null) {
+    this.state.aiMemoryModalAgent = agent ? normalizeAiAgentBadge(agent) : null;
+    this.state.modal = "ai_agents";
+    this.render();
+  }
+
+  async requestViewAiMemories(botId, { refresh = false } = {}) {
+    const id = String(botId || "").trim();
+    if (!id) return null;
+    this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: true };
+    this.render();
+    try {
+      const res = await this.api.viewMyAiMemories(id, { refresh });
+      const status = res?.status === "fulfilled" ? "fulfilled" : "pending";
+      const responseJson =
+        res && typeof res.response_json === "object" && res.response_json !== null
+          ? res.response_json
+          : null;
+      const text =
+        status === "fulfilled"
+          ? responseJson
+            ? "Agent returned your stored memory snapshot."
+            : "No stored memories reported by this agent."
+          : "View request queued — waiting for AI agent to respond.";
+      this.state.aiMemoryStatus = {
+        ...this.state.aiMemoryStatus,
+        [id]: {
+          kind: status === "fulfilled" ? "success" : "warning",
+          action: "view",
+          status,
+          responseJson,
+          text,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      return res;
+    } catch (err) {
+      this.state.aiMemoryStatus = {
+        ...this.state.aiMemoryStatus,
+        [id]: {
+          kind: "danger",
+          action: "view",
+          status: "error",
+          responseJson: null,
+          text: err?.message || "Failed to request AI agent memories.",
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      return null;
+    } finally {
+      this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: false };
+      this.render();
+    }
+  }
+
+  async requestForgetAiMemories(botId) {
+    const id = String(botId || "").trim();
+    if (!id) return null;
+    this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: true };
+    this.render();
+    try {
+      const res = await this.api.forgetMyAiMemories(id);
+      const status = res?.status === "fulfilled" ? "fulfilled" : "pending";
+      const text =
+        status === "fulfilled"
+          ? "AI agent confirmed deletion of your stored memories."
+          : "Forget request queued — AI agent instructed to delete your memories.";
+      this.state.aiMemoryStatus = {
+        ...this.state.aiMemoryStatus,
+        [id]: {
+          kind: "success",
+          action: "forget",
+          status,
+          responseJson: null,
+          text,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      return res;
+    } catch (err) {
+      this.state.aiMemoryStatus = {
+        ...this.state.aiMemoryStatus,
+        [id]: {
+          kind: "danger",
+          action: "forget",
+          status: "error",
+          responseJson: null,
+          text: err?.message || "Failed to request AI agent memory deletion.",
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      return null;
+    } finally {
+      this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: false };
+      this.render();
     }
   }
 
@@ -586,12 +847,22 @@ export class CampfireApp {
       }
     } else {
       try {
+        const info = await this.api.getServerInfo();
+        this.state.aiAgentsEnabled = Boolean(info?.ai_agents_enabled);
+      } catch {
+        // Fail closed when server info cannot be loaded.
+        this.state.aiAgentsEnabled = false;
+      }
+      try {
         const channels = await this.api.listChannels();
         if (Array.isArray(channels) && channels.length) {
           this.state.channels = channels.map((c) => {
             const botNames = Array.isArray(c.bot_names) ? c.bot_names : [];
             const botCount = Number(c.bot_count ?? botNames.length ?? 0);
             const hasBots = Boolean(c.has_bots ?? botCount > 0);
+            const aiAgents = Array.isArray(c.ai_agents)
+              ? c.ai_agents.map(normalizeAiAgentBadge).filter(Boolean)
+              : [];
             return {
               id: c.id,
               name: c.name,
@@ -599,6 +870,7 @@ export class CampfireApp {
               hasBots,
               botCount,
               botNames,
+              aiAgents,
               unread: Number(c.unread_count || 0),
               epoch: Number(c.current_key_epoch || 1),
             };
@@ -664,6 +936,11 @@ export class CampfireApp {
     this.state.themeImportError = "";
     this.state.sidebarOpen = false;
     this.state.railOpen = false;
+    this.state.aiAgentsEnabled = false;
+    this.state.aiMemoryModalAgent = null;
+    this.state.aiMemoryStatus = {};
+    this.state.aiMemoryLoading = {};
+    this.state.aiMemoryEvents = [];
     this.state.call = this.livekit.getState();
     this.state.view = "auth";
     this.state.modal = null;
@@ -1234,6 +1511,7 @@ export class CampfireApp {
   }
 
   renderMessages() {
+    const ch = this.state.channels.find((c) => c.id === this.state.activeChannelId);
     const messages = this.state.messagesByChannel[this.state.activeChannelId] ?? [];
     if (!messages.length) {
       return el("div", { className: "message-list" }, [
@@ -1248,12 +1526,24 @@ export class CampfireApp {
         const isMention = selfMention && m.text?.includes(selfMention);
         const isToyEvent = m.kind === "toy_event";
         const toyValidation = isToyEvent && m.toyEvent ? validateToyEvent(m.toyEvent) : null;
+        const aiAgent = this._resolveAiAgentForMessage(m, ch);
         return el("div", { className: isMention ? "message-row mention" : "message-row" }, [
           makeAvatarNode(m.author, m.author === this.state.user?.username ? this.state.avatarDataUrl : null),
           el("div", { className: "message-body" }, [
             el("div", { className: "message-meta" }, [
               el("span", { className: "message-author" }, [m.author]),
-              m.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
+              aiAgent
+                ? el(
+                    "span",
+                    {
+                      className: aiAgent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
+                      title: formatAiBoundaryTooltip(aiAgent),
+                    },
+                    [formatAiMessageBadge(aiAgent)],
+                  )
+                : m.isBot
+                  ? el("span", { className: "badge bot" }, ["BOT"])
+                  : null,
               isToyEvent ? el("span", { className: "badge toy" }, ["[Toy]"]) : null,
               el("span", { className: "message-time" }, [m.time]),
             ]),
@@ -1726,6 +2016,7 @@ export class CampfireApp {
     if (!this.state.modal) return null;
     const close = () => {
       this.state.modal = null;
+      this.state.aiMemoryModalAgent = null;
       this.state.themeImportError = "";
       this.render();
     };
@@ -1916,6 +2207,91 @@ export class CampfireApp {
           ]),
         ];
       }
+    } else if (this.state.modal === "ai_agents") {
+      const ch = this.state.channels.find((c) => c.id === this.state.activeChannelId);
+      const agents = this._getChannelAiAgents(ch);
+      title = "AI Agents & Memory Privacy";
+      body = [
+        el("div", { className: "pq-notice" }, [
+          el("strong", {}, ["Zero-Knowledge Boundary: "]),
+          AI_AGENT_BOUNDARY_TOOLTIP,
+        ]),
+        !this.state.aiAgentsEnabled && !this.state.demoMode
+          ? el("div", { className: "muted" }, [
+              "AI agents are currently disabled server-wide. You can still view or forget any previously stored memories.",
+            ])
+          : null,
+        agents.length
+          ? el(
+              "div",
+              { className: "ai-agent-list" },
+              agents.map((agent) => {
+                const statusEntry = this.state.aiMemoryStatus[agent.bot_user_id] ?? null;
+                const isLoading = Boolean(this.state.aiMemoryLoading[agent.bot_user_id]);
+                const jsonText = statusEntry?.responseJson
+                  ? clampText(JSON.stringify(statusEntry.responseJson, null, 2), MAX_AI_MEMORY_JSON_CHARS)
+                  : "";
+                return el("div", { className: "ai-agent-card" }, [
+                  el("div", { className: "ai-agent-card-header" }, [
+                    el("span", { className: "row-inline" }, [
+                      el("strong", {}, [agent.display_name]),
+                      el("span", { className: "muted" }, [`@${agent.username}`]),
+                    ]),
+                    el(
+                      "span",
+                      {
+                        className: agent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
+                        title: formatAiBoundaryTooltip(agent),
+                      },
+                      [formatAiChannelBadge(agent)],
+                    ),
+                  ]),
+                  el("div", { className: "row-inline" }, [
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        disabled: isLoading,
+                        onClick: () => this.requestViewAiMemories(agent.bot_user_id),
+                      },
+                      ["View My AI Memories"],
+                    ),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "danger",
+                        disabled: isLoading,
+                        onClick: () => this.requestForgetAiMemories(agent.bot_user_id),
+                      },
+                      ["Forget My AI Memories"],
+                    ),
+                  ]),
+                  isLoading
+                    ? el("div", { className: "ai-memory-status" }, ["Contacting server…"])
+                    : statusEntry
+                      ? el(
+                          "div",
+                          {
+                            className: `ai-memory-status ${statusEntry.kind || ""}`.trim(),
+                            role: "status",
+                          },
+                          [
+                            el("div", {}, [statusEntry.text]),
+                            jsonText
+                              ? el("pre", { className: "fingerprint-box ai-memory-json" }, [jsonText])
+                              : null,
+                          ],
+                        )
+                      : null,
+                ]);
+              }),
+            )
+          : el("div", { className: "muted" }, ["No AI agents are invited to this text channel."]),
+        el("div", { className: "row-inline" }, [
+          el("button", { type: "button", onClick: close }, ["Close"]),
+        ]),
+      ];
     } else if (this.state.modal === "themes") {
       title = "Theme Settings (13-Token Parity)";
       const allCustomIds = Object.keys(this.themeState.customThemes).sort();
@@ -2004,6 +2380,7 @@ export class CampfireApp {
     const dm = this.state.dms.find((d) => d.channelId === this.state.activeChannelId);
     const headerTitle = ch ? `# ${ch.name}` : dm ? (dm.is_group ? dm.peer : `@ ${dm.peer}`) : "Campfire";
     const isAudioOrVideo = ch && (ch.kind === "campfire" || ch.kind === "video");
+    const channelAiAgents = this._getChannelAiAgents(ch);
 
     return el("div", { className: "workspace" }, [
       this.renderSidebar(),
@@ -2022,6 +2399,19 @@ export class CampfireApp {
               ["☰"],
             ),
             el("span", { className: "pane-title" }, [headerTitle]),
+            ...channelAiAgents.map((agent) =>
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: agent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
+                  title: formatAiBoundaryTooltip(agent),
+                  "aria-label": `${formatAiChannelBadge(agent)} — open AI agent memory controls`,
+                  onClick: () => this.openAiAgentsModal(agent),
+                },
+                [formatAiChannelBadge(agent)],
+              ),
+            ),
             ch?.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
             ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
             dm?.is_group

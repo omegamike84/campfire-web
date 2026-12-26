@@ -359,6 +359,18 @@ export class CampfireApiClient {
     });
   }
 
+  // --- Opt-In AI Agents (User Privacy Controls) ---
+  viewMyAiMemories(botId, { refresh = false } = {}) {
+    const base = `/api/v1/ai-agents/${encodeURIComponent(botId)}/memories/me`;
+    return this.request(refresh ? `${base}?refresh=true` : base);
+  }
+
+  forgetMyAiMemories(botId) {
+    return this.request(`/api/v1/ai-agents/${encodeURIComponent(botId)}/memories/me`, {
+      method: "DELETE",
+    });
+  }
+
   // --- Rooms / Campfire Audio-Only & 2D Video ---
   joinRoom(channelId) {
     return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/join`, {
