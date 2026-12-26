@@ -18,7 +18,15 @@ import {
   summarizeCardRooms,
   validateAndVerifyServerCardEnvelope,
 } from "./campsite.js";
-import { computeSafetyFingerprint, generateAesKeyBytes, getPqStatus, isPqAvailable, PQC_SUITE_VERSION } from "./crypto.js";
+import {
+  computeSafetyFingerprint,
+  fromBase64,
+  generateAesKeyBytes,
+  getPqStatus,
+  isPqAvailable,
+  PQC_SUITE_VERSION,
+  pqSigVerify,
+} from "./crypto.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
 import { renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
 import {
@@ -498,6 +506,7 @@ export class CampfireApp {
       friendHandleInput: "",
       modal: null, // null | "themes" | "verify" | "profile" | "new_group" | "group_members" | "ai_agents" | "campsite"
       verifyFingerprint: "",
+      verifyError: "",
       themeImportError: "",
       demoMode: false,
       campsiteSource: "neighborhood", // "neighborhood" | "nexus"
@@ -536,9 +545,10 @@ export class CampfireApp {
     this.render();
   }
 
-  async initEncryptedCache() {
-    const keyBytes = await generateAesKeyBytes();
-    this.cache = new EncryptedCache({ keyBytes });
+  async initEncryptedCache(options = {}) {
+    const keyBytes = options.keyBytes ?? (await generateAesKeyBytes());
+    this.cache = new EncryptedCache({ keyBytes, adapter: options.adapter ?? null });
+    await this.cache.purgeUnreadable();
   }
 
   _stopToyTimerTick() {
@@ -1256,12 +1266,27 @@ export class CampfireApp {
         total = rawEntries.length;
       }
 
+      const effectiveVerifier =
+        typeof verifierFn === "function"
+          ? verifierFn
+          : isPqAvailable()
+            ? (pubKeyBytes, messageBytes, sigBytes) =>
+                pqSigVerify(messageBytes, sigBytes, pubKeyBytes)
+            : null;
+
       const verifiedCards = [];
       const seenDomains = new Set();
       let rejectedCount = 0;
       for (const raw of rawEntries) {
-        const res = await validateAndVerifyServerCardEnvelope(raw.envelope, { verifierFn });
+        const res = await validateAndVerifyServerCardEnvelope(raw.envelope, {
+          verifierFn: effectiveVerifier,
+        });
         if (!res.ok) {
+          rejectedCount += 1;
+          continue;
+        }
+        // Fail closed: never accept or display unverified third-party Nexus cards.
+        if (source === "nexus" && !raw.isLocal && !res.signatureVerified) {
           rejectedCount += 1;
           continue;
         }
@@ -1287,7 +1312,10 @@ export class CampfireApp {
         this.state.campsiteSelectedDomain = verifiedCards[0]?.domain || "";
       }
       if (verifiedCards.length === 0 && rejectedCount > 0) {
-        this.state.campsiteError = `${rejectedCount} server card(s) failed verification and were hidden.`;
+        this.state.campsiteError =
+          source === "nexus" && !effectiveVerifier
+            ? `Post-quantum verifier unavailable: rejected ${rejectedCount} unverified Nexus server card(s).`
+            : `${rejectedCount} server card(s) failed verification and were hidden.`;
       }
     } catch (err) {
       this.state.campsiteCards = [];
@@ -2192,6 +2220,7 @@ export class CampfireApp {
     this.state.composerText = "";
     this.state.commandMatches = [];
     this.state.verifyFingerprint = "";
+    this.state.verifyError = "";
     this.state.themeImportError = "";
     this.state.sidebarOpen = false;
     this.state.railOpen = false;
@@ -2218,15 +2247,81 @@ export class CampfireApp {
     this.setNotice("success", "Signed out and wiped encrypted local cache.");
   }
 
-  async openVerifyModal() {
-    const pq = getPqStatus();
-    const fp = await computeSafetyFingerprint(
-      `campfire-local:${this.state.user?.username ?? "guest"}:${pq.suite}`,
-      `campfire-peer:${this.state.activeChannelId}`,
-    );
-    this.state.verifyFingerprint = fp;
-    this.state.modal = "verify";
-    this.render();
+  async openVerifyModal(peerUserId = null) {
+    this.state.verifyFingerprint = "";
+    this.state.verifyError = "";
+
+    const failClosed = (message) => {
+      this.state.verifyFingerprint = "";
+      this.state.verifyError = message;
+      this.state.modal = "verify";
+      this.setNotice("warning", message);
+    };
+
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    let targetPeerId = peerUserId ? String(peerUserId).trim() : "";
+    if (!targetPeerId) {
+      const activeDm = this.state.dms.find((d) => d.channelId === this.state.activeChannelId);
+      if (activeDm && Array.isArray(activeDm.participants)) {
+        const peer = activeDm.participants.find((p) => p?.id && String(p.id) !== selfId);
+        if (peer?.id) targetPeerId = String(peer.id);
+      }
+    }
+    if (!targetPeerId) {
+      const members = this.state.channelMembersByChannel?.[this.state.activeChannelId];
+      if (Array.isArray(members)) {
+        const peer = members.find((m) => {
+          const mid = m?.user_id ?? m?.id;
+          return mid && String(mid) !== selfId;
+        });
+        if (peer) targetPeerId = String(peer.user_id ?? peer.id);
+      }
+    }
+
+    if (this.state.demoMode || !selfId || !targetPeerId || targetPeerId === selfId) {
+      failClosed(
+        "Safety fingerprint unavailable: select a peer DM or load real post-quantum identity keys first.",
+      );
+      return;
+    }
+
+    const extractActiveIkSigPubBytes = (keysList) => {
+      if (!Array.isArray(keysList)) return null;
+      const active = keysList.find(
+        (k) => k && !k.revoked_at && typeof k.ik_sig_pub === "string" && k.ik_sig_pub.trim().length > 0,
+      );
+      if (!active) return null;
+      try {
+        const bytes = fromBase64(active.ik_sig_pub.trim());
+        return bytes.byteLength > 0 ? bytes : null;
+      } catch {
+        return null;
+      }
+    };
+
+    try {
+      const [localKeys, peerKeys] = await Promise.all([
+        this.api.listUserKeys(selfId),
+        this.api.listUserKeys(targetPeerId),
+      ]);
+      const localPubBytes = extractActiveIkSigPubBytes(localKeys);
+      const peerPubBytes = extractActiveIkSigPubBytes(peerKeys);
+      if (!localPubBytes || !peerPubBytes) {
+        failClosed(
+          "Safety fingerprint unavailable: active ik_sig_pub key missing for you or your peer.",
+        );
+        return;
+      }
+      const fp = await computeSafetyFingerprint(localPubBytes, peerPubBytes);
+      this.state.verifyFingerprint = fp;
+      this.state.verifyError = "";
+      this.state.modal = "verify";
+      this.render();
+    } catch (err) {
+      failClosed(
+        `Safety fingerprint unavailable: failed to load peer identity keys (${err?.message || "network error"}).`,
+      );
+    }
   }
 
   updateCommandAutocomplete(text) {
@@ -3475,15 +3570,30 @@ export class CampfireApp {
     let cardClass = "modal-card";
     if (this.state.modal === "verify") {
       title = "Safety Fingerprint";
-      body = [
-        el("div", { className: "muted" }, [
-          "Compare this SHA-384 safety number out-of-band with your peer to confirm post-quantum key authenticity.",
-        ]),
-        el("div", { className: "fingerprint-box" }, [this.state.verifyFingerprint]),
-        el("div", { className: "row-inline" }, [
-          el("button", { className: "primary", onClick: close }, ["Done"]),
-        ]),
-      ];
+      if (this.state.verifyError || !this.state.verifyFingerprint) {
+        body = [
+          el("div", { className: "notice warning", role: "alert" }, [
+            this.state.verifyError ||
+              "Safety fingerprint unavailable: peer post-quantum identity keys could not be loaded.",
+          ]),
+          el("div", { className: "muted" }, [
+            "Verification fails closed until both identity keys (ik_sig_pub) are fetched from the server.",
+          ]),
+          el("div", { className: "row-inline" }, [
+            el("button", { className: "primary", onClick: close }, ["Close"]),
+          ]),
+        ];
+      } else {
+        body = [
+          el("div", { className: "muted" }, [
+            "Compare this SHA-384 safety number out-of-band with your peer to confirm post-quantum key authenticity.",
+          ]),
+          el("div", { className: "fingerprint-box" }, [this.state.verifyFingerprint]),
+          el("div", { className: "row-inline" }, [
+            el("button", { className: "primary", onClick: close }, ["Done"]),
+          ]),
+        ];
+      }
     } else if (this.state.modal === "profile") {
       title = "Profile & Avatar";
       const fileInput = el("input", {

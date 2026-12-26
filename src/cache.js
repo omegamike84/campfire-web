@@ -154,6 +154,35 @@ export class EncryptedCache {
     await this._adapter.delete(String(entryKey));
   }
 
+  async purgeUnreadable() {
+    this._assertActive();
+    if (typeof this._adapter.keys !== "function") return 0;
+    const keys = await this._adapter.keys();
+    let removed = 0;
+    for (const key of keys) {
+      const entryKey = String(key);
+      const record = await this._adapter.get(entryKey);
+      if (!record || typeof record.iv !== "string" || typeof record.ciphertext !== "string") {
+        await this._adapter.delete(entryKey);
+        removed += 1;
+        continue;
+      }
+      try {
+        const aad = utf8Encode(`campfire-cache-v1:${entryKey}`);
+        await aesGcmDecrypt(
+          this._keyBytes,
+          fromBase64(record.iv),
+          fromBase64(record.ciphertext),
+          aad,
+        );
+      } catch {
+        await this._adapter.delete(entryKey);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   async wipe() {
     await this._adapter.clear();
     this._keyBytes.fill(0);
