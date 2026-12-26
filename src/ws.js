@@ -6,6 +6,41 @@
  * - First frame sent after open is strictly: {"type":"auth","token":"<jwt>"}.
  */
 
+export const PHASE6_WS_EVENTS = Object.freeze([
+  "dm_members_updated",
+  "dm_removed",
+  "jukebox_updated",
+  "custom_room_updated",
+]);
+
+export const KNOWN_WS_EVENTS = Object.freeze(
+  new Set([
+    "auth_ok",
+    "pong",
+    "presence_update",
+    "occupancy_update",
+    "message_created",
+    "message_updated",
+    "message_deleted",
+    "read_state_updated",
+    "cek_rotation_required",
+    "dm_thread_created",
+    ...PHASE6_WS_EVENTS,
+  ]),
+);
+
+/**
+ * Extract the payload object from either a server envelope
+ * ``{ type, ts, payload: { ... } }`` or a flat event object ``{ type, ... }``.
+ */
+export function extractWsPayload(frame) {
+  if (!frame || typeof frame !== "object") return {};
+  if (frame.payload && typeof frame.payload === "object" && !Array.isArray(frame.payload)) {
+    return frame.payload;
+  }
+  return frame;
+}
+
 export function buildWsUrl(locationLike = globalThis.location, path = "/api/v1/ws") {
   const proto = locationLike?.protocol === "https:" ? "wss:" : "ws:";
   const host = locationLike?.host || "localhost";
@@ -81,6 +116,8 @@ export class CampfireWsClient {
         this._onStatus("connected");
         this._startHeartbeat();
       }
+      // Forward all server events cleanly, including Phase 6 events:
+      // dm_members_updated, dm_removed, jukebox_updated, custom_room_updated.
       this._onEvent(frame);
     });
 

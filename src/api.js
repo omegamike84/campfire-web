@@ -202,8 +202,58 @@ export class CampfireApiClient {
     return this.request("/api/v1/dms", { method: "POST", body });
   }
 
+  createGroupDm(memberUserIds, encryptedName = null) {
+    const body = { member_user_ids: Array.isArray(memberUserIds) ? memberUserIds : [] };
+    if (encryptedName && typeof encryptedName === "object") {
+      const ct = encryptedName.name_ciphertext_b64 ?? encryptedName.nameCiphertextB64 ?? null;
+      const nonce = encryptedName.name_nonce_b64 ?? encryptedName.nameNonceB64 ?? null;
+      if (ct !== null && nonce !== null) {
+        body.name_ciphertext_b64 = ct;
+        body.name_nonce_b64 = nonce;
+      }
+    }
+    return this.request("/api/v1/dms/group", { method: "POST", body });
+  }
+
+  addGroupDmMember(dmId, userId) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/members`, {
+      method: "POST",
+      body: { user_id: userId },
+    });
+  }
+
+  removeGroupDmMember(dmId, userId) {
+    return this.request(
+      `/api/v1/dms/${encodeURIComponent(dmId)}/members/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  updateGroupDmName(dmId, nameCiphertextB64, nameNonceB64) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}`, {
+      method: "PATCH",
+      body: {
+        name_ciphertext_b64: nameCiphertextB64 ?? null,
+        name_nonce_b64: nameNonceB64 ?? null,
+      },
+    });
+  }
+
   getDmKeys(dmId) {
     return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/keys`);
+  }
+
+  // --- Custom Rooms & Jukebox (Zero-Plaintext Encrypted Assets) ---
+  listCustomRooms() {
+    return this.request("/api/v1/custom-rooms");
+  }
+
+  listJukeboxTracks(channelId = null) {
+    if (channelId) {
+      const params = new URLSearchParams({ channel_id: String(channelId) });
+      return this.request(`/api/v1/jukebox/tracks?${params.toString()}`);
+    }
+    return this.request("/api/v1/jukebox/tracks");
   }
 
   // --- Channels & Read States ---

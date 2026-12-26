@@ -22,6 +22,7 @@ export const APP_SHELL_ASSETS = [
   "/src/ws.js",
   "/src/livekit_adapter.js",
   "/src/avatar_crop.js",
+  "/src/toys.js",
 ];
 
 const APP_SHELL_SET = new Set(APP_SHELL_ASSETS);

@@ -20,6 +20,7 @@ const SRC_ASSETS = [
   "ws.js",
   "livekit_adapter.js",
   "avatar_crop.js",
+  "toys.js",
   "styles.css",
   "app.js",
 ];

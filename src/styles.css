@@ -303,6 +303,24 @@ code {
   padding: 0.5rem 0.45rem 0.2rem;
 }
 
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  padding: 0.5rem 0.45rem 0.2rem;
+}
+
+.section-header .section-label {
+  padding: 0;
+}
+
+.compact-btn {
+  padding: 0.15rem 0.45rem;
+  font-size: 0.75em;
+  border-radius: var(--cf-radius-sm);
+}
+
 .nav-item {
   width: 100%;
   text-align: left;
@@ -369,6 +387,12 @@ code {
 .badge.live {
   border-color: var(--cf-success);
   color: var(--cf-success);
+}
+
+.badge.toy {
+  border-color: var(--cf-accent);
+  color: var(--cf-accent);
+  background: var(--cf-bg-surface);
 }
 
 /* Avatars */
@@ -582,6 +606,165 @@ code {
 }
 
 .poll-option.voted {
+  border-color: var(--cf-accent);
+}
+
+/* Declarative Toy Event Card & Room Toys Mini-Panel */
+.toy-event-card {
+  margin-top: 0.35rem;
+  padding: 0.55rem 0.75rem;
+  background: var(--cf-bg-surface);
+  border: 1px solid var(--cf-border);
+  border-left: 3px solid var(--cf-accent);
+  border-radius: var(--cf-radius-sm);
+  font-family: var(--cf-font-mono);
+  font-size: 0.88em;
+  max-width: 520px;
+}
+
+.toys-panel {
+  border-top: 1px solid var(--cf-border);
+  background: var(--cf-bg-surface);
+  padding: 0.65rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.toys-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.toys-tabs {
+  display: flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.toys-tabs button {
+  padding: 0.25rem 0.6rem;
+  font-size: 0.84em;
+}
+
+.toys-tabs button.active {
+  border-color: var(--cf-accent);
+  color: var(--cf-accent);
+  font-weight: 600;
+}
+
+.toys-form-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.toys-form-row .field {
+  min-width: 72px;
+}
+
+.toys-form-row input {
+  padding: 0.32rem 0.5rem;
+  width: 100%;
+}
+
+.toys-num-input {
+  width: 76px;
+}
+
+.toys-label-input {
+  flex: 1;
+  min-width: 130px;
+}
+
+.toys-history {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  max-height: 110px;
+  overflow-y: auto;
+  font-family: var(--cf-font-mono);
+  font-size: 0.84em;
+}
+
+.toys-history-row {
+  padding: 0.25rem 0.45rem;
+  background: var(--cf-bg-elevated);
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+}
+
+.turn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.turn-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.3rem 0.55rem;
+  background: var(--cf-bg-elevated);
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+}
+
+.turn-row.active {
+  border-color: var(--cf-accent);
+  background: var(--cf-mention-bg);
+  font-weight: 600;
+}
+
+.timer-display {
+  font-family: var(--cf-font-mono);
+  font-size: 1.65rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 0.35rem 0.65rem;
+  background: var(--cf-code-bg);
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Group DM Picker & Member List */
+.group-picker-list,
+.group-member-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.group-picker-row,
+.group-member-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.4rem 0.55rem;
+  background: var(--cf-bg-elevated);
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+}
+
+.group-picker-row {
+  cursor: pointer;
+}
+
+.group-picker-row:hover {
   border-color: var(--cf-accent);
 }
 

@@ -27,7 +27,32 @@ import {
   PRESET_ORDER,
   saveThemeState,
 } from "./themes.js";
-import { CampfireWsClient } from "./ws.js";
+import {
+  applyToyEvent,
+  buildAddTurnEvent,
+  buildAdvanceTurnEvent,
+  buildClearTurnEvent,
+  buildTimerEvent,
+  computeTimerRemainingMs,
+  createInitialToysState,
+  DICE_HISTORY_CAP,
+  formatTimerMs,
+  MAX_DICE_COUNT,
+  MAX_DICE_MODIFIER,
+  MAX_DICE_SIDES,
+  MIN_DICE_COUNT,
+  MIN_DICE_SIDES,
+  rollDice,
+  summarizeToyEvent,
+  TIMER_MAX_MS,
+  TIMER_MIN_MS,
+  TURN_TRACKER_CAP,
+  validateToyEvent,
+} from "./toys.js";
+import { CampfireWsClient, extractWsPayload } from "./ws.js";
+
+const MIN_GROUP_DM_PICK = 2;
+const MAX_GROUP_DM_PICK = 15;
 
 const SLASH_COMMANDS = [
   { name: "/help", description: "List available commands" },
@@ -68,9 +93,74 @@ const DEMO_FRIENDS = [
 ];
 
 const DEMO_DMS = [
-  { id: "dm-maya", channelId: "ch-dm-maya", peer: "maya", handle: "maya@campfire.local", presence: "online", unread: 1 },
-  { id: "dm-dev", channelId: "ch-dm-dev", peer: "devon", handle: "devon@campfire.local", presence: "away", unread: 0 },
+  {
+    id: "dm-maya",
+    channelId: "ch-dm-maya",
+    is_group: false,
+    owner_id: null,
+    peer: "maya",
+    handle: "maya@campfire.local",
+    participants: [{ id: "u-maya", username: "maya", handle: "maya@campfire.local", presence: "online" }],
+    presence: "online",
+    unread: 1,
+  },
+  {
+    id: "dm-dev",
+    channelId: "ch-dm-dev",
+    is_group: false,
+    owner_id: null,
+    peer: "devon",
+    handle: "devon@campfire.local",
+    participants: [{ id: "u-dev", username: "devon", handle: "devon@campfire.local", presence: "away" }],
+    presence: "away",
+    unread: 0,
+  },
 ];
+
+function normalizeDmThread(raw, selfUserId = null) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = raw.dm_id || raw.id || raw.channel_id || raw.channelId;
+  const channelId = raw.channel_id || raw.channelId || id;
+  if (!id || !channelId) return null;
+  const isGroup = Boolean(raw.is_group);
+  const rawParticipants = Array.isArray(raw.participants) ? raw.participants : [];
+  const participants = rawParticipants.map((p) => ({
+    id: p.id,
+    username: p.username || p.display_name || p.handle || "member",
+    handle: p.handle || "",
+    display_name: p.display_name || p.username || "member",
+    presence: p.presence || "offline",
+  }));
+  const peerObj = raw.peer && typeof raw.peer === "object" ? raw.peer : null;
+  const peerName = isGroup
+    ? (typeof raw.label === "string" && raw.label.trim()
+        ? raw.label.trim()
+        : (participants.length
+            ? participants
+                .filter((p) => !selfUserId || p.id !== selfUserId)
+                .map((p) => p.username)
+                .slice(0, 3)
+                .join(", ") || "Group DM"
+            : "Group DM"))
+    : (peerObj ? peerObj.username : (typeof raw.peer === "string" ? raw.peer : "DM"));
+  return {
+    id,
+    channelId,
+    is_group: isGroup,
+    owner_id: raw.owner_id ?? null,
+    name_ciphertext_b64: raw.name_ciphertext_b64 ?? null,
+    name_nonce_b64: raw.name_nonce_b64 ?? null,
+    peer: peerName,
+    handle: peerObj?.handle || raw.handle || "",
+    participants,
+    memberCount: isGroup
+      ? Math.max(participants.length, Number(raw.member_count || 0))
+      : Math.max(participants.length, 2),
+    presence: peerObj?.presence || raw.presence || "offline",
+    unread: Number(raw.unread_count ?? raw.unread ?? 0),
+    epoch: Number(raw.current_key_epoch ?? raw.epoch ?? 1),
+  };
+}
 
 function createInitialMessages() {
   return {
@@ -183,6 +273,7 @@ export class CampfireApp {
       },
     });
     this.cache = null;
+    this._toyTimerInterval = null;
 
     this.state = {
       view: "auth", // "auth" | "workspace"
@@ -196,15 +287,24 @@ export class CampfireApp {
       channels: [...DEMO_CHANNELS],
       activeChannelId: DEMO_CHANNELS[0].id,
       friends: [...DEMO_FRIENDS],
-      dms: [...DEMO_DMS],
+      dms: DEMO_DMS.map((d) => ({ ...d, participants: [...d.participants] })),
       commandsByChannel: {},
       messagesByChannel: createInitialMessages(),
+      toysByChannel: {},
+      toysOpen: false,
+      activeToyTab: "dice_tray", // "dice_tray" | "turn_tracker" | "timer"
+      diceDraft: { count: "2", sides: "6", modifier: "0" },
+      turnDraft: { label: "", score: "10" },
+      timerDraftSeconds: "300",
+      groupDraftMemberIds: [],
+      customRooms: [],
+      jukeboxTracksByChannel: {},
       composerText: "",
       commandMatches: [],
       call: this.livekit.getState(),
       sidebarOpen: false,
       railOpen: false,
-      modal: null, // null | "themes" | "verify" | "profile"
+      modal: null, // null | "themes" | "verify" | "profile" | "new_group" | "group_members"
       verifyFingerprint: "",
       themeImportError: "",
       demoMode: false,
@@ -234,14 +334,238 @@ export class CampfireApp {
     this.cache = new EncryptedCache({ keyBytes });
   }
 
+  _stopToyTimerTick() {
+    if (this._toyTimerInterval) {
+      clearInterval(this._toyTimerInterval);
+      this._toyTimerInterval = null;
+    }
+  }
+
+  _syncToyTimerTick() {
+    const chId = this.state.activeChannelId;
+    const toys = chId ? this.state.toysByChannel[chId] : null;
+    const isRunning = Boolean(this.state.toysOpen && toys?.timer?.status === "running");
+    if (isRunning && !this._toyTimerInterval && typeof setInterval === "function") {
+      this._toyTimerInterval = setInterval(() => {
+        const active = this.state.toysByChannel[this.state.activeChannelId];
+        if (!active || active.timer.status !== "running" || !this.state.toysOpen) {
+          this._stopToyTimerTick();
+          return;
+        }
+        if (computeTimerRemainingMs(active.timer, Date.now()) <= 0) {
+          active.timer = { ...active.timer, remainingMs: 0, status: "done", endsAtMs: null };
+          this._stopToyTimerTick();
+        }
+        this.render();
+      }, 1000);
+    } else if (!isRunning) {
+      this._stopToyTimerTick();
+    }
+  }
+
+  getChannelToys(channelId = this.state.activeChannelId) {
+    if (!channelId) return createInitialToysState();
+    if (!this.state.toysByChannel[channelId]) {
+      this.state.toysByChannel[channelId] = createInitialToysState();
+    }
+    return this.state.toysByChannel[channelId];
+  }
+
+  applyChannelToyEvent(channelId, rawEvent, { appendMessage = false, author = null, isBot = false } = {}) {
+    const current = this.getChannelToys(channelId);
+    const res = applyToyEvent(current, rawEvent, Date.now());
+    if (!res.ok) {
+      this.setNotice("warning", res.error || "Rejected invalid toy_event payload.");
+      return res;
+    }
+    this.state.toysByChannel[channelId] = res.state;
+    if (appendMessage && channelId) {
+      const list = this.state.messagesByChannel[channelId] ?? [];
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, "0");
+      const mm = String(now.getMinutes()).padStart(2, "0");
+      list.push({
+        id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        author: author || this.state.user?.username || "you",
+        isBot,
+        time: `${hh}:${mm}`,
+        kind: "toy_event",
+        text: "",
+        toyEvent: res.event,
+        reactions: [],
+      });
+      this.state.messagesByChannel[channelId] = list;
+    }
+    this._syncToyTimerTick();
+    this.render();
+    return res;
+  }
+
+  _upsertDmThread(raw) {
+    const normalized = normalizeDmThread(raw, this.state.user?.id);
+    if (!normalized) return;
+    const idx = this.state.dms.findIndex(
+      (d) => d.id === normalized.id || d.channelId === normalized.channelId,
+    );
+    if (idx >= 0) {
+      this.state.dms = this.state.dms.map((d, i) => (i === idx ? normalized : d));
+    } else {
+      this.state.dms = [...this.state.dms, normalized];
+    }
+  }
+
   handleWsEvent(frame) {
-    if (frame.type === "presence_update" && frame.user_id) {
+    if (!frame || typeof frame !== "object") return;
+    const payload = extractWsPayload(frame);
+    if (frame.type === "presence_update" && payload.user_id) {
       this.state.friends = this.state.friends.map((f) =>
-        f.id === frame.user_id ? { ...f, presence: frame.status } : f,
+        f.id === payload.user_id ? { ...f, presence: payload.status } : f,
       );
       this.render();
     } else if (frame.type === "cek_rotation_required") {
-      this.setNotice("warning", `Key rotation required for channel ${frame.channel_id ?? "unknown"} (epoch + 1).`);
+      this.setNotice("warning", `Key rotation required for channel ${payload.channel_id ?? "unknown"} (epoch + 1).`);
+    } else if (frame.type === "dm_thread_created" || frame.type === "dm_members_updated") {
+      this._upsertDmThread(payload);
+      this.render();
+    } else if (frame.type === "dm_removed") {
+      const removedId = payload.dm_id || payload.channel_id;
+      if (removedId) {
+        this.state.dms = this.state.dms.filter(
+          (d) => d.id !== removedId && d.channelId !== removedId,
+        );
+        delete this.state.messagesByChannel[removedId];
+        delete this.state.toysByChannel[removedId];
+        if (this.state.activeChannelId === removedId) {
+          this.state.activeChannelId = this.state.channels[0]?.id ?? this.state.dms[0]?.channelId ?? null;
+        }
+        this._syncToyTimerTick();
+        this.render();
+      }
+    } else if (frame.type === "jukebox_updated") {
+      const chId = payload.channel_id || "__global__";
+      const existing = this.state.jukeboxTracksByChannel[chId] ?? [];
+      if (payload.action === "deleted" && payload.track_id) {
+        this.state.jukeboxTracksByChannel[chId] = existing.filter((t) => t.id !== payload.track_id);
+      }
+      this.render();
+    } else if (frame.type === "custom_room_updated") {
+      if (payload.action === "deleted" && payload.scene_id) {
+        this.state.customRooms = this.state.customRooms.filter((r) => r.scene_id !== payload.scene_id);
+      }
+      this.render();
+    }
+  }
+
+  async createGroupDmFromDraft() {
+    const uniqueIds = Array.from(new Set(this.state.groupDraftMemberIds));
+    if (uniqueIds.length < MIN_GROUP_DM_PICK || uniqueIds.length > MAX_GROUP_DM_PICK) {
+      this.setNotice("warning", `Select between ${MIN_GROUP_DM_PICK} and ${MAX_GROUP_DM_PICK} friends for a group DM.`);
+      return;
+    }
+    if (this.state.demoMode) {
+      const selfId = this.state.user?.id || "demo-user";
+      const selfName = this.state.user?.username || "wanderer";
+      const picked = this.state.friends.filter((f) => uniqueIds.includes(f.id));
+      const id = `dm-group-${Date.now()}`;
+      const newDm = normalizeDmThread(
+        {
+          dm_id: id,
+          channel_id: id,
+          is_group: true,
+          owner_id: selfId,
+          participants: [
+            { id: selfId, username: selfName, presence: "online" },
+            ...picked.map((f) => ({ id: f.id, username: f.username, handle: f.handle, presence: f.presence })),
+          ],
+          unread_count: 0,
+        },
+        selfId,
+      );
+      this.state.dms = [...this.state.dms, newDm];
+      this.state.activeChannelId = newDm.channelId;
+      this.state.groupDraftMemberIds = [];
+      this.state.modal = null;
+      this.setNotice("success", `Created group DM (${newDm.memberCount} members).`);
+      return;
+    }
+    try {
+      const created = await this.api.createGroupDm(uniqueIds, null);
+      const normalized = normalizeDmThread(created, this.state.user?.id);
+      if (normalized) {
+        this._upsertDmThread(created);
+        this.state.activeChannelId = normalized.channelId;
+      }
+      this.state.groupDraftMemberIds = [];
+      this.state.modal = null;
+      this.setNotice("success", "Group DM created.");
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to create group DM.");
+    }
+  }
+
+  async addMemberToGroupDm(dm, userId) {
+    if (!dm?.is_group || !userId) return;
+    if (this.state.demoMode) {
+      const friend = this.state.friends.find((f) => f.id === userId);
+      if (!friend) return;
+      if (dm.participants.some((p) => p.id === userId)) return;
+      if (dm.participants.length >= 16) {
+        this.setNotice("warning", "Group DM is full (max 16 members).");
+        return;
+      }
+      const nextParticipants = [
+        ...dm.participants,
+        { id: friend.id, username: friend.username, handle: friend.handle, presence: friend.presence },
+      ];
+      this._upsertDmThread({ ...dm, dm_id: dm.id, channel_id: dm.channelId, participants: nextParticipants });
+      this.setNotice("success", `Added ${friend.username} to group DM.`);
+      return;
+    }
+    try {
+      const updated = await this.api.addGroupDmMember(dm.id, userId);
+      this._upsertDmThread(updated);
+      this.setNotice("success", "Added member (CEK rotation triggered).");
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to add member.");
+    }
+  }
+
+  async removeMemberOrLeaveGroupDm(dm, targetUserId = this.state.user?.id) {
+    if (!dm?.is_group || !targetUserId) return;
+    const isSelf = targetUserId === this.state.user?.id;
+    if (this.state.demoMode) {
+      if (isSelf) {
+        this.state.dms = this.state.dms.filter((d) => d.id !== dm.id);
+        delete this.state.messagesByChannel[dm.channelId];
+        delete this.state.toysByChannel[dm.channelId];
+        if (this.state.activeChannelId === dm.channelId) {
+          this.state.activeChannelId = this.state.channels[0]?.id ?? this.state.dms[0]?.channelId ?? null;
+        }
+        this.state.modal = null;
+        this.setNotice("success", "Left group DM.");
+        return;
+      }
+      const nextParticipants = dm.participants.filter((p) => p.id !== targetUserId);
+      this._upsertDmThread({ ...dm, dm_id: dm.id, channel_id: dm.channelId, participants: nextParticipants });
+      this.setNotice("success", "Removed member from group DM.");
+      return;
+    }
+    try {
+      await this.api.removeGroupDmMember(dm.id, targetUserId);
+      if (isSelf) {
+        this.state.dms = this.state.dms.filter((d) => d.id !== dm.id);
+        delete this.state.messagesByChannel[dm.channelId];
+        delete this.state.toysByChannel[dm.channelId];
+        if (this.state.activeChannelId === dm.channelId) {
+          this.state.activeChannelId = this.state.channels[0]?.id ?? this.state.dms[0]?.channelId ?? null;
+        }
+        this.state.modal = null;
+        this.setNotice("success", "Left group DM.");
+      } else {
+        this.setNotice("success", "Removed member (CEK rotation triggered).");
+      }
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to update group DM members.");
     }
   }
 
@@ -257,7 +581,7 @@ export class CampfireApp {
         this.state.channels = DEMO_CHANNELS.map((c) => ({ ...c, botNames: [...c.botNames] }));
         this.state.activeChannelId = this.state.channels[0].id;
         this.state.friends = DEMO_FRIENDS.map((f) => ({ ...f }));
-        this.state.dms = DEMO_DMS.map((d) => ({ ...d }));
+        this.state.dms = DEMO_DMS.map((d) => ({ ...d, participants: [...d.participants] }));
         this.state.messagesByChannel = createInitialMessages();
       }
     } else {
@@ -284,6 +608,16 @@ export class CampfireApp {
       } catch {
         // Keep fallback UI state and inform user.
       }
+      try {
+        const dms = await this.api.listDms();
+        if (Array.isArray(dms)) {
+          this.state.dms = dms
+            .map((d) => normalizeDmThread(d, user?.id))
+            .filter(Boolean);
+        }
+      } catch {
+        // Non-fatal if DMs list is unavailable.
+      }
       this.ws.connect();
     }
     this.render();
@@ -297,6 +631,7 @@ export class CampfireApp {
     } catch {
       // Proceed with local wipe regardless of server reachability.
     }
+    this._stopToyTimerTick();
     this.ws.disconnect();
     await this.livekit.leave();
     this.api.clearTokens();
@@ -314,6 +649,15 @@ export class CampfireApp {
     this.state.dms = [];
     this.state.commandsByChannel = {};
     this.state.messagesByChannel = {};
+    this.state.toysByChannel = {};
+    this.state.toysOpen = false;
+    this.state.activeToyTab = "dice_tray";
+    this.state.diceDraft = { count: "2", sides: "6", modifier: "0" };
+    this.state.turnDraft = { label: "", score: "10" };
+    this.state.timerDraftSeconds = "300";
+    this.state.groupDraftMemberIds = [];
+    this.state.customRooms = [];
+    this.state.jukeboxTracksByChannel = {};
     this.state.composerText = "";
     this.state.commandMatches = [];
     this.state.verifyFingerprint = "";
@@ -687,6 +1031,7 @@ export class CampfireApp {
                 this.state.activeChannelId = ch.id;
                 this.state.sidebarOpen = false;
                 ch.unread = 0;
+                this._syncToyTimerTick();
                 this.render();
               },
             },
@@ -701,7 +1046,22 @@ export class CampfireApp {
             ],
           ),
         ),
-        el("div", { className: "section-label" }, ["Direct Messages"]),
+        el("div", { className: "section-header" }, [
+          el("span", { className: "section-label" }, ["Direct Messages"]),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "compact-btn",
+              onClick: () => {
+                this.state.groupDraftMemberIds = [];
+                this.state.modal = "new_group";
+                this.render();
+              },
+            },
+            ["New Group"],
+          ),
+        ]),
         ...this.state.dms.map((dm) =>
           el(
             "button",
@@ -711,15 +1071,21 @@ export class CampfireApp {
                 this.state.activeChannelId = dm.channelId;
                 this.state.sidebarOpen = false;
                 dm.unread = 0;
+                this._syncToyTimerTick();
                 this.render();
               },
             },
             [
               el("span", { className: "nav-item-main" }, [
-                makeAvatarNode(dm.peer, null, "sm"),
+                makeAvatarNode(dm.is_group ? "G" : dm.peer, null, "sm"),
                 dm.peer,
               ]),
-              dm.unread > 0 ? el("span", { className: "badge unread" }, [String(dm.unread)]) : null,
+              el("span", { className: "row-inline" }, [
+                dm.is_group
+                  ? el("span", { className: "badge" }, [String(dm.memberCount || dm.participants?.length || 0)])
+                  : null,
+                dm.unread > 0 ? el("span", { className: "badge unread" }, [String(dm.unread)]) : null,
+              ]),
             ],
           ),
         ),
@@ -880,15 +1246,23 @@ export class CampfireApp {
       { className: "message-list" },
       messages.map((m) => {
         const isMention = selfMention && m.text?.includes(selfMention);
+        const isToyEvent = m.kind === "toy_event";
+        const toyValidation = isToyEvent && m.toyEvent ? validateToyEvent(m.toyEvent) : null;
         return el("div", { className: isMention ? "message-row mention" : "message-row" }, [
           makeAvatarNode(m.author, m.author === this.state.user?.username ? this.state.avatarDataUrl : null),
           el("div", { className: "message-body" }, [
             el("div", { className: "message-meta" }, [
               el("span", { className: "message-author" }, [m.author]),
               m.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
+              isToyEvent ? el("span", { className: "badge toy" }, ["[Toy]"]) : null,
               el("span", { className: "message-time" }, [m.time]),
             ]),
             m.text ? el("div", { className: "message-text" }, [renderMarkdownToFragment(m.text)]) : null,
+            isToyEvent
+              ? el("div", { className: "toy-event-card" }, [
+                  toyValidation?.ok ? summarizeToyEvent(toyValidation.event) : "Unsupported or invalid toy event",
+                ])
+              : null,
             m.embed ? this.renderEmbed(m.embed) : null,
             m.poll ? this.renderPoll(m.poll) : null,
             Array.isArray(m.reactions) && m.reactions.length
@@ -915,6 +1289,329 @@ export class CampfireApp {
         ]);
       }),
     );
+  }
+
+  renderToysPanel() {
+    if (!this.state.toysOpen) return null;
+    const chId = this.state.activeChannelId;
+    const toys = this.getChannelToys(chId);
+    const activeTab = this.state.activeToyTab;
+
+    const tabs = el("div", { className: "toys-tabs" }, [
+      el(
+        "button",
+        {
+          type: "button",
+          className: activeTab === "dice_tray" ? "active" : "",
+          onClick: () => {
+            this.state.activeToyTab = "dice_tray";
+            this.render();
+          },
+        },
+        ["Dice Tray"],
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: activeTab === "turn_tracker" ? "active" : "",
+          onClick: () => {
+            this.state.activeToyTab = "turn_tracker";
+            this.render();
+          },
+        },
+        ["Turn Tracker"],
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: activeTab === "timer" ? "active" : "",
+          onClick: () => {
+            this.state.activeToyTab = "timer";
+            this.render();
+          },
+        },
+        ["Timer"],
+      ),
+    ]);
+
+    let body = null;
+    if (activeTab === "dice_tray") {
+      const countInput = el("input", {
+        type: "number",
+        className: "toys-num-input",
+        min: String(MIN_DICE_COUNT),
+        max: String(MAX_DICE_COUNT),
+        value: this.state.diceDraft.count,
+        onInput: (e) => {
+          this.state.diceDraft.count = e.target.value;
+        },
+      });
+      const sidesInput = el("input", {
+        type: "number",
+        className: "toys-num-input",
+        min: String(MIN_DICE_SIDES),
+        max: String(MAX_DICE_SIDES),
+        value: this.state.diceDraft.sides,
+        onInput: (e) => {
+          this.state.diceDraft.sides = e.target.value;
+        },
+      });
+      const modInput = el("input", {
+        type: "number",
+        className: "toys-num-input",
+        min: String(-MAX_DICE_MODIFIER),
+        max: String(MAX_DICE_MODIFIER),
+        value: this.state.diceDraft.modifier,
+        onInput: (e) => {
+          this.state.diceDraft.modifier = e.target.value;
+        },
+      });
+      const historyRows = [...toys.diceHistory].reverse();
+      body = el("div", { className: "field" }, [
+        el(
+          "form",
+          {
+            className: "toys-form-row",
+            onSubmit: (e) => {
+              e.preventDefault();
+              try {
+                const event = rollDice({
+                  count: Number.parseInt(this.state.diceDraft.count, 10),
+                  sides: Number.parseInt(this.state.diceDraft.sides, 10),
+                  modifier: Number.parseInt(this.state.diceDraft.modifier || "0", 10),
+                });
+                this.applyChannelToyEvent(chId, event, { appendMessage: true });
+              } catch (err) {
+                this.setNotice("warning", err?.message || "Invalid dice parameters.");
+              }
+            },
+          },
+          [
+            el("div", { className: "field" }, [el("label", {}, [`Dice (${MIN_DICE_COUNT}–${MAX_DICE_COUNT})`]), countInput]),
+            el("div", { className: "field" }, [el("label", {}, [`Sides (${MIN_DICE_SIDES}–${MAX_DICE_SIDES})`]), sidesInput]),
+            el("div", { className: "field" }, [el("label", {}, ["Modifier"]), modInput]),
+            el("button", { type: "submit", className: "primary" }, ["Roll"]),
+          ],
+        ),
+        el("div", { className: "muted" }, [`History (${historyRows.length}/${DICE_HISTORY_CAP}, CSPRNG)`]),
+        historyRows.length
+          ? el(
+              "div",
+              { className: "toys-history" },
+              historyRows.map((ev) =>
+                el("div", { className: "toys-history-row" }, [summarizeToyEvent(ev)]),
+              ),
+            )
+          : el("div", { className: "muted" }, ["No rolls yet."]),
+      ]);
+    } else if (activeTab === "turn_tracker") {
+      const tracker = toys.turnTracker;
+      const labelInput = el("input", {
+        type: "text",
+        className: "toys-label-input",
+        maxlength: "64",
+        placeholder: "Participant name",
+        value: this.state.turnDraft.label,
+        onInput: (e) => {
+          this.state.turnDraft.label = e.target.value;
+        },
+      });
+      const scoreInput = el("input", {
+        type: "number",
+        className: "toys-num-input",
+        value: this.state.turnDraft.score,
+        onInput: (e) => {
+          this.state.turnDraft.score = e.target.value;
+        },
+      });
+      body = el("div", { className: "field" }, [
+        el(
+          "form",
+          {
+            className: "toys-form-row",
+            onSubmit: (e) => {
+              e.preventDefault();
+              try {
+                const ev = buildAddTurnEvent(tracker, {
+                  label: this.state.turnDraft.label,
+                  score: Number(this.state.turnDraft.score),
+                });
+                this.state.turnDraft.label = "";
+                this.applyChannelToyEvent(chId, ev, { appendMessage: true });
+              } catch (err) {
+                this.setNotice("warning", err?.message || "Could not add turn entry.");
+              }
+            },
+          },
+          [
+            el("div", { className: "field" }, [el("label", {}, ["Name"]), labelInput]),
+            el("div", { className: "field" }, [el("label", {}, ["Initiative"]), scoreInput]),
+            el("button", { type: "submit", className: "primary" }, ["Add"]),
+            el(
+              "button",
+              {
+                type: "button",
+                disabled: tracker.entries.length === 0,
+                onClick: () => {
+                  const ev = buildAdvanceTurnEvent(tracker);
+                  this.applyChannelToyEvent(chId, ev, { appendMessage: true });
+                },
+              },
+              ["Next Turn"],
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "danger",
+                disabled: tracker.entries.length === 0,
+                onClick: () => {
+                  const ev = buildClearTurnEvent(tracker);
+                  this.applyChannelToyEvent(chId, ev, { appendMessage: true });
+                },
+              },
+              ["Clear"],
+            ),
+          ],
+        ),
+        el("div", { className: "muted" }, [
+          `Round ${tracker.round} · ${tracker.entries.length}/${TURN_TRACKER_CAP} entries (sorted desc)`,
+        ]),
+        tracker.entries.length
+          ? el(
+              "div",
+              { className: "turn-list" },
+              tracker.entries.map((entry, idx) =>
+                el(
+                  "div",
+                  { className: idx === tracker.activeIndex ? "turn-row active" : "turn-row" },
+                  [
+                    el("span", {}, [idx === tracker.activeIndex ? `▸ ${entry.label}` : entry.label]),
+                    el("span", { className: "badge" }, [String(entry.score)]),
+                  ],
+                ),
+              ),
+            )
+          : el("div", { className: "muted" }, ["No entries yet."]),
+      ]);
+    } else {
+      const timer = toys.timer;
+      const remaining = computeTimerRemainingMs(timer, Date.now());
+      const durationInput = el("input", {
+        type: "number",
+        className: "toys-num-input",
+        min: String(TIMER_MIN_MS / 1000),
+        max: String(TIMER_MAX_MS / 1000),
+        value: this.state.timerDraftSeconds,
+        onInput: (e) => {
+          this.state.timerDraftSeconds = e.target.value;
+        },
+      });
+      body = el("div", { className: "field" }, [
+        el("div", { className: "row-inline" }, [
+          el("span", { className: "timer-display" }, [formatTimerMs(remaining)]),
+          el("span", { className: "badge" }, [timer.status]),
+        ]),
+        el("div", { className: "toys-form-row" }, [
+          el("div", { className: "field" }, [el("label", {}, ["Seconds (10–10800)"]), durationInput]),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary",
+              onClick: () => {
+                try {
+                  const sec = Number.parseInt(this.state.timerDraftSeconds, 10);
+                  const ev = buildTimerEvent({
+                    action: "start",
+                    durationMs: sec * 1000,
+                    nowMs: Date.now(),
+                  });
+                  this.applyChannelToyEvent(chId, ev, { appendMessage: true });
+                } catch (err) {
+                  this.setNotice("warning", err?.message || "Invalid timer duration.");
+                }
+              },
+            },
+            ["Start"],
+          ),
+          timer.status === "running"
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  onClick: () => {
+                    const rem = computeTimerRemainingMs(timer, Date.now());
+                    const ev = buildTimerEvent({
+                      action: "pause",
+                      durationMs: timer.durationMs,
+                      remainingMs: rem,
+                    });
+                    this.applyChannelToyEvent(chId, ev, { appendMessage: false });
+                  },
+                },
+                ["Pause"],
+              )
+            : timer.status === "paused"
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    onClick: () => {
+                      const ev = buildTimerEvent({
+                        action: "resume",
+                        durationMs: timer.durationMs,
+                        remainingMs: timer.remainingMs,
+                        nowMs: Date.now(),
+                      });
+                      this.applyChannelToyEvent(chId, ev, { appendMessage: false });
+                    },
+                  },
+                  ["Resume"],
+                )
+              : null,
+          el(
+            "button",
+            {
+              type: "button",
+              onClick: () => {
+                const ev = buildTimerEvent({
+                  action: "reset",
+                  durationMs: timer.durationMs,
+                });
+                this.applyChannelToyEvent(chId, ev, { appendMessage: false });
+              },
+            },
+            ["Reset"],
+          ),
+        ]),
+      ]);
+    }
+
+    return el("section", { className: "toys-panel", "aria-label": "Room Toys" }, [
+      el("div", { className: "toys-header" }, [
+        el("div", { className: "row-inline" }, [
+          el("span", { className: "pane-title" }, ["Room Toys"]),
+          tabs,
+        ]),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "ghost compact-btn",
+            onClick: () => {
+              this.state.toysOpen = false;
+              this._syncToyTimerTick();
+              this.render();
+            },
+          },
+          ["✕"],
+        ),
+      ]),
+      body,
+    ]);
   }
 
   renderComposer() {
@@ -1083,6 +1780,142 @@ export class CampfireApp {
           el("button", { onClick: close }, ["Close"]),
         ]),
       ];
+    } else if (this.state.modal === "new_group") {
+      title = "New Group DM";
+      const eligibleFriends = this.state.friends.filter(
+        (f) => f.status === "accepted" && !f.isBot && f.id !== this.state.user?.id,
+      );
+      const selected = new Set(this.state.groupDraftMemberIds);
+      const canSubmit = selected.size >= MIN_GROUP_DM_PICK && selected.size <= MAX_GROUP_DM_PICK;
+      body = [
+        el("div", { className: "muted" }, [
+          `Pick ${MIN_GROUP_DM_PICK}–${MAX_GROUP_DM_PICK} friends to start an end-to-end encrypted group DM (${selected.size} selected).`,
+        ]),
+        eligibleFriends.length
+          ? el(
+              "div",
+              { className: "group-picker-list" },
+              eligibleFriends.map((f) => {
+                const checked = selected.has(f.id);
+                return el("label", { className: "group-picker-row" }, [
+                  el("span", { className: "row-inline" }, [
+                    el("input", {
+                      type: "checkbox",
+                      checked,
+                      onChange: () => {
+                        const next = new Set(this.state.groupDraftMemberIds);
+                        if (next.has(f.id)) {
+                          next.delete(f.id);
+                        } else if (next.size < MAX_GROUP_DM_PICK) {
+                          next.add(f.id);
+                        }
+                        this.state.groupDraftMemberIds = Array.from(next);
+                        this.render();
+                      },
+                    }),
+                    makeAvatarNode(f.username, null, "sm"),
+                    el("span", {}, [f.username]),
+                  ]),
+                  el("span", { className: "badge" }, [f.presence || "offline"]),
+                ]);
+              }),
+            )
+          : el("div", { className: "muted" }, ["No eligible accepted friends available."]),
+        el("div", { className: "row-inline" }, [
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary",
+              disabled: !canSubmit,
+              onClick: () => this.createGroupDmFromDraft(),
+            },
+            ["Create Group"],
+          ),
+          el("button", { type: "button", onClick: close }, ["Cancel"]),
+        ]),
+      ];
+    } else if (this.state.modal === "group_members") {
+      const dm = this.state.dms.find((d) => d.channelId === this.state.activeChannelId && d.is_group);
+      title = dm ? `Group Members (${dm.memberCount || dm.participants.length})` : "Group Members";
+      if (!dm) {
+        body = [
+          el("div", { className: "muted" }, ["Group DM is no longer active."]),
+          el("button", { type: "button", onClick: close }, ["Close"]),
+        ];
+      } else {
+        const selfId = this.state.user?.id;
+        const isOwner = Boolean(dm.owner_id && selfId && dm.owner_id === selfId);
+        const existingIds = new Set(dm.participants.map((p) => p.id));
+        const addable = this.state.friends.filter(
+          (f) => f.status === "accepted" && !f.isBot && !existingIds.has(f.id),
+        );
+        body = [
+          el("div", { className: "section-label" }, ["Members"]),
+          el(
+            "div",
+            { className: "group-member-list" },
+            dm.participants.map((p) =>
+              el("div", { className: "group-member-row" }, [
+                el("span", { className: "row-inline" }, [
+                  makeAvatarNode(p.username, null, "sm"),
+                  el("span", {}, [p.username]),
+                  dm.owner_id === p.id ? el("span", { className: "badge" }, ["Owner"]) : null,
+                ]),
+                isOwner && p.id !== selfId
+                  ? el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "danger compact-btn",
+                        onClick: () => this.removeMemberOrLeaveGroupDm(dm, p.id),
+                      },
+                      ["Remove"],
+                    )
+                  : null,
+              ]),
+            ),
+          ),
+          isOwner && addable.length
+            ? el("div", { className: "field" }, [
+                el("div", { className: "section-label" }, ["Add Member"]),
+                el(
+                  "div",
+                  { className: "group-member-list" },
+                  addable.map((f) =>
+                    el("div", { className: "group-member-row" }, [
+                      el("span", { className: "row-inline" }, [
+                        makeAvatarNode(f.username, null, "sm"),
+                        el("span", {}, [f.username]),
+                      ]),
+                      el(
+                        "button",
+                        {
+                          type: "button",
+                          className: "compact-btn",
+                          onClick: () => this.addMemberToGroupDm(dm, f.id),
+                        },
+                        ["Add"],
+                      ),
+                    ]),
+                  ),
+                ),
+              ])
+            : null,
+          el("div", { className: "row-inline" }, [
+            el(
+              "button",
+              {
+                type: "button",
+                className: "danger",
+                onClick: () => this.removeMemberOrLeaveGroupDm(dm, selfId),
+              },
+              ["Leave Group"],
+            ),
+            el("button", { type: "button", onClick: close }, ["Close"]),
+          ]),
+        ];
+      }
     } else if (this.state.modal === "themes") {
       title = "Theme Settings (13-Token Parity)";
       const allCustomIds = Object.keys(this.themeState.customThemes).sort();
@@ -1169,7 +2002,7 @@ export class CampfireApp {
   renderWorkspace() {
     const ch = this.state.channels.find((c) => c.id === this.state.activeChannelId);
     const dm = this.state.dms.find((d) => d.channelId === this.state.activeChannelId);
-    const headerTitle = ch ? `# ${ch.name}` : dm ? `@ ${dm.peer}` : "Campfire";
+    const headerTitle = ch ? `# ${ch.name}` : dm ? (dm.is_group ? dm.peer : `@ ${dm.peer}`) : "Campfire";
     const isAudioOrVideo = ch && (ch.kind === "campfire" || ch.kind === "video");
 
     return el("div", { className: "workspace" }, [
@@ -1191,8 +2024,36 @@ export class CampfireApp {
             el("span", { className: "pane-title" }, [headerTitle]),
             ch?.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
             ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
+            dm?.is_group
+              ? el("span", { className: "badge" }, [`${dm.memberCount || dm.participants?.length || 0} members`])
+              : null,
           ]),
           el("div", { className: "header-actions" }, [
+            dm?.is_group
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "ghost",
+                    onClick: () => {
+                      this.state.modal = "group_members";
+                      this.render();
+                    },
+                  },
+                  ["Members"],
+                )
+              : null,
+            dm?.is_group
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "danger",
+                    onClick: () => this.removeMemberOrLeaveGroupDm(dm, this.state.user?.id),
+                  },
+                  ["Leave"],
+                )
+              : null,
             isAudioOrVideo
               ? el(
                   "button",
@@ -1200,6 +2061,19 @@ export class CampfireApp {
                   [ch.kind === "video" ? "Join 2D Video" : "Join Audio"],
                 )
               : null,
+            el(
+              "button",
+              {
+                type: "button",
+                className: this.state.toysOpen ? "primary" : "ghost",
+                onClick: () => {
+                  this.state.toysOpen = !this.state.toysOpen;
+                  this._syncToyTimerTick();
+                  this.render();
+                },
+              },
+              ["Toys"],
+            ),
             el("button", { className: "ghost", onClick: () => this.openVerifyModal() }, ["Verify"]),
             el(
               "button",
@@ -1227,6 +2101,7 @@ export class CampfireApp {
         ]),
         this.renderCallBar(),
         this.renderMessages(),
+        this.renderToysPanel(),
         this.renderComposer(),
       ]),
       this.renderRightRail(),
