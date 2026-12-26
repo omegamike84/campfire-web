@@ -173,11 +173,11 @@ async function makeValidEnvelope(overrides = {}, { sigByte = 0x55, keySeed = 0x1
   };
 }
 
-function makePngHeader(width, height) {
+function makePngHeader(width, height, ihdrLen = 13) {
   const buf = new Uint8Array(24);
   buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
   const view = new DataView(buf.buffer);
-  view.setUint32(8, 13, false);
+  view.setUint32(8, ihdrLen, false);
   buf.set([0x49, 0x48, 0x44, 0x52], 12); // "IHDR"
   view.setUint32(16, width, false);
   view.setUint32(20, height, false);
@@ -268,9 +268,9 @@ test("Item 17: openVerifyModal computes real Safety Fingerprint from ik_sig_pub 
   const dom = createMinimalDomEnv();
   try {
     const app = new CampfireApp(dom.root);
-    const localPub = new Uint8Array(64).fill(0x1a);
-    const peerRevokedPub = new Uint8Array(64).fill(0x99);
-    const peerActivePub = new Uint8Array(64).fill(0x2b);
+    const localPub = new Uint8Array(HYBRID_SIG_PUB_LEN).fill(0x1a);
+    const peerRevokedPub = new Uint8Array(HYBRID_SIG_PUB_LEN).fill(0x99);
+    const peerActivePub = new Uint8Array(HYBRID_SIG_PUB_LEN).fill(0x2b);
     const fetchedIds = [];
 
     app.state.view = "workspace";
@@ -341,6 +341,27 @@ test("Item 17: openVerifyModal computes real Safety Fingerprint from ik_sig_pub 
     await app.openVerifyModal();
     assert.equal(app.state.verifyFingerprint, "");
     assert.equal(app.state.notice?.kind, "warning");
+
+    // Fail closed on truncated or oversized ik_sig_pub (!== HYBRID_SIG_PUB_LEN = 1984).
+    app.state.demoMode = false;
+    for (const badLen of [64, HYBRID_SIG_PUB_LEN - 1, HYBRID_SIG_PUB_LEN + 1]) {
+      const badKey = new Uint8Array(badLen).fill(0x3c);
+      app.api.listUserKeys = async (userId) =>
+        userId === "u-alice"
+          ? [{ device_id: "dev-a1", ik_sig_pub: toBase64(localPub), revoked_at: null }]
+          : [{ device_id: "dev-b1", ik_sig_pub: toBase64(badKey), revoked_at: null }];
+      await app.openVerifyModal();
+      assert.equal(app.state.verifyFingerprint, "", `Expected rejection for peer key length ${badLen}`);
+      assert.ok(app.state.verifyError.includes("ik_sig_pub"));
+      assert.equal(app.state.notice?.kind, "warning");
+    }
+    app.api.listUserKeys = async (userId) =>
+      userId === "u-alice"
+        ? [{ device_id: "dev-a1", ik_sig_pub: toBase64(new Uint8Array(HYBRID_SIG_PUB_LEN - 1).fill(0x4d)), revoked_at: null }]
+        : [{ device_id: "dev-b1", ik_sig_pub: toBase64(peerActivePub), revoked_at: null }];
+    await app.openVerifyModal();
+    assert.equal(app.state.verifyFingerprint, "", "Expected rejection for truncated local ik_sig_pub");
+    assert.ok(app.state.verifyError.includes("ik_sig_pub"));
   } finally {
     dom.restore();
   }
@@ -430,8 +451,10 @@ test("Item 18: image header parser handles PNG/JPEG/WebP/GIF and rejects decompr
   assert.throws(() => validateImageHeaderDimensions(makeWebpVp8lHeader(4097, 10)), /exceed/i);
   assert.throws(() => validateImageHeaderDimensions(makeGifHeader("GIF89a", 4097, 10)), /exceed/i);
 
-  // Zero / corrupt / truncated rejected
+  // Zero / corrupt / truncated / invalid IHDR length rejected
   assert.throws(() => validateImageHeaderDimensions(makePngHeader(0, 100)), /zero|invalid/i);
+  assert.throws(() => validateImageHeaderDimensions(makePngHeader(64, 64, 12)), /IHDR/i);
+  assert.throws(() => validateImageHeaderDimensions(makePngHeader(64, 64, 14)), /IHDR/i);
   assert.throws(() => validateImageHeaderDimensions(makeGifHeader("GIF87a", 100, 0)), /zero|invalid/i);
   assert.throws(() => validateImageHeaderDimensions(new Uint8Array([0x89, 0x50, 0x4e, 0x47])), /truncated/i);
   assert.throws(() => validateImageHeaderDimensions(makePngHeader(64, 64).slice(0, 18)), /truncated/i);
@@ -451,8 +474,112 @@ test("Item 18: image header parser handles PNG/JPEG/WebP/GIF and rejects decompr
     const bombFile = new Blob([bombBytes], { type: "image/png" });
     await assert.rejects(() => cropAvatarToCircularData(bombFile), /exceed/i);
     assert.equal(imageConstructed, false);
+
+    // Non-JPEG magic bytes masquerading as image/jpeg > 256KB must NOT trigger full-buffer retry.
+    const fakeLargeSize = 300 * 1024;
+    const fakeNonJpegProbe = makePngHeader(64, 64).slice(0, 18); // triggers "Truncated PNG IHDR header."
+    let fullReadCount = 0;
+    const fakeJpegMimeFile = {
+      type: "image/jpeg",
+      size: fakeLargeSize,
+      slice(start, end) {
+        return {
+          async arrayBuffer() {
+            return fakeNonJpegProbe.slice(start, end).buffer;
+          },
+        };
+      },
+      async arrayBuffer() {
+        fullReadCount += 1;
+        return new Uint8Array(fakeLargeSize).buffer;
+      },
+    };
+    await assert.rejects(() => cropAvatarToCircularData(fakeJpegMimeFile), /truncated/i);
+    assert.equal(fullReadCount, 0, "Expected no full-buffer read when JPEG magic bytes are absent");
+    assert.equal(imageConstructed, false);
+
+    // Valid large JPEG with SOI magic (0xFF 0xD8) and SOF pushed past 256KB MUST retry full buffer.
+    const largeJpegSize = 270 * 1024;
+    const largeJpeg = new Uint8Array(largeJpegSize);
+    largeJpeg[0] = 0xff;
+    largeJpeg[1] = 0xd8;
+    let pos = 2;
+    for (let i = 0; i < 5; i += 1) {
+      const segLen = 55000;
+      largeJpeg[pos] = 0xff;
+      largeJpeg[pos + 1] = 0xe1; // APP1
+      largeJpeg[pos + 2] = (segLen >>> 8) & 0xff;
+      largeJpeg[pos + 3] = segLen & 0xff;
+      pos += 2 + segLen;
+    }
+    const sof = makeJpegHeader(0xc0, 5000, 5000, { includeApp1: false }).slice(2);
+    largeJpeg.set(sof, pos);
+    let realJpegFullReads = 0;
+    const realLargeJpegFile = {
+      type: "image/jpeg",
+      size: largeJpeg.byteLength,
+      slice(start, end) {
+        return {
+          async arrayBuffer() {
+            return largeJpeg.slice(start, end).buffer;
+          },
+        };
+      },
+      async arrayBuffer() {
+        realJpegFullReads += 1;
+        return largeJpeg.slice().buffer;
+      },
+    };
+    await assert.rejects(() => cropAvatarToCircularData(realLargeJpegFile), /exceed/i);
+    assert.equal(realJpegFullReads, 1, "Expected one full-buffer retry for valid large JPEG");
+    assert.equal(imageConstructed, false);
   } finally {
     globalThis.Image = prevImage;
+  }
+});
+
+test("Wave 3 audit: unverified non-local neighborhood gossip cards display explicit Unverified badge", async () => {
+  const dom = createMinimalDomEnv();
+  try {
+    registerPqProvider(null);
+    const app = new CampfireApp(dom.root);
+    const home = await makeValidEnvelope({ domain: "home.example", api_base_url: "https://home.example", community_name: "Home Fire" }, { keySeed: 0x11 });
+    const gossip = await makeValidEnvelope({ domain: "gossip.example", api_base_url: "https://gossip.example", community_name: "Gossip Camp" }, { keySeed: 0x22 });
+
+    app.state.modal = "campsite";
+    app.state.campsiteSource = "neighborhood";
+    app.state.campsiteView = "list";
+    app.api.getFederationDirectory = async () => ({
+      local_card: home.envelope,
+      cards: [{ hop_distance: 1, ...gossip.envelope }],
+    });
+
+    await app.refreshCampsiteDirectory();
+    assert.equal(app.state.campsiteCards.length, 2);
+    const homeEntry = app.state.campsiteCards.find((c) => c.domain === "home.example");
+    const gossipEntry = app.state.campsiteCards.find((c) => c.domain === "gossip.example");
+    assert.equal(homeEntry.isLocal, true);
+    assert.equal(homeEntry.unverifiedGossip, false);
+    assert.equal(gossipEntry.isLocal, false);
+    assert.equal(gossipEntry.signatureVerified, false);
+    assert.equal(gossipEntry.unverifiedGossip, true);
+
+    const gossipBadges = dom.findAll(
+      dom.root,
+      (n) => n.className === "badge warning" && dom.collectText(n) === "Unverified gossip",
+    );
+    assert.equal(gossipBadges.length, 1, "Expected Unverified gossip badge only on non-local gossip card");
+
+    // Selecting the gossip card shows the badge in the preview panel as well.
+    app.state.campsiteSelectedDomain = "gossip.example";
+    app.render();
+    const gossipBadgesWithPreview = dom.findAll(
+      dom.root,
+      (n) => n.className === "badge warning" && dom.collectText(n) === "Unverified gossip",
+    );
+    assert.equal(gossipBadgesWithPreview.length, 2);
+  } finally {
+    dom.restore();
   }
 });
 

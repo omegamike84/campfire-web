@@ -60,7 +60,7 @@ export function parseImageHeaderDimensions(input) {
     }
     const chunkLen = view.getUint32(8, false);
     const chunkType = readAscii(bytes, 12, 4);
-    if (chunkType !== "IHDR" || chunkLen < 13) {
+    if (chunkType !== "IHDR" || chunkLen !== 13) {
       throw new Error("Invalid PNG header: missing IHDR chunk.");
     }
     return {
@@ -275,7 +275,10 @@ export async function cropAvatarToCircularData(file, { size = AVATAR_SIZE, prefe
     headerDims = validateImageHeaderDimensions(headerBytes);
   } catch (err) {
     // Large JPEG EXIF/ICC segments may push SOF past the initial probe window.
+    const hasJpegMagic =
+      headerBytes.length >= 2 && headerBytes[0] === 0xff && headerBytes[1] === 0xd8;
     if (
+      hasJpegMagic &&
       file.type === "image/jpeg" &&
       file.size > HEADER_PROBE_BYTES &&
       /truncated/i.test(String(err?.message || ""))

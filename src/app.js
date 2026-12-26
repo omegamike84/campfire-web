@@ -14,6 +14,7 @@ import { EncryptedCache } from "./cache.js";
 import {
   buildMutualEdges,
   filterDirectoryCards,
+  HYBRID_SIG_PUB_LEN,
   renderConstellationCanvas,
   summarizeCardRooms,
   validateAndVerifyServerCardEnvelope,
@@ -1292,6 +1293,8 @@ export class CampfireApp {
         }
         if (seenDomains.has(res.domain)) continue;
         seenDomains.add(res.domain);
+        const unverifiedGossip =
+          source === "neighborhood" && !raw.isLocal && !res.signatureVerified;
         verifiedCards.push({
           card: res.card,
           signature: res.signature,
@@ -1299,6 +1302,8 @@ export class CampfireApp {
           hop_distance: raw.hopDistance,
           isLocal: raw.isLocal,
           signatureVerified: res.signatureVerified,
+          source,
+          unverifiedGossip,
         });
       }
 
@@ -1516,6 +1521,10 @@ export class CampfireApp {
           const safeDesc = sanitizeRemoteDisplay(c.description || "", 200);
           const active = selectedEntry && entry.domain === selectedEntry.domain;
           const hopLabel = entry.isLocal ? "Home" : `Hop ${entry.hop_distance || 1}`;
+          const isUnverifiedGossip = Boolean(
+            entry.unverifiedGossip ||
+              (!entry.isLocal && entry.source === "neighborhood" && !entry.signatureVerified),
+          );
           return el(
             "button",
             {
@@ -1541,6 +1550,17 @@ export class CampfireApp {
                       ["Unverified in browser"],
                     )
                   : el("span", { className: "badge live" }, ["Signature verified"]),
+                isUnverifiedGossip
+                  ? el(
+                      "span",
+                      {
+                        className: "badge warning",
+                        title:
+                          "Non-local neighborhood gossip card was not PQ-signature verified in this browser.",
+                      },
+                      ["Unverified gossip"],
+                    )
+                  : null,
                 el("span", { className: stats.openSeats > 0 ? "badge live" : "badge" }, [
                   `${stats.totalOccupants}/${stats.totalCapacity} seated`,
                 ]),
@@ -1572,6 +1592,12 @@ export class CampfireApp {
           ? rawApiBase
           : `https://${safeDomain}`);
       const hopLabel = selectedEntry.isLocal ? "Home Server" : `Hop ${selectedEntry.hop_distance || 1}`;
+      const isSelectedUnverifiedGossip = Boolean(
+        selectedEntry.unverifiedGossip ||
+          (!selectedEntry.isLocal &&
+            selectedEntry.source === "neighborhood" &&
+            !selectedEntry.signatureVerified),
+      );
       const isPeeredLocal = this.state.federationPeers.some(
         (p) =>
           p.status === "peered" &&
@@ -1598,6 +1624,17 @@ export class CampfireApp {
                   ["Unverified in browser"],
                 )
               : el("span", { className: "badge live" }, ["Signature verified"]),
+            isSelectedUnverifiedGossip
+              ? el(
+                  "span",
+                  {
+                    className: "badge warning",
+                    title:
+                      "Non-local neighborhood gossip card was not PQ-signature verified in this browser.",
+                  },
+                  ["Unverified gossip"],
+                )
+              : null,
             isPeeredLocal ? el("span", { className: "badge live" }, ["Peered"]) : null,
           ]),
         ]),
@@ -2293,7 +2330,7 @@ export class CampfireApp {
       if (!active) return null;
       try {
         const bytes = fromBase64(active.ik_sig_pub.trim());
-        return bytes.byteLength > 0 ? bytes : null;
+        return bytes.byteLength === HYBRID_SIG_PUB_LEN ? bytes : null;
       } catch {
         return null;
       }
