@@ -4,7 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { ApiError, CampfireApiClient } from "../src/api.js";
+import { ApiError, CampfireApiClient, constantTimeEqual, enforceSecurePeerUrl } from "../src/api.js";
 import {
   CampfireApp,
   FEDERATION_ERROR_MESSAGES,
@@ -339,6 +339,14 @@ test("CampfireApp portal guest flow enters channel before fetching messages, hid
     const peerGuestToken = "PEER-GUEST-TOKEN";
     const peerFp = "a".repeat(96);
 
+    class OrderTrackingWs extends MockWebSocket {
+      constructor(url) {
+        callOrder.push(`ws:${url}`);
+        super(url);
+      }
+    }
+    globalThis.WebSocket = OrderTrackingWs;
+
     const fakeFetch = async (url, init = {}) => {
       callOrder.push(url);
       if (url.startsWith("https://beta.example")) {
@@ -353,6 +361,16 @@ test("CampfireApp portal guest flow enters channel before fetching messages, hid
             pqc_suite_version: "mlkem768-mldsa65-aes256gcm-v1",
             server_sig_fingerprint_sha384: peerFp,
             federation_enabled: true,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://beta.example/api/v1/info") {
+        return new Response(
+          JSON.stringify({
+            home_domain: "beta.example",
+            pqc_suite_version: "mlkem768-mldsa65-aes256gcm-v1",
+            server_sig_fingerprint_sha384: peerFp,
           }),
           { status: 200 },
         );
@@ -374,6 +392,7 @@ test("CampfireApp portal guest flow enters channel before fetching messages, hid
           JSON.stringify({
             access_token: peerGuestToken,
             expires_in_seconds: 3600,
+            allow_stream_broadcast: false,
             user: {
               id: "u-alice",
               username: "alice",
@@ -394,6 +413,14 @@ test("CampfireApp portal guest flow enters channel before fetching messages, hid
                 current_key_epoch: 3,
                 max_occupants: 16,
               },
+              {
+                id: "beta-ch-2",
+                name: "lounge",
+                type: "text",
+                federation_access: "federated_all",
+                current_key_epoch: 1,
+                max_occupants: 16,
+              },
             ],
           }),
           { status: 200 },
@@ -411,7 +438,22 @@ test("CampfireApp portal guest flow enters channel before fetching messages, hid
           { status: 200 },
         );
       }
+      if (url === "https://beta.example/api/v1/channels/beta-ch-2/guest/enter") {
+        return new Response(
+          JSON.stringify({
+            channel_id: "beta-ch-2",
+            min_epoch: 2,
+            current_key_epoch: 1,
+            cek_rotation_required: false,
+            expires_at: "2026-12-26T21:00:00Z",
+          }),
+          { status: 200 },
+        );
+      }
       if (url === "https://beta.example/api/v1/channels/beta-ch-1/envelopes/me") {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url === "https://beta.example/api/v1/channels/beta-ch-2/envelopes/me") {
         return new Response(JSON.stringify([]), { status: 200 });
       }
       if (url.startsWith("https://beta.example/api/v1/channels/beta-ch-1/messages")) {
@@ -438,9 +480,18 @@ test("CampfireApp portal guest flow enters channel before fetching messages, hid
           { status: 200 },
         );
       }
+      if (url.startsWith("https://beta.example/api/v1/channels/beta-ch-2/messages")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
       if (url === "https://beta.example/api/v1/channels/beta-ch-1/guest/leave") {
         return new Response(
           JSON.stringify({ channel_id: "beta-ch-1", left: true, cek_rotation_required: true }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://beta.example/api/v1/channels/beta-ch-2/guest/leave") {
+        return new Response(
+          JSON.stringify({ channel_id: "beta-ch-2", left: true, cek_rotation_required: true }),
           { status: 200 },
         );
       }
@@ -457,7 +508,7 @@ test("CampfireApp portal guest flow enters channel before fetching messages, hid
     app.state.activeChannelId = "alpha-ch-1";
     app.state.friends = [{ id: "u-maya", username: "maya", handle: "maya@alpha.example", status: "accepted", presence: "online", isBot: false }];
     app.state.dms = [{ id: "dm-1", channelId: "dm-1", is_group: false, peer: "maya", handle: "maya@alpha.example", participants: [], presence: "online", unread: 0 }];
-    app.state.federationPeers = [{ domain: "beta.example", community_name: "Beta Hearth", fingerprint_sha384: peerFp, status: "peered" }];
+    app.state.federationPeers = [{ domain: "beta.example", community_name: "Beta Hearth", fingerprint_sha384: peerFp, status: "peered", allow_stream_broadcast: true }];
     app.render();
 
     // Portals section visible on home server.
@@ -482,17 +533,22 @@ test("CampfireApp portal guest flow enters channel before fetching messages, hid
     assert.equal(ok, true);
     assert.equal(app.state.guestMode, true);
     assert.equal(app.api.getAccessToken(), peerGuestToken);
+    // allow_stream_broadcast MUST come from exchangeGuestPassport response (false), not home peer (true).
+    assert.equal(app.state.guestPeer.allow_stream_broadcast, false);
 
     // Verify home Bearer token was NEVER sent to beta.example.
     assert.equal(peerAuthHeaders.some((h) => h && h.includes(homeToken)), false);
     assert.equal(peerAuthHeaders[0], null, "well-known must send no auth header");
-    assert.equal(peerAuthHeaders[1], null, "guest/exchange must send no auth header");
+    assert.equal(peerAuthHeaders[1], null, "api/v1/info must send no auth header");
+    assert.equal(peerAuthHeaders[2], null, "guest/exchange must send no auth header");
 
-    // Verify guest/enter ran strictly BEFORE envelopes/me and messages fetch.
+    // Verify guest WS connects strictly BEFORE guest/enter, and guest/enter runs BEFORE envelopes/me and messages.
+    const wsIdx = callOrder.indexOf("ws:wss://beta.example/api/v1/ws");
     const enterIdx = callOrder.indexOf("https://beta.example/api/v1/channels/beta-ch-1/guest/enter");
     const envIdx = callOrder.indexOf("https://beta.example/api/v1/channels/beta-ch-1/envelopes/me");
     const msgIdx = callOrder.findIndex((u) => u.startsWith("https://beta.example/api/v1/channels/beta-ch-1/messages"));
-    assert.ok(enterIdx >= 0 && envIdx > enterIdx && msgIdx > enterIdx);
+    assert.ok(wsIdx >= 0 && enterIdx > wsIdx, "guest WS must connect before guest/enter");
+    assert.ok(envIdx > enterIdx && msgIdx > enterIdx, "envelopes/me and messages must run after guest/enter");
 
     // Guest UI banner + Return Home visible; visitor badge rendered for Carol; local controls hidden.
     const guestText = findText(root);
@@ -510,12 +566,20 @@ test("CampfireApp portal guest flow enters channel before fetching messages, hid
     await app.submitComposer();
     assert.match(app.state.notice.text, /poll creation is disabled/i);
 
+    // Switching guest channel leaves the previous guest channel before entering the new one.
+    callOrder.length = 0;
+    await app.selectChannel("beta-ch-2");
+    const leavePrevIdx = callOrder.indexOf("https://beta.example/api/v1/channels/beta-ch-1/guest/leave");
+    const enterNextIdx = callOrder.indexOf("https://beta.example/api/v1/channels/beta-ch-2/guest/enter");
+    assert.ok(leavePrevIdx >= 0 && enterNextIdx > leavePrevIdx, "selectChannel must call guestLeaveChannel(prev) before entering next");
+    assert.deepEqual(app.state.guestEnteredChannelIds, ["beta-ch-2"]);
+
     // Clicking Return Home leaves guest channel, clears guest token, restores home session.
     const returnBtn = findAll(root, (n) => n.tagName === "BUTTON" && findText(n) === "Return Home")[0];
     assert.ok(returnBtn);
     await app.returnHome();
 
-    assert.equal(callOrder.includes("https://beta.example/api/v1/channels/beta-ch-1/guest/leave"), true);
+    assert.equal(callOrder.includes("https://beta.example/api/v1/channels/beta-ch-2/guest/leave"), true);
     assert.equal(app.state.guestMode, false);
     assert.equal(app.api.getAccessToken(), homeToken);
     assert.equal(app.state.activeChannelId, "alpha-ch-1");
@@ -550,12 +614,16 @@ test("WS peer_suspended and close 4403 auto-return home from guest mode; error m
     assert.equal(isRemoteHandle("bob@beta.example", "alpha.example"), true);
     assert.equal(isRemoteHandle("alice@alpha.example", "alpha.example"), false);
 
-    // XSS sanitization on untrusted peer domains, display names, community names, and URLs
+    // Control-char stripping WITHOUT double-escaping (createTextNode prevents XSS).
     const evilDomain = "<img src=x onerror=alert(1)>.evil";
     const evilName = "<script>alert('xss')</script>";
-    assert.equal(sanitizePeerDomain(evilDomain).includes("<img"), false);
-    assert.equal(sanitizeRemoteDisplay(evilName).includes("<script>"), false);
-    assert.equal(formatVisitorBadge(evilDomain).includes("<img"), false);
+    const ampName = "O'Brien & Co.\u0000\n";
+    assert.equal(sanitizePeerDomain("Alpha.Example.\u0000\r\n"), "alpha.example");
+    assert.equal(sanitizeRemoteDisplay(ampName), "O'Brien & Co.");
+    assert.equal(sanitizeRemoteDisplay(ampName).includes("&amp;"), false);
+    assert.equal(sanitizeRemoteDisplay(ampName).includes("&#39;"), false);
+    assert.equal(formatCanonicalHandle("O'Brien", "Alpha.Example"), "o'brien@alpha.example");
+    assert.equal(formatVisitorBadge("Beta.Example\u0007"), "[Visitor · beta.example]");
     const evilPeer = normalizeFederationPeer({
       domain: evilDomain,
       base_url: "javascript:alert(1)",
@@ -563,8 +631,7 @@ test("WS peer_suspended and close 4403 auto-return home from guest mode; error m
       status: "peered",
     });
     assert.equal(evilPeer.base_url, null);
-    assert.equal(evilPeer.domain.includes("<img"), false);
-    assert.equal(evilPeer.community_name.includes("<script>"), false);
+    assert.equal(evilPeer.community_name.includes("&lt;"), false);
 
     const app = new CampfireApp(root);
     app.state.view = "workspace";
@@ -581,13 +648,27 @@ test("WS peer_suspended and close 4403 auto-return home from guest mode; error m
         text: "hello",
         reactions: [],
       },
+      {
+        id: "m-amp",
+        author: ampName,
+        home_domain: "beta.example",
+        is_guest: true,
+        time: "12:01",
+        text: "plain text",
+        reactions: [],
+      },
     ];
     app.render();
 
-    // No <script> or <img> injection elements exist anywhere in the DOM tree.
+    // No <script> or <img> injection elements exist anywhere in the DOM tree,
+    // and textContent is NOT double-escaped into HTML entities.
     assert.equal(findAll(root, (n) => n.tagName === "SCRIPT").length, 0);
     assert.equal(findAll(root, (n) => n.tagName === "IMG").length, 0);
-    assert.equal(findText(root).includes("<script>"), false);
+    const renderedText = findText(root);
+    assert.ok(renderedText.includes("O'Brien & Co."));
+    assert.equal(renderedText.includes("&amp;"), false);
+    assert.equal(renderedText.includes("&#39;"), false);
+    assert.equal(renderedText.includes("&lt;script&gt;"), false);
 
     // guest_entered & guest_left update channel visitors list and emit notices.
     const chId = app.state.activeChannelId;
@@ -672,6 +753,263 @@ test("WS peer_suspended and close 4403 auto-return home from guest mode; error m
     assert.equal(app.state.notice.text, FEDERATION_ERROR_MESSAGES.federated_group_dms_not_supported);
   } finally {
     globalThis.WebSocket = prevWs;
+    restore();
+  }
+});
+
+test("Portal discovery enforces https/loopback, origin pinning, fail-closed PQ fingerprints, /api/v1/info verification, and federation_enabled", async () => {
+  const { root, restore } = createMinimalDomEnv();
+  const prevWs = globalThis.WebSocket;
+  globalThis.WebSocket = MockWebSocket;
+  MockWebSocket.instances = [];
+
+  try {
+    // Helper checks
+    assert.equal(constantTimeEqual("abc", "abc"), true);
+    assert.equal(constantTimeEqual("abc", "abd"), false);
+    assert.equal(constantTimeEqual("abc", "abcd"), false);
+
+    assert.equal(enforceSecurePeerUrl("https://beta.example"), "https://beta.example");
+    assert.equal(enforceSecurePeerUrl("http://localhost:8080"), "http://localhost:8080");
+    assert.equal(enforceSecurePeerUrl("http://127.0.0.1:8080"), "http://127.0.0.1:8080");
+    assert.equal(enforceSecurePeerUrl("http://[::1]:8080"), "http://[::1]:8080");
+    assert.throws(
+      () => enforceSecurePeerUrl("http://beta.example"),
+      (err) => err instanceof ApiError && err.code === "insecure_peer_url",
+    );
+
+    const peerFp = "c".repeat(96);
+    const makeApp = (handlers) => {
+      const app = new CampfireApp(root);
+      app.api = new CampfireApiClient({
+        baseUrl: "https://alpha.example",
+        fetchImpl: async (url) => {
+          if (handlers[url]) return handlers[url]();
+          throw new Error(`Unexpected URL: ${url}`);
+        },
+      });
+      app.api.setTokens({ accessToken: "HOME-TOK" });
+      app.state.homeDomain = "alpha.example";
+      app.state.user = { id: "u-1", username: "alice", home_domain: "alpha.example" };
+      return app;
+    };
+
+    const basePeer = {
+      domain: "beta.example",
+      community_name: "Beta",
+      fingerprint_sha384: peerFp,
+      status: "peered",
+    };
+
+    // 1. Missing wellKnown.server_sig_fingerprint_sha384 fails closed.
+    {
+      const app = makeApp({
+        "https://beta.example/.well-known/campfire-server": () =>
+          new Response(
+            JSON.stringify({
+              domain: "beta.example",
+              api_base_url: "https://beta.example",
+              federation_enabled: true,
+            }),
+            { status: 200 },
+          ),
+      });
+      assert.equal(await app.visitPortal(basePeer), false);
+      assert.equal(app.state.guestMode, false);
+      assert.match(app.state.notice.text, /fingerprint missing/i);
+    }
+
+    // 2. Missing peer.fingerprint_sha384 fails closed.
+    {
+      const app = makeApp({
+        "https://beta.example/.well-known/campfire-server": () =>
+          new Response(
+            JSON.stringify({
+              domain: "beta.example",
+              api_base_url: "https://beta.example",
+              federation_enabled: true,
+              server_sig_fingerprint_sha384: peerFp,
+            }),
+            { status: 200 },
+          ),
+      });
+      assert.equal(await app.visitPortal({ ...basePeer, fingerprint_sha384: "" }), false);
+      assert.equal(app.state.guestMode, false);
+      assert.match(app.state.notice.text, /fingerprint missing/i);
+    }
+
+    // 3. wellKnown.federation_enabled === false rejected.
+    {
+      const app = makeApp({
+        "https://beta.example/.well-known/campfire-server": () =>
+          new Response(
+            JSON.stringify({
+              domain: "beta.example",
+              api_base_url: "https://beta.example",
+              federation_enabled: false,
+              server_sig_fingerprint_sha384: peerFp,
+            }),
+            { status: 200 },
+          ),
+      });
+      assert.equal(await app.visitPortal(basePeer), false);
+      assert.equal(app.state.guestMode, false);
+      assert.equal(app.state.notice.text, FEDERATION_ERROR_MESSAGES.federation_disabled);
+    }
+
+    // 4. Non-loopback http:// api_base_url rejected.
+    {
+      const app = makeApp({
+        "https://beta.example/.well-known/campfire-server": () =>
+          new Response(
+            JSON.stringify({
+              domain: "beta.example",
+              api_base_url: "http://beta.example",
+              federation_enabled: true,
+              server_sig_fingerprint_sha384: peerFp,
+            }),
+            { status: 200 },
+          ),
+      });
+      assert.equal(await app.visitPortal(basePeer), false);
+      assert.equal(app.state.guestMode, false);
+      assert.match(app.state.notice.text, /must use https:\/\//i);
+    }
+
+    // 5. Cross-origin api_base_url hostname rejected.
+    {
+      const app = makeApp({
+        "https://beta.example/.well-known/campfire-server": () =>
+          new Response(
+            JSON.stringify({
+              domain: "beta.example",
+              api_base_url: "https://evil.example",
+              federation_enabled: true,
+              server_sig_fingerprint_sha384: peerFp,
+            }),
+            { status: 200 },
+          ),
+      });
+      assert.equal(await app.visitPortal(basePeer), false);
+      assert.equal(app.state.guestMode, false);
+      assert.match(app.state.notice.text, /hostname does not match/i);
+    }
+
+    // 6. /api/v1/info home_domain mismatch rejected.
+    {
+      const app = makeApp({
+        "https://beta.example/.well-known/campfire-server": () =>
+          new Response(
+            JSON.stringify({
+              domain: "beta.example",
+              api_base_url: "https://beta.example",
+              federation_enabled: true,
+              server_sig_fingerprint_sha384: peerFp,
+            }),
+            { status: 200 },
+          ),
+        "https://beta.example/api/v1/info": () =>
+          new Response(
+            JSON.stringify({
+              home_domain: "impostor.example",
+              server_sig_fingerprint_sha384: peerFp,
+            }),
+            { status: 200 },
+          ),
+      });
+      assert.equal(await app.visitPortal(basePeer), false);
+      assert.equal(app.state.guestMode, false);
+      assert.match(app.state.notice.text, /home_domain mismatch/i);
+    }
+
+    // 7. /api/v1/info server_sig_fingerprint_sha384 mismatch rejected.
+    {
+      const app = makeApp({
+        "https://beta.example/.well-known/campfire-server": () =>
+          new Response(
+            JSON.stringify({
+              domain: "beta.example",
+              api_base_url: "https://beta.example",
+              federation_enabled: true,
+              server_sig_fingerprint_sha384: peerFp,
+            }),
+            { status: 200 },
+          ),
+        "https://beta.example/api/v1/info": () =>
+          new Response(
+            JSON.stringify({
+              home_domain: "beta.example",
+              server_sig_fingerprint_sha384: "d".repeat(96),
+            }),
+            { status: 200 },
+          ),
+      });
+      assert.equal(await app.visitPortal(basePeer), false);
+      assert.equal(app.state.guestMode, false);
+      assert.match(app.state.notice.text, /fingerprint mismatch/i);
+    }
+
+    // 8. Non-loopback http:// discovery URL rejected before fetch.
+    {
+      const app = makeApp({});
+      assert.equal(await app.visitPortal({ ...basePeer, base_url: "http://beta.example" }), false);
+      assert.equal(app.state.guestMode, false);
+      assert.match(app.state.notice.text, /must use https:\/\//i);
+    }
+  } finally {
+    globalThis.WebSocket = prevWs;
+    restore();
+  }
+});
+
+test("cek_envelope_available is known WS event and refreshes envelopes & reloads messages", async () => {
+  assert.equal(KNOWN_WS_EVENTS.has("cek_envelope_available"), true);
+
+  const { root, restore } = createMinimalDomEnv();
+  try {
+    const app = new CampfireApp(root);
+    const calls = [];
+    app.api = new CampfireApiClient({
+      baseUrl: "https://beta.example",
+      fetchImpl: async (url) => {
+        calls.push(url);
+        if (url.endsWith("/envelopes/me")) {
+          return new Response(JSON.stringify([{ epoch: 5 }]), { status: 200 });
+        }
+        if (url.includes("/messages")) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "m-rotated-1",
+                author_username: "bob",
+                home_domain: "beta.example",
+                text: "Decrypted after rotation!",
+                created_at: "2026-12-26T20:30:00Z",
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    app.api.setTokens({ accessToken: "GUEST-TOK" });
+    app.state.channels = [{ id: "beta-ch-1", name: "commons", kind: "text", epoch: 3, unread: 0 }];
+    app.state.activeChannelId = "beta-ch-1";
+    app.state.guestEnteredChannelIds = ["beta-ch-1"];
+
+    app.handleWsEvent({
+      type: "cek_envelope_available",
+      payload: { channel_id: "beta-ch-1", epoch: 5 },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(app.state.channels[0].epoch, 5);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0], "https://beta.example/api/v1/channels/beta-ch-1/envelopes/me");
+    assert.ok(calls[1].startsWith("https://beta.example/api/v1/channels/beta-ch-1/messages"));
+    assert.equal(app.state.messagesByChannel["beta-ch-1"][0].text, "Decrypted after rotation!");
+  } finally {
     restore();
   }
 });

@@ -6,7 +6,7 @@
  * and cross-origin requests. Never caches API responses or E2EE blobs.
  */
 
-const CACHE_NAME = "campfire-shell-v0.7.0";
+const CACHE_NAME = "campfire-shell-v0.8.0";
 export const APP_SHELL_ASSETS = [
   "/",
   "/index.html",

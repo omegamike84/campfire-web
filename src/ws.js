@@ -38,6 +38,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     "message_deleted",
     "read_state_updated",
     "cek_rotation_required",
+    "cek_envelope_available",
     "dm_thread_created",
     ...PHASE6_WS_EVENTS,
     ...PHASE7_WS_EVENTS,

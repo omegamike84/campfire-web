@@ -8,12 +8,12 @@
  * - Encrypted IndexedDB cache wiped completely on logout.
  */
 
-import { CampfireApiClient } from "./api.js";
+import { ApiError, CampfireApiClient, constantTimeEqual, enforceSecurePeerUrl } from "./api.js";
 import { cropAvatarToCircularData } from "./avatar_crop.js";
 import { EncryptedCache } from "./cache.js";
 import { computeSafetyFingerprint, generateAesKeyBytes, getPqStatus, isPqAvailable, PQC_SUITE_VERSION } from "./crypto.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
-import { escapeHtml, renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
+import { renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
 import {
   applyThemeToDocument,
   CUSTOM_PREFIX,
@@ -86,23 +86,19 @@ export function formatFederationError(err, fallback = "Federation request failed
 }
 
 export function sanitizePeerDomain(raw) {
-  const cleaned = String(raw ?? "")
+  return String(raw ?? "")
     .replace(CONTROL_CHARS_RE, "")
     .trim()
     .toLowerCase()
     .replace(/\.+$/, "")
     .slice(0, 255);
-  if (!cleaned) return "";
-  return escapeHtml(cleaned);
 }
 
 export function sanitizeRemoteDisplay(raw, maxLen = 64) {
-  const cleaned = String(raw ?? "")
+  return String(raw ?? "")
     .replace(CONTROL_CHARS_RE, "")
     .trim()
     .slice(0, maxLen);
-  if (!cleaned) return "";
-  return escapeHtml(cleaned);
 }
 
 export function extractHandleDomain(handle) {
@@ -117,12 +113,12 @@ export function formatCanonicalHandle(username, homeDomain = "") {
   if (!rawUser) return "";
   if (rawUser.includes("@")) {
     const at = rawUser.lastIndexOf("@");
-    const u = escapeHtml(rawUser.slice(0, at));
+    const u = rawUser.slice(0, at);
     const d = sanitizePeerDomain(rawUser.slice(at + 1));
     return d ? `${u}@${d}` : u;
   }
   const d = sanitizePeerDomain(homeDomain);
-  return d ? `${escapeHtml(rawUser)}@${d}` : escapeHtml(rawUser);
+  return d ? `${rawUser}@${d}` : rawUser;
 }
 
 export function isRemoteHandle(handle, localHomeDomain = "") {
@@ -618,6 +614,26 @@ export class CampfireApp {
         "warning",
         `Key rotation required for channel ${payload.channel_id ?? "unknown"} (epoch + 1${reasonSuffix}).`,
       );
+    } else if (frame.type === "cek_envelope_available") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      if (chId) {
+        const incomingEpoch = Number(payload.epoch);
+        if (Number.isFinite(incomingEpoch) && incomingEpoch > 0) {
+          this.state.channels = this.state.channels.map((c) =>
+            c.id === chId && incomingEpoch > (c.epoch ?? 0) ? { ...c, epoch: incomingEpoch } : c,
+          );
+          this.state.dms = this.state.dms.map((d) =>
+            d.channelId === chId && incomingEpoch > (d.epoch ?? 0) ? { ...d, epoch: incomingEpoch } : d,
+          );
+        }
+        const shouldRefresh =
+          chId === this.state.activeChannelId ||
+          this.state.guestEnteredChannelIds.includes(chId) ||
+          this.state.dms.some((d) => d.channelId === chId);
+        if (shouldRefresh) {
+          void this._refreshChannelEnvelopesAndMessages(chId);
+        }
+      }
     } else if (frame.type === "guest_entered") {
       const chId = payload.channel_id ? String(payload.channel_id) : "";
       const userId = payload.user_id ? String(payload.user_id) : "";
@@ -1081,6 +1097,21 @@ export class CampfireApp {
 
   async selectChannel(channelId) {
     if (!channelId) return;
+    const prevChannelId = this.state.activeChannelId;
+    if (
+      this.state.guestMode &&
+      prevChannelId &&
+      prevChannelId !== channelId &&
+      this.state.guestEnteredChannelIds.includes(prevChannelId)
+    ) {
+      await this.api.guestLeaveChannel(prevChannelId).catch(() => {});
+      this.state.guestEnteredChannelIds = this.state.guestEnteredChannelIds.filter(
+        (id) => id !== prevChannelId,
+      );
+      const nextMinEpochs = { ...this.state.guestMinEpochByChannel };
+      delete nextMinEpochs[prevChannelId];
+      this.state.guestMinEpochByChannel = nextMinEpochs;
+    }
     this.state.activeChannelId = channelId;
     this.state.sidebarOpen = false;
     const ch = this.state.channels.find((c) => c.id === channelId);
@@ -1094,18 +1125,9 @@ export class CampfireApp {
     this.render();
   }
 
-  async enterGuestChannel(channelId) {
-    if (!this.state.guestMode || !channelId) return null;
+  async _refreshChannelEnvelopesAndMessages(channelId) {
+    if (!channelId || !this.api || typeof this.api.getMyEnvelopes !== "function") return;
     try {
-      const enterRes = await this.api.guestEnterChannel(channelId);
-      const enteredSet = new Set(this.state.guestEnteredChannelIds);
-      enteredSet.add(channelId);
-      this.state.guestEnteredChannelIds = Array.from(enteredSet);
-      this.state.guestMinEpochByChannel = {
-        ...this.state.guestMinEpochByChannel,
-        [channelId]: Number(enterRes?.min_epoch ?? enterRes?.current_key_epoch ?? 1),
-      };
-      // Only fetch envelopes/messages AFTER guest/enter succeeds (zero-history floor).
       await this.api.getMyEnvelopes(channelId).catch(() => null);
       const messagesRes = await this.api.listMessages(channelId).catch(() => null);
       if (Array.isArray(messagesRes)) {
@@ -1123,7 +1145,26 @@ export class CampfireApp {
             reactions: [],
           })),
         };
+        this.render();
       }
+    } catch {
+      // Ignore transient refresh failures.
+    }
+  }
+
+  async enterGuestChannel(channelId) {
+    if (!this.state.guestMode || !channelId) return null;
+    try {
+      const enterRes = await this.api.guestEnterChannel(channelId);
+      const enteredSet = new Set(this.state.guestEnteredChannelIds);
+      enteredSet.add(channelId);
+      this.state.guestEnteredChannelIds = Array.from(enteredSet);
+      this.state.guestMinEpochByChannel = {
+        ...this.state.guestMinEpochByChannel,
+        [channelId]: Number(enterRes?.min_epoch ?? enterRes?.current_key_epoch ?? 1),
+      };
+      // Only fetch envelopes/messages AFTER guest/enter succeeds (zero-history floor).
+      await this._refreshChannelEnvelopesAndMessages(channelId);
       if (enterRes?.cek_rotation_required) {
         this.setNotice(
           "warning",
@@ -1152,39 +1193,84 @@ export class CampfireApp {
     const homeWs = this.ws;
     const candidateBase = peer.base_url || `https://${peer.rawDomain}`;
     try {
-      const safeCandidateBase = sanitizeUrl(candidateBase);
-      if (!safeCandidateBase) {
-        throw new Error("Invalid peer discovery URL.");
+      const safeCandidateBase = enforceSecurePeerUrl(candidateBase, {
+        label: "Peer discovery URL",
+      });
+      const allowedHosts = new Set();
+      try {
+        allowedHosts.add(new URL(`https://${peer.rawDomain}`).hostname.toLowerCase());
+      } catch {
+        allowedHosts.add(peer.rawDomain.toLowerCase());
       }
+      if (peer.base_url) {
+        try {
+          allowedHosts.add(new URL(peer.base_url).hostname.toLowerCase());
+        } catch {
+          // Ignore unparseable pinned base_url; candidate validation above handles it.
+        }
+      }
+
       // 1. Discover /.well-known/campfire-server without sending home auth/cookies.
       const wellKnown = await homeApi.discoverWellKnown(safeCandidateBase);
       if (wellKnown?.federation_enabled === false) {
-        throw new Error("federation_disabled");
+        throw new ApiError("federation_disabled", { code: "federation_disabled" });
       }
-      if (
-        peer.fingerprint_sha384 &&
-        wellKnown?.server_sig_fingerprint_sha384 &&
-        String(wellKnown.server_sig_fingerprint_sha384).trim().toLowerCase() !== peer.fingerprint_sha384
-      ) {
-        throw new Error("Peer server PQ key fingerprint mismatch — connection refused.");
+      const pinnedFp = String(peer.fingerprint_sha384 ?? "").trim().toLowerCase();
+      const wkFp = String(wellKnown?.server_sig_fingerprint_sha384 ?? "").trim().toLowerCase();
+      if (!pinnedFp || !wkFp) {
+        throw new ApiError("Peer server PQ key fingerprint missing — connection refused.", {
+          code: "peer_fingerprint_missing",
+        });
       }
-      const peerBaseUrl = sanitizeUrl(wellKnown?.api_base_url || safeCandidateBase);
-      if (!peerBaseUrl) {
-        throw new Error("Peer returned an invalid API base URL.");
+      if (!constantTimeEqual(wkFp, pinnedFp)) {
+        throw new ApiError("Peer server PQ key fingerprint mismatch — connection refused.", {
+          code: "peer_fingerprint_mismatch",
+        });
+      }
+      const peerBaseUrl = enforceSecurePeerUrl(wellKnown?.api_base_url || safeCandidateBase, {
+        label: "Peer api_base_url",
+      });
+      const peerApiHost = new URL(peerBaseUrl).hostname.toLowerCase();
+      if (!allowedHosts.has(peerApiHost)) {
+        throw new ApiError(
+          "Peer api_base_url hostname does not match peer domain — connection refused.",
+          { code: "peer_origin_mismatch" },
+        );
       }
 
-      // 2. Mint short-lived PQ Guest Passport on HOME server.
+      // 2. Verify /api/v1/info on the isolated peer client (domain + pinned PQ fingerprint).
+      const peerApi = homeApi.createPeerClient(peerBaseUrl);
+      const peerInfo = await peerApi.getServerInfo();
+      const infoDomain = sanitizePeerDomain(peerInfo?.home_domain);
+      if (!infoDomain || infoDomain !== peer.rawDomain) {
+        throw new ApiError(
+          "Peer server home_domain mismatch on /api/v1/info — connection refused.",
+          { code: "peer_domain_mismatch" },
+        );
+      }
+      const infoFp = String(peerInfo?.server_sig_fingerprint_sha384 ?? "").trim().toLowerCase();
+      if (!infoFp) {
+        throw new ApiError("Peer server /api/v1/info PQ key fingerprint missing — connection refused.", {
+          code: "peer_fingerprint_missing",
+        });
+      }
+      if (!constantTimeEqual(infoFp, pinnedFp)) {
+        throw new ApiError("Peer server /api/v1/info PQ key fingerprint mismatch — connection refused.", {
+          code: "peer_fingerprint_mismatch",
+        });
+      }
+
+      // 3. Mint short-lived PQ Guest Passport on HOME server.
       const minted = await homeApi.mintGuestPassport({
         targetDomain: peer.rawDomain,
         ttlSeconds: 300,
       });
 
-      // 3. Exchange passport on PEER server using isolated client (zero home token leak).
-      const peerApi = homeApi.createPeerClient(peerBaseUrl);
+      // 4. Exchange passport on PEER server using isolated client (zero home token leak).
       const exchanged = await peerApi.exchangeGuestPassport(minted.passport);
       peerApi.setTokens({ accessToken: exchanged.access_token, refreshToken: null });
 
-      // 4. Snapshot home state for clean Return Home restoration.
+      // 5. Snapshot home state for clean Return Home restoration.
       this._homeSession = {
         api: homeApi,
         ws: homeWs,
@@ -1205,7 +1291,7 @@ export class CampfireApp {
         demoMode: this.state.demoMode,
       };
 
-      // 5. Disconnect home WS while visiting peer; switch active API & WS to guest session.
+      // 6. Disconnect home WS while visiting peer; switch active API & WS to guest session.
       homeWs.disconnect();
       this.api = peerApi;
       this.ws = new CampfireWsClient({
@@ -1235,6 +1321,7 @@ export class CampfireApp {
         baseUrl: peerBaseUrl,
         homeDomain: guestHomeDomain,
         peerDomain: peer.domain,
+        allow_stream_broadcast: Boolean(exchanged?.allow_stream_broadcast),
       };
       this.state.guestEnteredChannelIds = [];
       this.state.guestMinEpochByChannel = {};
@@ -1260,10 +1347,11 @@ export class CampfireApp {
       }));
       this.state.activeChannelId = this.state.channels[0]?.id ?? null;
 
+      // Connect guest WS BEFORE entering channel so cek_envelope_available is not missed.
+      this.ws.connect();
       if (this.state.activeChannelId) {
         await this.enterGuestChannel(this.state.activeChannelId);
       }
-      this.ws.connect();
       this.setNotice(
         "success",
         `Visiting ${peer.community_name} (${peer.domain}) as ${formatVisitorBadge(guestHomeDomain)}.`,

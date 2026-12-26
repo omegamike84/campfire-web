@@ -9,6 +9,11 @@ import { sanitizeUrl } from "./sanitize.js";
 
 const ERROR_SLUG_RE = /^[a-z][a-z0-9_]+$/;
 
+export function isLoopbackHost(hostname) {
+  const h = String(hostname ?? "").trim().toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
+}
+
 export function normalizeBaseUrl(rawUrl) {
   if (!rawUrl) return "";
   const safe = sanitizeUrl(String(rawUrl));
@@ -18,6 +23,33 @@ export function normalizeBaseUrl(rawUrl) {
     });
   }
   return safe.replace(/\/+$/, "");
+}
+
+export function enforceSecurePeerUrl(rawUrl, { label = "Peer server URL" } = {}) {
+  const normalized = normalizeBaseUrl(rawUrl);
+  if (!normalized) {
+    throw new ApiError(`${label} is required.`, { code: "invalid_peer_url" });
+  }
+  const parsed = new URL(normalized);
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopbackHost(parsed.hostname))) {
+    throw new ApiError(`${label} must use https:// (http:// is only allowed for loopback hosts).`, {
+      code: "insecure_peer_url",
+    });
+  }
+  return normalized;
+}
+
+export function constantTimeEqual(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  const len = Math.max(sa.length, sb.length);
+  let diff = sa.length ^ sb.length;
+  for (let i = 0; i < len; i += 1) {
+    const ca = i < sa.length ? sa.charCodeAt(i) : 0;
+    const cb = i < sb.length ? sb.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
 }
 
 export class ApiError extends Error {
@@ -49,7 +81,7 @@ export class CampfireApiClient {
    * cookies and Bearer tokens can never leak to the peer origin.
    */
   createPeerClient(peerBaseUrl) {
-    const clean = normalizeBaseUrl(peerBaseUrl);
+    const clean = enforceSecurePeerUrl(peerBaseUrl, { label: "Peer server URL" });
     return new CampfireApiClient({
       baseUrl: clean,
       fetchImpl: this._fetch,
@@ -170,9 +202,10 @@ export class CampfireApiClient {
   // --- Phase 8 Federation ("Campfire Portals" & Guest Passports) ---
   discoverWellKnown(baseUrl = "") {
     const hasBase = typeof baseUrl === "string" && baseUrl.trim() !== "";
+    const safeBase = hasBase ? enforceSecurePeerUrl(baseUrl, { label: "Peer discovery URL" }) : null;
     return this.request("/.well-known/campfire-server", {
       auth: false,
-      baseUrl: hasBase ? baseUrl : null,
+      baseUrl: safeBase,
       credentials: "omit",
     });
   }
@@ -197,11 +230,12 @@ export class CampfireApiClient {
 
   exchangeGuestPassport(passport, peerBaseUrl = "") {
     const hasBase = typeof peerBaseUrl === "string" && peerBaseUrl.trim() !== "";
+    const safeBase = hasBase ? enforceSecurePeerUrl(peerBaseUrl, { label: "Peer server URL" }) : null;
     return this.request("/api/v1/federation/guest/exchange", {
       method: "POST",
       body: { passport },
       auth: false,
-      baseUrl: hasBase ? peerBaseUrl : null,
+      baseUrl: safeBase,
       credentials: "omit",
     });
   }
