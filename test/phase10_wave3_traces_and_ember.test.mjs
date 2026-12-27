@@ -386,7 +386,7 @@ test("pin_image round-trip verifies SHA-384 and blob AAD before returning media 
     assert.equal(enc.trace_kind, "pin_image");
     assert.ok(enc.blob_ciphertext instanceof Uint8Array);
     assert.equal(enc.expected_blob_bytes, enc.blob_ciphertext.byteLength);
-    assert.equal(enc.blob_sha384, await sha384Hex(enc.blob_ciphertext));
+    assert.equal(enc.blob_sha384, await sha384Hex(rawPng));
 
     const metaRes = await verifyAndDecryptTraceMeta({
       trace: { ...enc.payload, channel_id: "ch-hearth", author_id: "user-alice" },
@@ -412,7 +412,7 @@ test("pin_image round-trip verifies SHA-384 and blob AAD before returning media 
     assert.deepEqual(blobRes.bytes, rawPng);
     assert.equal(blobRes.mime, "image/png");
 
-    // Flip a byte in encrypted blob -> rejected by SHA-384 BEFORE decryption.
+    // Flip a byte in encrypted blob -> rejected by AES-GCM tag verification.
     const tampered = new Uint8Array(enc.blob_ciphertext);
     tampered[0] ^= 0x01;
     const shaFail = await decryptTraceBlob({
@@ -424,7 +424,20 @@ test("pin_image round-trip verifies SHA-384 and blob AAD before returning media 
       expectedBlobBytes: enc.expected_blob_bytes,
     });
     assert.equal(shaFail.ok, false);
-    assert.equal(shaFail.error, "blob_sha384_mismatch");
+    assert.equal(shaFail.error, "blob_decryption_failed");
+
+    // Wrong plaintext SHA-384 in metadata -> rejected before returning bytes.
+    const badShaMeta = { ...metaRes.meta, blob_sha384: await sha384Hex(new Uint8Array([9, 9, 9])) };
+    const badShaRes = await decryptTraceBlob({
+      meta: badShaMeta,
+      blobCiphertext: enc.blob_ciphertext,
+      channelId: "ch-hearth",
+      traceId: "tr-img-1",
+      surfaceId: "mantle",
+      expectedBlobBytes: enc.expected_blob_bytes,
+    });
+    assert.equal(badShaRes.ok, false);
+    assert.equal(badShaRes.error, "blob_sha384_mismatch");
 
     // Mismatched expectedBlobBytes rejected.
     const sizeFail = await decryptTraceBlob({

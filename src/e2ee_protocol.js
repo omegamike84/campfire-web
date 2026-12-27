@@ -825,7 +825,7 @@ export async function encryptAndSignTrace({
       const blobAad = buildTraceBlobAad(normChannelId, normTraceId, normSurfaceId);
       const encBlob = await aesGcmEncrypt(usedFek, rawMedia, blobAad, usedBlobNonce);
       blobCiphertext = encBlob.ciphertext;
-      blobSha384 = await sha384Hex(blobCiphertext);
+      blobSha384 = await sha384Hex(rawMedia);
       expectedBlobBytes = blobCiphertext.byteLength;
 
       if (traceKind === "pin_image") {
@@ -1125,17 +1125,6 @@ export async function decryptTraceBlob({
     }
   }
 
-  // Verify SHA-384 digest over encrypted blob BEFORE decrypting or returning media bytes.
-  let actualSha;
-  try {
-    actualSha = await sha384Hex(bytes);
-  } catch {
-    return { ok: false, bytes: null, error: "sha384_failed" };
-  }
-  if (!constantTimeEqualStr(actualSha, cleanMeta.blob_sha384)) {
-    return { ok: false, bytes: null, error: "blob_sha384_mismatch" };
-  }
-
   let fek = null;
   let blobNonce = null;
   let blobAad = null;
@@ -1150,6 +1139,12 @@ export async function decryptTraceBlob({
     }
     blobAad = buildTraceBlobAad(channelId, traceId, surfaceId);
     const ptBytes = await aesGcmDecrypt(fek, blobNonce, bytes, blobAad);
+    // Verify SHA-384 digest over decrypted plaintext BEFORE returning media bytes.
+    const actualSha = await sha384Hex(ptBytes);
+    if (!constantTimeEqualStr(actualSha, cleanMeta.blob_sha384)) {
+      zeroBytes(ptBytes);
+      return { ok: false, bytes: null, error: "blob_sha384_mismatch" };
+    }
     return {
       ok: true,
       bytes: ptBytes,
