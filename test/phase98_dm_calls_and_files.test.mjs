@@ -6,7 +6,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CampfireApiClient } from "../src/api.js";
-import { CampfireApp, P2P_IP_DISCLOSURE_NOTICE, RENDER_REGIONS, normalizeAttachmentSummary } from "../src/app.js";
+import {
+  CampfireApp,
+  P2P_IP_DISCLOSURE_NOTICE,
+  RENDER_REGIONS,
+  normalizeAttachmentSummary,
+  validateFederatedCallHostUrl,
+} from "../src/app.js";
 import {
   fromBase64,
   pqSigKeypair,
@@ -28,6 +34,8 @@ import {
   P2P_FLAG_DATA,
   P2P_FLAG_FINAL,
   P2P_MAX_BUFFERED_AMOUNT,
+  P2P_MAX_CHUNK_SIZE,
+  P2P_MAX_INCOMING_SIZE_BYTES,
   P2P_SIG_DOMAIN,
   P2pFileTransferReceiver,
   P2pFileTransferSender,
@@ -40,6 +48,7 @@ import {
   deriveP2pSignalKey,
   encryptP2pChunk,
   encryptP2pSignal,
+  sanitizeFilename,
 } from "../src/p2p_file_transfer.js";
 import { createDirectWasmPqProvider } from "../src/pq_wasm_loader.js";
 import { KNOWN_WS_EVENTS, PHASE98_WS_EVENTS } from "../src/ws.js";
@@ -972,4 +981,516 @@ test("security invariants: zero hardcoded hex colors, zero unsafe DOM sinks, zer
 
   const buildMjs = await readFile(path.join(WEB_ROOT, "scripts/build.mjs"), "utf8");
   assert.equal(buildMjs.includes('"p2p_file_transfer.js"'), true);
+});
+
+test("Wave 4: validateFederatedCallHostUrl enforces https/loopback, no userinfo/query/fragment, and exact host_domain match", async () => {
+  assert.equal(
+    validateFederatedCallHostUrl("https://PEER.EXAMPLE:8443/", "peer.example"),
+    "https://PEER.EXAMPLE:8443".toLowerCase(),
+  );
+  assert.equal(
+    validateFederatedCallHostUrl("http://127.0.0.1:8000/", "127.0.0.1"),
+    "http://127.0.0.1:8000",
+  );
+  assert.equal(
+    validateFederatedCallHostUrl("http://localhost:8000", "LOCALHOST"),
+    "http://localhost:8000",
+  );
+
+  const badCases = [
+    ["https://evil.example", "peer.example"],
+    ["https://peer.example.evil.example", "peer.example"],
+    ["http://peer.example", "peer.example"],
+    ["https://user:pass@peer.example", "peer.example"],
+    ["https://@peer.example", "peer.example"],
+    ["https://peer.example?x=1", "peer.example"],
+    ["https://peer.example?", "peer.example"],
+    ["https://peer.example#frag", "peer.example"],
+    ["https://peer.example#", "peer.example"],
+    ["https://peer.example", ""],
+    ["https://peer.example", "peer.example@evil.example"],
+    ["https://peer.example", "peer.example/path"],
+    ["ftp://peer.example", "peer.example"],
+  ];
+  for (const [url, domain] of badCases) {
+    assert.throws(() => validateFederatedCallHostUrl(url, domain), `Should reject (${url}, ${domain})`);
+  }
+
+  // Verify acceptDmCall refuses to call exchangeGuestPassport on host_domain mismatch.
+  const origDoc = globalThis.document;
+  const { doc, root } = createDomEnv();
+  globalThis.document = doc;
+  try {
+    const app = new CampfireApp(root);
+    const dmId = "01950000-0000-7000-8000-000000000d55";
+    const callId = "01950000-0000-7000-8000-00000000c055";
+    app._setCek(dmId, 1, new Uint8Array(32).fill(0x44));
+    let exchanged = false;
+    app.api = {
+      acceptDmCall: async () => ({
+        call: { call_id: callId, dm_id: dmId, call_type: "audio", status: "active", is_federated: true },
+        federated_join: {
+          host_domain: "peer.example",
+          host_api_base_url: "https://evil.example",
+          passport: "cfp1.mock",
+          dm_id: dmId,
+        },
+      }),
+      exchangeGuestPassport: async () => {
+        exchanged = true;
+        return { access_token: "SHOULD_NOT_HAPPEN" };
+      },
+      joinChannelAtHost: async () => {
+        throw new Error("Should not call joinChannelAtHost");
+      },
+    };
+    await app.acceptDmCall({ dm_id: dmId, call_id: callId, call_type: "audio" }, "audio");
+    assert.equal(exchanged, false, "Must never call exchangeGuestPassport when host_api_base_url mismatches host_domain");
+    app.destroy();
+  } finally {
+    globalThis.document = origDoc;
+  }
+});
+
+test("Wave 4: LiveKitAdapter.join() cleans up prior room, listeners, and internally created worker", async () => {
+  const rooms = [];
+  const createdWorkers = [];
+  let failEnable = false;
+
+  class FakeKeyProvider {
+    async setKey() {}
+  }
+  class FakeRoom {
+    constructor() {
+      this.isE2EEEnabled = false;
+      this.disconnected = 0;
+      this.onCalls = new Map();
+      this.offCalls = new Map();
+      this.localParticipant = {
+        identity: "alice",
+        setMicrophoneEnabled: async () => {},
+        setCameraEnabled: async () => {},
+      };
+      rooms.push(this);
+    }
+    on(evt, fn) {
+      this.onCalls.set(evt, [...(this.onCalls.get(evt) ?? []), fn]);
+    }
+    off(evt, fn) {
+      this.offCalls.set(evt, [...(this.offCalls.get(evt) ?? []), fn]);
+    }
+    async setE2EEEnabled(v) {
+      if (failEnable) throw new Error("boom");
+      this.isE2EEEnabled = v;
+      return true;
+    }
+    async connect() {}
+    async disconnect() {
+      this.disconnected += 1;
+    }
+  }
+
+  const adapter = new LiveKitAdapter({
+    livekitGlobal: {
+      ExternalE2EEKeyProvider: FakeKeyProvider,
+      createE2EEWorker: () => {
+        const w = { terminated: 0, terminate() { this.terminated += 1; } };
+        createdWorkers.push(w);
+        return w;
+      },
+      Room: FakeRoom,
+    },
+  });
+
+  const mek = new Uint8Array(32).fill(0x11);
+  const r1 = await adapter.join({ channelId: "c1", livekitUrl: "wss://x", token: "t1", roomName: "r1", sframeKeyBytes: mek });
+  assert.equal(r1.ok, true);
+  assert.equal(createdWorkers.length, 1);
+
+  // Second join must tear down first room, detach listeners, and terminate first internal worker.
+  const r2 = await adapter.join({ channelId: "c2", livekitUrl: "wss://x", token: "t2", roomName: "r2", sframeKeyBytes: mek });
+  assert.equal(r2.ok, true);
+  assert.equal(rooms[0].disconnected, 1);
+  assert.equal(rooms[0].offCalls.get("participantConnected")?.length, 1);
+  assert.equal(rooms[0].offCalls.get("participantDisconnected")?.length, 1);
+  assert.equal(createdWorkers[0].terminated, 1);
+
+  // Failed join must also clean up its own room listeners & internal worker.
+  failEnable = true;
+  const r3 = await adapter.join({ channelId: "c3", livekitUrl: "wss://x", token: "t3", roomName: "r3", sframeKeyBytes: mek });
+  assert.equal(r3.ok, false);
+  assert.equal(rooms[1].disconnected, 1);
+  assert.equal(createdWorkers[1].terminated, 1);
+  assert.equal(rooms[2].offCalls.get("participantConnected")?.length, 1);
+  assert.equal(rooms[2].offCalls.get("participantDisconnected")?.length, 1);
+  assert.equal(createdWorkers[2].terminated, 1);
+
+  // Externally supplied worker must NOT be terminated on leave().
+  failEnable = false;
+  const externalWorker = { terminated: 0, terminate() { this.terminated += 1; } };
+  const r4 = await adapter.join({
+    channelId: "c4",
+    livekitUrl: "wss://x",
+    token: "t4",
+    roomName: "r4",
+    sframeKeyBytes: mek,
+    worker: externalWorker,
+  });
+  assert.equal(r4.ok, true);
+  await adapter.leave();
+  assert.equal(externalWorker.terminated, 0);
+  assert.equal(rooms[3].disconnected, 1);
+  assert.equal(rooms[3].offCalls.get("participantConnected")?.length, 1);
+  assert.equal(rooms[3].offCalls.get("participantDisconnected")?.length, 1);
+});
+
+test("Wave 4: sanitizeFilename, P2P offer hardening, octet-stream Blob, device pinning, deferred revoke, handleAnswer catch", async () => {
+  assert.equal(sanitizeFilename("../../etc/passwd"), "etcpasswd");
+  assert.equal(sanitizeFilename("C:\\evil\\..\\\\payload.exe"), "C:evilpayload.exe");
+  assert.equal(sanitizeFilename("....//foo.txt"), "foo.txt");
+  assert.equal(sanitizeFilename("report\u202Efdp.exe\u200E\u200F\u2066\u2069\u202A"), "reportfdp.exe");
+  assert.equal(sanitizeFilename("  \r\n\t\x00..hidden.env"), "hidden.env");
+  assert.equal(sanitizeFilename("   ...  "), "download.bin");
+  assert.equal(sanitizeFilename(""), "download.bin");
+  assert.equal(sanitizeFilename(null), "download.bin");
+  assert.equal(sanitizeFilename("a".repeat(300)).length, 255);
+
+  // Receiver enforces default 512 MiB cap and custom cap.
+  const fileKey = new Uint8Array(32).fill(0x55);
+  const validSha = "a".repeat(96);
+  assert.throws(
+    () =>
+      new P2pFileTransferReceiver({
+        transferId: "01950000-0000-7000-8000-00000000f700",
+        fileKey,
+        sizeBytes: P2P_MAX_INCOMING_SIZE_BYTES + 1,
+        expectedSha384: validSha,
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      new P2pFileTransferReceiver({
+        transferId: "01950000-0000-7000-8000-00000000f701",
+        fileKey,
+        sizeBytes: 101,
+        expectedSha384: validSha,
+        maxSizeBytes: 100,
+      }),
+    RangeError,
+  );
+
+  // App-level offer validation, Blob MIME forcing, duplicate offer, device pinning, deferred revoke, handleAnswer catch.
+  const origDoc = globalThis.document;
+  const origLS = globalThis.localStorage;
+  const origBlob = globalThis.Blob;
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  const origSetTimeout = globalThis.setTimeout;
+  const createdBlobs = [];
+  const revokedUrls = [];
+  const scheduledTimers = [];
+
+  globalThis.Blob = class SpyBlob extends origBlob {
+    constructor(parts, opts) {
+      super(parts, opts);
+      createdBlobs.push({ type: opts?.type, size: this.size });
+    }
+  };
+  URL.createObjectURL = () => `blob:campfire-w4-${createdBlobs.length}`;
+  URL.revokeObjectURL = (u) => revokedUrls.push(u);
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 1000) {
+      const handle = { fn, ms, args, unref() {} };
+      scheduledTimers.push(handle);
+      return handle;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  };
+
+  const lsMap = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => lsMap.get(k) ?? null,
+    setItem: (k, v) => lsMap.set(k, String(v)),
+    removeItem: (k) => lsMap.delete(k),
+  };
+  const { doc, root } = createDomEnv();
+  globalThis.document = doc;
+
+  try {
+    const app = new CampfireApp(root);
+    const cek = new Uint8Array(32).fill(0x66);
+    const aliceKp = await pqSigKeypair();
+    const bobKp = await pqSigKeypair();
+    const bobKp2 = await pqSigKeypair();
+    const dmId = "01950000-0000-7000-8000-000000000d88";
+    const bobId = "01950000-0000-7000-8000-00000000b088";
+    const bobDev1 = "01950000-0000-7000-8000-00000000bd88";
+    const bobDev2 = "01950000-0000-7000-8000-00000000bd89";
+
+    app.state.view = "workspace";
+    app.state.user = { id: "01950000-0000-7000-8000-00000000a088", username: "alice" };
+    app.state.dms = [
+      { id: dmId, channelId: dmId, is_group: false, peer: "bob", participants: [{ id: bobId, username: "bob" }], epoch: 1 },
+    ];
+    app.state.activeChannelId = dmId;
+    app._e2ee.deviceId = "01950000-0000-7000-8000-00000000ad88";
+    app._e2ee.ikSigPub = aliceKp.publicKey;
+    app._e2ee.ikSigPriv = aliceKp.secretKey;
+    app._setCek(dmId, 1, cek);
+    app._e2ee.peerKeysByDeviceId.set(bobDev1, { userId: bobId, ikSigPub: bobKp.publicKey });
+    app._e2ee.peerKeysByDeviceId.set(bobDev2, { userId: bobId, ikSigPub: bobKp2.publicKey });
+    app.api = {
+      getAccessToken: () => "TOK",
+      getIceServers: async () => ({ ice_servers: [] }),
+      sendP2pSignal: async () => ({ ok: true }),
+      downloadAttachment: async () => new ArrayBuffer(8),
+    };
+
+    const sendSigned = async ({ txId, devId, kp, signalType, obj }) => {
+      const enc = await encryptP2pSignal({
+        cek,
+        dmId,
+        transferId: txId,
+        senderUserId: bobId,
+        epoch: 1,
+        plaintext: utf8Encode(JSON.stringify(obj)),
+        senderIkSigPriv: kp.secretKey,
+      });
+      await app._handleIncomingP2pSignal({
+        dm_id: dmId,
+        transfer_id: txId,
+        sender_user_id: bobId,
+        sender_device_id: devId,
+        signal_type: signalType,
+        epoch: 1,
+        nonce: toBase64(enc.nonce),
+        ciphertext: toBase64(enc.ciphertext),
+        sender_sig: toBase64(enc.senderSig),
+      });
+    };
+
+    // Invalid offers rejected
+    const badOffers = [
+      { filename: "a.bin", size_bytes: P2P_MAX_INCOMING_SIZE_BYTES + 1, sha384: validSha, file_key_b64: toBase64(fileKey), chunk_size: 65536 },
+      { filename: "a.bin", size_bytes: 10, sha384: "A".repeat(96), file_key_b64: toBase64(fileKey), chunk_size: 65536 },
+      { filename: "a.bin", size_bytes: 10, sha384: "bad", file_key_b64: toBase64(fileKey), chunk_size: 65536 },
+      { filename: "a.bin", size_bytes: 10, sha384: validSha, file_key_b64: toBase64(fileKey), chunk_size: 0 },
+      { filename: "a.bin", size_bytes: 10, sha384: validSha, file_key_b64: toBase64(fileKey), chunk_size: P2P_MAX_CHUNK_SIZE + 1 },
+      { filename: "a.bin", size_bytes: 10, sha384: validSha, file_key_b64: toBase64(fileKey), chunk_size: 12.5 },
+    ];
+    for (let i = 0; i < badOffers.length; i += 1) {
+      const badTx = `01950000-0000-7000-8000-00000000b00${i}`;
+      await sendSigned({ txId: badTx, devId: bobDev1, kp: bobKp, signalType: "offer", obj: badOffers[i] });
+      assert.equal(app._p2pSessions.has(badTx), false, `Bad offer ${i} must be rejected`);
+    }
+
+    // Valid offer with dangerous filename & text/html MIME
+    const { MockPeerConnection } = createMockRtcPair();
+    app._rtcPeerConnectionImpl = MockPeerConnection;
+    const payload = utf8Encode("<h1>not html</h1>");
+    const payloadSha = await sha384Hex(payload);
+    const txId = "01950000-0000-7000-8000-00000000f888";
+    await sendSigned({
+      txId,
+      devId: bobDev1,
+      kp: bobKp,
+      signalType: "offer",
+      obj: {
+        filename: "../../\u202Eevil.html",
+        size_bytes: payload.byteLength,
+        sha384: payloadSha,
+        file_key_b64: toBase64(fileKey),
+        mime: "text/html",
+        chunk_size: 65536,
+      },
+    });
+    const txState = app.state.p2pTransfers.find((t) => t.transferId === txId);
+    assert.equal(txState.filename, "evil.html");
+
+    // Duplicate offer rejected cleanly without clobbering existing session
+    const origCtx = app._p2pSessions.get(txId);
+    await sendSigned({
+      txId,
+      devId: bobDev2,
+      kp: bobKp2,
+      signalType: "offer",
+      obj: {
+        filename: "hijack.exe",
+        size_bytes: 1,
+        sha384: validSha,
+        file_key_b64: toBase64(new Uint8Array(32).fill(0x99)),
+        chunk_size: 65536,
+      },
+    });
+    assert.equal(app._p2pSessions.get(txId), origCtx);
+    assert.equal(app.state.p2pTransfers.find((t) => t.transferId === txId).filename, "evil.html");
+
+    // Follow-up frame from same user but different device_id rejected
+    await sendSigned({ txId, devId: bobDev2, kp: bobKp2, signalType: "cancel", obj: { transfer_id: txId } });
+    assert.equal(app._p2pSessions.has(txId), true, "Cancel from mismatched device_id must be ignored");
+
+    // Complete a real mock P2P transfer with mime="text/html" and verify Blob type is forced to application/octet-stream
+    const sender = new WebRtcP2pSession({
+      role: "sender",
+      transferId: txId,
+      fileKey,
+      sizeBytes: payload.byteLength,
+      RTCPeerConnectionImpl: MockPeerConnection,
+    });
+    const sdpOffer = await sender.createOffer();
+    let capturedAnswer = null;
+    app.api.sendP2pSignal = async (_d, body) => {
+      if (body.signal_type === "sdp_answer") {
+        const pt = await decryptP2pSignal({
+          cek,
+          dmId,
+          transferId: txId,
+          senderUserId: app.state.user.id,
+          epoch: 1,
+          nonce: fromBase64(body.nonce),
+          ciphertext: fromBase64(body.ciphertext),
+          senderSig: fromBase64(body.sender_sig),
+          senderIkSigPub: aliceKp.publicKey,
+        });
+        capturedAnswer = JSON.parse(utf8Decode(pt)).sdp;
+      }
+      return { ok: true };
+    };
+    await sendSigned({ txId, devId: bobDev1, kp: bobKp, signalType: "sdp_offer", obj: { sdp: sdpOffer } });
+    await sender.handleAnswer(capturedAnswer);
+    await sender.sendData(payload);
+    // Allow async receive queue to settle.
+    await new Promise((r) => origSetTimeout(r, 20));
+    const completedTx = app.state.p2pTransfers.find((t) => t.transferId === txId);
+    assert.equal(completedTx.status, "completed");
+    assert.equal(createdBlobs.at(-1).type, "application/octet-stream");
+
+    // Verify rendered download link & aria-label use sanitized filename
+    app.render(RENDER_REGIONS.CALL_BAR);
+    const dlLink = collectNodes(app._shell.workspace.callBarHost, (n) => n.tagName === "A")[0];
+    assert.equal(dlLink.getAttribute("download"), "evil.html");
+    const prog = collectNodes(app._shell.workspace.callBarHost, (n) => n.tagName === "PROGRESS")[0];
+    assert.equal(prog.getAttribute("aria-label"), "evil.html transfer progress");
+
+    // handleAnswer() throwing is caught cleanly and sets error status
+    const txFail = "01950000-0000-7000-8000-00000000f991";
+    app._p2pSessions.set(txFail, {
+      transferId: txFail,
+      dmId,
+      channelId: dmId,
+      epoch: 1,
+      peerUserId: bobId,
+      peerDeviceId: bobDev1,
+      fileKey: new Uint8Array(32).fill(0x22),
+      sourceBytes: new Uint8Array(4),
+      session: {
+        role: "sender",
+        handleAnswer: async () => { throw new Error("bad sdp"); },
+        cancel() {},
+      },
+    });
+    app.state.p2pTransfers.push({ transferId: txFail, dmId, direction: "outgoing", filename: "x.bin", sizeBytes: 4, status: "connecting", progress: 0 });
+    await sendSigned({ txId: txFail, devId: bobDev1, kp: bobKp, signalType: "sdp_answer", obj: { sdp: { type: "answer", sdp: "bad" } } });
+    assert.equal(app.state.p2pTransfers.find((t) => t.transferId === txFail).status, "error");
+
+    // Deferred URL.revokeObjectURL on downloadDmAttachment
+    const revBefore = revokedUrls.length;
+    const schedBefore = scheduledTimers.length;
+    await app.downloadDmAttachment(dmId, { attachment_id: "att-defer-1" });
+    assert.equal(revokedUrls.length, revBefore, "URL.revokeObjectURL must NOT be called synchronously after a.click()");
+    assert.equal(scheduledTimers.length, schedBefore + 1);
+    scheduledTimers.at(-1).fn();
+    assert.equal(revokedUrls.length, revBefore + 1, "Deferred timer must revoke the blob URL");
+
+    app.destroy();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.localStorage = origLS;
+    globalThis.Blob = origBlob;
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test("Wave 4: 0-byte send emits onProgress and _waitForBackpressure clears timers and restores onbufferedamountlow", async () => {
+  // 0-byte send emits onProgress
+  const { MockPeerConnection } = createMockRtcPair();
+  const empty = new Uint8Array(0);
+  const emptySha = await sha384Hex(empty);
+  const fileKey = new Uint8Array(32).fill(0x7e);
+  const txId = "01950000-0000-7000-8000-00000000e000";
+  const progressEvents = [];
+  const sender = new WebRtcP2pSession({
+    role: "sender",
+    transferId: txId,
+    fileKey,
+    sizeBytes: 0,
+    RTCPeerConnectionImpl: MockPeerConnection,
+    onProgress: (e) => progressEvents.push(e),
+  });
+  const receiver = new WebRtcP2pSession({
+    role: "receiver",
+    transferId: txId,
+    fileKey,
+    sizeBytes: 0,
+    expectedSha384: emptySha,
+    RTCPeerConnectionImpl: MockPeerConnection,
+  });
+  await sender.handleAnswer(await receiver.handleOffer(await sender.createOffer()));
+  await sender.sendData(empty);
+  assert.deepEqual(progressEvents, [{ bytesTransferred: 0, totalBytes: 0 }]);
+
+  // _waitForBackpressure clears fallback timer and removes listeners (EventTarget path)
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let clearedCount = 0;
+  let scheduledCount = 0;
+  globalThis.setTimeout = (fn, ms) => {
+    scheduledCount += 1;
+    return origSetTimeout(fn, ms);
+  };
+  globalThis.clearTimeout = (id) => {
+    clearedCount += 1;
+    return origClearTimeout(id);
+  };
+  try {
+    const bpSession = new WebRtcP2pSession({ role: "sender", transferId: txId, maxBufferedAmount: 1024 });
+    const fakeDc = new FakeEventTarget();
+    fakeDc.bufferedAmount = 4096;
+    bpSession._dc = fakeDc;
+    const wait1 = bpSession._waitForBackpressure();
+    queueMicrotask(() => {
+      fakeDc.bufferedAmount = 0;
+      fakeDc.dispatch("bufferedamountlow", {});
+    });
+    await wait1;
+    assert.equal(scheduledCount, 1);
+    assert.equal(clearedCount, 1);
+    assert.equal((fakeDc._listeners.get("bufferedamountlow") ?? []).length, 0);
+    assert.equal((fakeDc._listeners.get("close") ?? []).length, 0);
+
+    // Legacy onbufferedamountlow path restores original handler with zero chaining across multiple waits.
+    let origCalled = 0;
+    const origHandler = () => { origCalled += 1; };
+    const legacyDc = { bufferedAmount: 4096, onbufferedamountlow: origHandler };
+    bpSession._dc = legacyDc;
+    for (let i = 0; i < 3; i += 1) {
+      legacyDc.bufferedAmount = 4096;
+      const p = bpSession._waitForBackpressure();
+      queueMicrotask(() => {
+        legacyDc.bufferedAmount = 0;
+        legacyDc.onbufferedamountlow();
+      });
+      await p;
+      assert.equal(legacyDc.onbufferedamountlow, origHandler, "Must restore original onbufferedamountlow after settle");
+    }
+    assert.equal(origCalled, 3);
+    assert.equal(scheduledCount, 4);
+    assert.equal(clearedCount, 4);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
 });

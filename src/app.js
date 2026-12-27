@@ -56,6 +56,10 @@ import {
   encryptP2pSignal,
   formatByteSize,
   P2P_DEFAULT_CHUNK_SIZE,
+  P2P_HEX_SHA384_RE,
+  P2P_MAX_CHUNK_SIZE,
+  P2P_MAX_INCOMING_SIZE_BYTES,
+  sanitizeFilename,
   WebRtcP2pSession,
 } from "./p2p_file_transfer.js";
 import { createWorkerPqProvider } from "./pq_wasm_loader.js";
@@ -166,6 +170,57 @@ export function sanitizeRemoteDisplay(raw, maxLen = 64) {
     .replace(CONTROL_CHARS_RE, "")
     .trim()
     .slice(0, maxLen);
+}
+
+export function validateFederatedCallHostUrl(rawUrl, hostDomain) {
+  if (typeof rawUrl !== "string") {
+    throw new ApiError("Remote DM call host URL is required.", { code: "invalid_peer_url" });
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) {
+    throw new ApiError("Remote DM call host URL must not contain query or fragment components.", {
+      code: "invalid_peer_url",
+    });
+  }
+  const schemeSep = trimmed.indexOf("://");
+  if (schemeSep < 0) {
+    throw new ApiError("Remote DM call host URL must be http:// or https://.", {
+      code: "invalid_peer_url",
+    });
+  }
+  const rest = trimmed.slice(schemeSep + 3);
+  const slashIdx = rest.indexOf("/");
+  const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+  if (authority.includes("@")) {
+    throw new ApiError("Remote DM call host URL must not contain userinfo.", {
+      code: "invalid_peer_url",
+    });
+  }
+  const hostBaseUrl = enforceSecurePeerUrl(trimmed, {
+    label: "Remote DM call host URL",
+  });
+  const parsed = new URL(hostBaseUrl);
+  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") {
+    throw new ApiError("Remote DM call host URL must not contain userinfo, query, or fragment components.", {
+      code: "invalid_peer_url",
+    });
+  }
+  if (typeof hostDomain !== "string") {
+    throw new ApiError("Remote DM call host_domain is required.", { code: "peer_domain_mismatch" });
+  }
+  const rawDomain = hostDomain.trim();
+  if (!rawDomain || /[\s/@\\?#\u0000-\u001f\u007f]/.test(rawDomain)) {
+    throw new ApiError("Remote DM call host_domain is invalid.", { code: "peer_domain_mismatch" });
+  }
+  const expectedHost = rawDomain.toLowerCase().replace(/\.+$/, "");
+  const actualHost = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!actualHost || !expectedHost || actualHost !== expectedHost) {
+    throw new ApiError(
+      "Remote DM call host_api_base_url hostname does not match host_domain — connection refused.",
+      { code: "peer_domain_mismatch" },
+    );
+  }
+  return hostBaseUrl;
 }
 
 export function extractHandleDomain(handle) {
@@ -4409,9 +4464,10 @@ export class CampfireApp {
       mek = await deriveMek(keyInfo.cek, keyInfo.channelId, keyInfo.epoch);
       let joinRes;
       if (federatedJoin?.passport && federatedJoin?.host_api_base_url) {
-        const hostBaseUrl = enforceSecurePeerUrl(federatedJoin.host_api_base_url, {
-          label: "Remote DM call host URL",
-        });
+        const hostBaseUrl = validateFederatedCallHostUrl(
+          federatedJoin.host_api_base_url,
+          federatedJoin.host_domain,
+        );
         const exchanged = await this.api.exchangeGuestPassport(federatedJoin.passport, hostBaseUrl);
         if (!exchanged?.access_token) {
           throw new Error("Remote call passport exchange did not return a guest access token.");
@@ -4671,11 +4727,11 @@ export class CampfireApp {
     let mime;
     if (fileOrMeta?.bytes instanceof Uint8Array) {
       bytes = fileOrMeta.bytes.slice();
-      filename = String(fileOrMeta.name || "file").slice(0, 255);
+      filename = sanitizeFilename(fileOrMeta.name);
       mime = String(fileOrMeta.type || "application/octet-stream");
     } else if (typeof fileOrMeta?.arrayBuffer === "function") {
       bytes = new Uint8Array(await fileOrMeta.arrayBuffer());
-      filename = String(fileOrMeta.name || "file").slice(0, 255);
+      filename = sanitizeFilename(fileOrMeta.name);
       mime = String(fileOrMeta.type || "application/octet-stream");
     } else {
       throw new Error("Invalid file input for P2P transfer.");
@@ -4926,21 +4982,46 @@ export class CampfireApp {
     }
 
     if (signalType === "offer") {
+      if (this._p2pSessions.has(transferId)) {
+        return;
+      }
       if (
-        !decryptedObj?.filename ||
-        !decryptedObj?.file_key_b64 ||
-        !decryptedObj?.sha384 ||
+        typeof decryptedObj?.filename !== "string" ||
+        !decryptedObj.filename ||
+        typeof decryptedObj?.file_key_b64 !== "string" ||
+        !decryptedObj.file_key_b64 ||
+        typeof decryptedObj?.sha384 !== "string" ||
+        !P2P_HEX_SHA384_RE.test(decryptedObj.sha384) ||
         !Number.isInteger(decryptedObj?.size_bytes) ||
-        decryptedObj.size_bytes < 0
+        decryptedObj.size_bytes < 0 ||
+        decryptedObj.size_bytes > P2P_MAX_INCOMING_SIZE_BYTES
       ) {
         return;
       }
-      const fileKey = fromBase64(decryptedObj.file_key_b64);
+      const rawChunkSize = decryptedObj.chunk_size === undefined ? P2P_DEFAULT_CHUNK_SIZE : decryptedObj.chunk_size;
+      if (
+        typeof rawChunkSize !== "number" ||
+        !Number.isInteger(rawChunkSize) ||
+        rawChunkSize < 1 ||
+        rawChunkSize > P2P_MAX_CHUNK_SIZE
+      ) {
+        return;
+      }
+      let fileKey;
+      try {
+        fileKey = fromBase64(decryptedObj.file_key_b64);
+      } catch {
+        return;
+      }
       if (fileKey.byteLength !== 32) {
         zeroBytes(fileKey);
         return;
       }
       const iceServers = await this._fetchIceServersSafe();
+      if (this._p2pSessions.has(transferId)) {
+        zeroBytes(fileKey);
+        return;
+      }
       const ctx = {
         transferId,
         dmId,
@@ -4951,10 +5032,10 @@ export class CampfireApp {
         fileKey,
         sourceBytes: null,
         sizeBytes: decryptedObj.size_bytes,
-        filename: String(decryptedObj.filename).slice(0, 255),
+        filename: sanitizeFilename(decryptedObj.filename),
         mime: String(decryptedObj.mime || "application/octet-stream"),
-        chunkSize: Number(decryptedObj.chunk_size || P2P_DEFAULT_CHUNK_SIZE),
-        expectedSha384: String(decryptedObj.sha384).toLowerCase(),
+        chunkSize: rawChunkSize,
+        expectedSha384: decryptedObj.sha384,
         iceServers,
         session: null,
         objectUrl: null,
@@ -4981,6 +5062,7 @@ export class CampfireApp {
     const ctx = this._p2pSessions.get(transferId);
     if (!ctx) return;
     if (ctx.peerUserId !== senderUserId) return;
+    if (ctx.peerDeviceId && ctx.peerDeviceId !== senderDeviceId) return;
     if (!ctx.peerDeviceId) ctx.peerDeviceId = senderDeviceId;
 
     if (signalType === "accept" && ctx.session?.role === "sender") {
@@ -5005,6 +5087,18 @@ export class CampfireApp {
         });
       }
     } else if (signalType === "sdp_offer" && !ctx.session && decryptedObj?.sdp) {
+      if (
+        !Number.isInteger(ctx.chunkSize) ||
+        ctx.chunkSize < 1 ||
+        ctx.chunkSize > P2P_MAX_CHUNK_SIZE ||
+        !P2P_HEX_SHA384_RE.test(String(ctx.expectedSha384 ?? "")) ||
+        !Number.isInteger(ctx.sizeBytes) ||
+        ctx.sizeBytes < 0 ||
+        ctx.sizeBytes > P2P_MAX_INCOMING_SIZE_BYTES
+      ) {
+        await this.cancelP2pTransfer(transferId, { notifyPeer: true });
+        return;
+      }
       ctx.session = new WebRtcP2pSession({
         role: "receiver",
         transferId,
@@ -5038,7 +5132,7 @@ export class CampfireApp {
           if (ctx.fileKey) zeroBytes(ctx.fileKey);
           let downloadUrl = null;
           if (typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-            const blob = new Blob([bytes], { type: ctx.mime || "application/octet-stream" });
+            const blob = new Blob([bytes], { type: "application/octet-stream" });
             downloadUrl = URL.createObjectURL(blob);
             ctx.objectUrl = downloadUrl;
           }
@@ -5078,10 +5172,18 @@ export class CampfireApp {
         });
       }
     } else if (signalType === "sdp_answer" && ctx.session?.role === "sender" && decryptedObj?.sdp) {
-      await ctx.session.handleAnswer(decryptedObj.sdp);
-      if (ctx.sourceBytes) {
-        this._updateP2pTransfer(transferId, { status: "transferring" });
-        void ctx.session.sendData(ctx.sourceBytes);
+      try {
+        await ctx.session.handleAnswer(decryptedObj.sdp);
+        if (ctx.sourceBytes) {
+          this._updateP2pTransfer(transferId, { status: "transferring" });
+          void ctx.session.sendData(ctx.sourceBytes);
+        }
+      } catch (err) {
+        await this.cancelP2pTransfer(transferId, { notifyPeer: true });
+        this._updateP2pTransfer(transferId, {
+          status: "error",
+          error: err?.message || "Failed applying P2P answer.",
+        });
       }
     } else if (signalType === "ice_candidate" && ctx.session && decryptedObj?.candidate) {
       await ctx.session.addIceCandidate(decryptedObj.candidate).catch(() => {});
@@ -5117,7 +5219,8 @@ export class CampfireApp {
         a.href = url;
         a.download = `${attachment.attachment_id}.enc`;
         a.click();
-        URL.revokeObjectURL(url);
+        const revokeTimer = setTimeout(() => this._revokeTransferUrl(url), 1000);
+        if (typeof revokeTimer?.unref === "function") revokeTimer.unref();
       }
       return buf;
     } catch (err) {
@@ -5170,7 +5273,8 @@ export class CampfireApp {
     a.href = url;
     a.download = `${label.toLowerCase().replace(/\s+/g, "_")}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    const revokeTimer = setTimeout(() => this._revokeTransferUrl(url), 1000);
+    if (typeof revokeTimer?.unref === "function") revokeTimer.unref();
   }
 
   renderGuestBanner() {
@@ -5553,10 +5657,11 @@ export class CampfireApp {
   renderP2pTransferCard(tx) {
     const isTerminal = tx.status === "completed" || tx.status === "error" || tx.status === "declined" || tx.status === "cancelled";
     const pct = Math.min(100, Math.max(0, Number(tx.progress ?? 0)));
+    const safeFilename = sanitizeFilename(tx.filename);
     return el("div", { className: `p2p-card ${tx.status}` }, [
       el("div", { className: "p2p-card-head" }, [
         el("span", { className: "p2p-card-title" }, [
-          `${tx.direction === "incoming" ? "Incoming" : "Sending"}: ${sanitizeRemoteDisplay(tx.filename, 120)} (${formatByteSize(tx.sizeBytes)})`,
+          `${tx.direction === "incoming" ? "Incoming" : "Sending"}: ${sanitizeRemoteDisplay(safeFilename, 120)} (${formatByteSize(tx.sizeBytes)})`,
         ]),
         el("span", { className: "badge" }, [tx.status]),
       ]),
@@ -5568,7 +5673,7 @@ export class CampfireApp {
             className: "p2p-progress",
             value: String(pct),
             max: "100",
-            "aria-label": `${tx.filename} transfer progress`,
+            "aria-label": `${safeFilename} transfer progress`,
           })
         : null,
       tx.error ? el("div", { className: "muted" }, [String(tx.error)]) : null,
@@ -5611,7 +5716,7 @@ export class CampfireApp {
               "a",
               {
                 href: tx.downloadUrl,
-                download: tx.filename,
+                download: safeFilename,
                 className: "badge live",
               },
               ["Download Verified File"],

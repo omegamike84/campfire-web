@@ -37,6 +37,8 @@ export const P2P_CHUNK_HEADER_BYTES = 13; // 4B magic + 1B flags + 8B BE uint64
 export const P2P_FLAG_DATA = 0;
 export const P2P_FLAG_FINAL = 1;
 export const P2P_DEFAULT_CHUNK_SIZE = 65536;
+export const P2P_MAX_CHUNK_SIZE = 256 * 1024;
+export const P2P_MAX_INCOMING_SIZE_BYTES = 512 * 1024 * 1024;
 export const P2P_MIN_CIPHERTEXT_LEN = 16;
 export const P2P_MAX_CIPHERTEXT_LEN = 32 * 1024;
 export const P2P_MAX_BUFFERED_AMOUNT = 256 * 1024;
@@ -60,8 +62,25 @@ export const P2P_VALID_SIGNAL_TYPES = Object.freeze(
 const AES_TAG_BYTES = 16;
 const EMPTY_SALT = new Uint8Array(0);
 const PIPE_BYTE = utf8Encode("|");
-const HEX_SHA384_LOWER_RE = /^[0-9a-f]{96}$/;
+export const P2P_HEX_SHA384_RE = /^[0-9a-f]{96}$/;
+const HEX_SHA384_LOWER_RE = P2P_HEX_SHA384_RE;
+const FILENAME_STRIP_RE = /[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069/\\]+/g;
 const MAX_UINT64 = 0xffffffffffffffffn;
+
+export function sanitizeFilename(raw, fallback = "download.bin") {
+  const safeFallback =
+    typeof fallback === "string" && fallback.trim() ? fallback.trim().slice(0, 255) : "download.bin";
+  if (typeof raw !== "string") return safeFallback;
+  let s = raw.replace(FILENAME_STRIP_RE, "");
+  while (s.includes("..")) {
+    s = s.replaceAll("..", "");
+  }
+  s = s.replace(/^[\s.]+/, "").trimEnd();
+  if (s.length > 255) {
+    s = s.slice(0, 255).replace(/^[\s.]+/, "").trimEnd();
+  }
+  return s || safeFallback;
+}
 
 function concatBytes(...parts) {
   let total = 0;
@@ -341,8 +360,8 @@ export class P2pFileTransferSender {
     if (!Number.isInteger(sizeBytes) || sizeBytes < 0) {
       throw new RangeError(`sizeBytes must be an integer >= 0, got ${sizeBytes}.`);
     }
-    if (!Number.isInteger(chunkSize) || chunkSize < 1) {
-      throw new RangeError(`chunkSize must be an integer >= 1, got ${chunkSize}.`);
+    if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > P2P_MAX_CHUNK_SIZE) {
+      throw new RangeError(`chunkSize must be an integer between 1 and ${P2P_MAX_CHUNK_SIZE}, got ${chunkSize}.`);
     }
     this.transferId = assertLowerNoPipe(transferId, "transferId");
     this.sizeBytes = sizeBytes;
@@ -453,13 +472,17 @@ export class P2pFileTransferReceiver {
     fileKey,
     sizeBytes,
     expectedSha384,
+    maxSizeBytes = P2P_MAX_INCOMING_SIZE_BYTES,
   }) {
     const key = asUint8Array(fileKey, "fileKey");
     if (key.byteLength !== AES_KEY_BYTES) {
       throw new RangeError(`fileKey must be exactly ${AES_KEY_BYTES} bytes.`);
     }
-    if (!Number.isInteger(sizeBytes) || sizeBytes < 0) {
-      throw new RangeError(`sizeBytes must be an integer >= 0, got ${sizeBytes}.`);
+    if (!Number.isInteger(maxSizeBytes) || maxSizeBytes < 0) {
+      throw new RangeError(`maxSizeBytes must be an integer >= 0, got ${maxSizeBytes}.`);
+    }
+    if (!Number.isInteger(sizeBytes) || sizeBytes < 0 || sizeBytes > maxSizeBytes) {
+      throw new RangeError(`sizeBytes must be an integer between 0 and ${maxSizeBytes}, got ${sizeBytes}.`);
     }
     const shaLower = String(expectedSha384 ?? "").trim().toLowerCase();
     if (!HEX_SHA384_LOWER_RE.test(shaLower)) {
@@ -566,6 +589,7 @@ export class WebRtcP2pSession {
     sizeBytes = 0,
     expectedSha384 = null,
     chunkSize = P2P_DEFAULT_CHUNK_SIZE,
+    maxSizeBytes = P2P_MAX_INCOMING_SIZE_BYTES,
     iceServers = [],
     maxBufferedAmount = P2P_MAX_BUFFERED_AMOUNT,
     RTCPeerConnectionImpl = null,
@@ -612,6 +636,7 @@ export class WebRtcP2pSession {
         fileKey,
         sizeBytes,
         expectedSha384,
+        maxSizeBytes,
       });
     }
   }
@@ -747,27 +772,40 @@ export class WebRtcP2pSession {
     while (!this._closed && Number(dc.bufferedAmount ?? 0) > this.maxBufferedAmount) {
       await new Promise((resolve) => {
         let settled = false;
+        let timer = null;
+        let prevHandler = null;
+        let wrappedHandler = null;
+        const useEventTarget = typeof dc.addEventListener === "function";
         const finish = () => {
           if (settled) return;
           settled = true;
-          if (typeof dc.removeEventListener === "function") {
-            dc.removeEventListener("bufferedamountlow", finish);
-            dc.removeEventListener("close", finish);
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (useEventTarget) {
+            if (typeof dc.removeEventListener === "function") {
+              dc.removeEventListener("bufferedamountlow", finish);
+              dc.removeEventListener("close", finish);
+            }
+          } else if (dc.onbufferedamountlow === wrappedHandler) {
+            dc.onbufferedamountlow = prevHandler;
           }
           resolve();
         };
-        if (typeof dc.addEventListener === "function") {
+        if (useEventTarget) {
           dc.addEventListener("bufferedamountlow", finish);
           dc.addEventListener("close", finish);
         } else {
-          const prev = dc.onbufferedamountlow;
-          dc.onbufferedamountlow = () => {
-            if (typeof prev === "function") prev();
+          prevHandler = dc.onbufferedamountlow ?? null;
+          wrappedHandler = (...args) => {
             finish();
+            if (typeof prevHandler === "function") prevHandler.apply(dc, args);
           };
+          dc.onbufferedamountlow = wrappedHandler;
         }
         // Safety fallback if a mock or browser doesn't emit bufferedamountlow immediately.
-        setTimeout(finish, 20);
+        timer = setTimeout(finish, 20);
       });
     }
   }
@@ -819,6 +857,10 @@ export class WebRtcP2pSession {
         await this._waitForBackpressure();
         if (this._closed) return;
         this._dc.send(frame);
+        this._onProgress({
+          bytesTransferred: this._sender.bytesSent,
+          totalBytes: this._sender.sizeBytes,
+        });
       } else {
         let offset = 0;
         while (offset < bytes.byteLength && !this._closed) {
