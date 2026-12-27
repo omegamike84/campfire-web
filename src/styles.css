@@ -469,6 +469,22 @@ button.badge.ai-agent:hover:not(:disabled) {
   color: var(--cf-accent);
 }
 
+.archived-banner-host:empty {
+  display: none;
+}
+
+.archived-readonly-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.45rem 0.9rem;
+  background: var(--cf-code-bg);
+  border-bottom: 1px solid var(--cf-warning);
+  color: var(--cf-text-muted);
+  font-size: 0.86em;
+  flex-wrap: wrap;
+}
+
 .composer-wrap.archived-readonly {
   background: var(--cf-code-bg);
 }

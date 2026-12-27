@@ -197,17 +197,17 @@ function flipFirstByte(b64) {
   return toBase64(bytes);
 }
 
-test("trace constants and AAD builders enforce canonical lowercase format and reject invalid inputs", () => {
+test("trace constants and AAD builders preserve surface_id case and reject invalid inputs", () => {
   assert.equal(TRACE_META_AAD_PREFIX, "campfire-trace-meta-v1|");
   assert.equal(TRACE_BLOB_AAD_PREFIX, "campfire-trace-blob-v1|");
   assert.equal(TRACE_SIG_DOMAIN, "campfire-trace-sig-v1|");
   assert.equal(TRACE_AUDIO_MAX_DURATION_MS, 15000);
 
   const metaAad = buildTraceMetaAad("CH-1", "TR-1", "WALL-A", "USER-1", 3);
-  assert.equal(utf8Decode(metaAad), "campfire-trace-meta-v1|ch-1|tr-1|wall-a|user-1|3");
+  assert.equal(utf8Decode(metaAad), "campfire-trace-meta-v1|ch-1|tr-1|WALL-A|user-1|3");
 
   const blobAad = buildTraceBlobAad("CH-1", "TR-1", "WALL-A");
-  assert.equal(utf8Decode(blobAad), "campfire-trace-blob-v1|ch-1|tr-1|wall-a");
+  assert.equal(utf8Decode(blobAad), "campfire-trace-blob-v1|ch-1|tr-1|WALL-A");
 
   assert.throws(() => buildTraceMetaAad("", "tr-1", "wall", "u-1", 1));
   assert.throws(() => buildTraceMetaAad("ch|bad", "tr-1", "wall", "u-1", 1));
@@ -243,13 +243,13 @@ test("pin_note encrypt/sign/verify/decrypt parity and fail-closed tamper rejecti
     });
 
     assert.equal(trace.id, "tr-note-1");
-    assert.equal(trace.surface_id, "corkboard");
+    assert.equal(trace.surface_id, "CORKBOARD");
     assert.equal(trace.trace_kind, "pin_note");
     assert.equal(trace.expected_blob_bytes, 0);
     assert.equal(trace.blob_ciphertext, null);
 
     // Ensure signing input matches normative concatenation verbatim.
-    const metaAad = buildTraceMetaAad("ch-hearth", "tr-note-1", "corkboard", "user-alice", 4);
+    const metaAad = buildTraceMetaAad("ch-hearth", "tr-note-1", "CORKBOARD", "user-alice", 4);
     const nonce = fromBase64(trace.meta_nonce);
     const ct = fromBase64(trace.meta_ciphertext);
     const expectedPrefix = utf8Encode(TRACE_SIG_DOMAIN);

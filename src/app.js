@@ -149,9 +149,11 @@ export const DEFAULT_NOTIFICATION_PREFS = Object.freeze({
   campfire_lit_threshold: 2,
   quiet_hours_enabled: false,
   quiet_hours_start: "22:00",
-  quiet_hours_end: "08:00",
+  quiet_hours_end: "07:00",
   spark_alerts: true,
   campfire_lit_alerts: true,
+  notify_dm_messages: true,
+  notify_dm_calls: true,
   muted_channel_ids: [],
 });
 
@@ -215,13 +217,16 @@ export function normalizeSpark(raw) {
   const epoch = Number.isInteger(Number(raw.epoch ?? raw.note_epoch))
     ? Math.max(1, Number(raw.epoch ?? raw.note_epoch))
     : 1;
+  const rawMinutes = Number(raw.eta_minutes ?? raw.ttl_minutes ?? 20);
+  const etaMinutes = Number.isFinite(rawMinutes) && rawMinutes >= 0 ? Math.round(rawMinutes) : 20;
   return {
     spark_id: sparkId,
     channel_id: channelId,
     user_id: userId,
     username,
     epoch,
-    ttl_minutes: Number(raw.ttl_minutes ?? 20) || 20,
+    eta_minutes: etaMinutes,
+    ttl_minutes: etaMinutes,
     expires_at: typeof raw.expires_at === "string" ? raw.expires_at : "",
     note_nonce: noteNonce,
     note_ciphertext: noteCiphertext,
@@ -251,7 +256,7 @@ export function normalizeHearthStatus(raw, selfUserId = null) {
       if (!cid) return null;
       return {
         channel_id: cid,
-        count: Number(entry.count ?? entry.participant_count ?? 0) || 0,
+        count: Number(entry.occupant_count ?? entry.count ?? entry.participant_count ?? 0) || 0,
       };
     })
     .filter(Boolean);
@@ -279,7 +284,7 @@ export const EMBER_TIER_LABELS = Object.freeze({
 });
 
 const EMBER_TIER_SLUG_RE = /^[a-z0-9_-]{1,24}$/;
-const TRACE_SAFE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const TRACE_SAFE_IMAGE_MIMES = new Set(["image/png", "image/webp"]);
 const TRACE_SAFE_AUDIO_CODECS = new Map([
   ["opus", "audio/webm;codecs=opus"],
   ["ogg", "audio/ogg;codecs=opus"],
@@ -319,7 +324,7 @@ export function normalizeTrace(raw, fallbackChannelId = "") {
   const id = String(raw.id ?? raw.trace_id ?? "").trim().toLowerCase();
   const channelId = String(raw.channel_id ?? fallbackChannelId ?? "").trim().toLowerCase();
   if (!id || !channelId) return null;
-  const surfaceId = String(raw.surface_id ?? "default").trim().toLowerCase() || "default";
+  const surfaceId = String(raw.surface_id ?? "default").trim() || "default";
   const authorId = String(raw.author_id ?? "").trim().toLowerCase();
   const traceKind = String(raw.trace_kind ?? raw.kind ?? "pin_note").trim().toLowerCase();
   const epochRaw = Number(raw.epoch);
@@ -345,7 +350,7 @@ export function normalizeTrace(raw, fallbackChannelId = "") {
     meta_ciphertext: String(raw.meta_ciphertext ?? ""),
     sender_sig: String(raw.sender_sig ?? ""),
     expected_blob_bytes: expectedBlobBytes,
-    has_blob: Boolean(raw.has_blob ?? expectedBlobBytes > 0),
+    has_blob: Boolean(raw.blob_uploaded ?? raw.has_blob ?? expectedBlobBytes > 0),
     created_at: typeof raw.created_at === "string" ? raw.created_at : "",
     expires_at: typeof raw.expires_at === "string" ? raw.expires_at : "",
     verified: Boolean(raw.verified),
@@ -364,7 +369,7 @@ export async function stripImageExifToBytes(
   if (!fileOrBlob || typeof createImageBitmap !== "function" || typeof document === "undefined") {
     throw new Error("Canvas image re-encoding is unavailable in this environment (cannot strip EXIF).");
   }
-  const safeMime = TRACE_SAFE_IMAGE_MIMES.has(mime) && mime !== "image/gif" ? mime : "image/webp";
+  const safeMime = TRACE_SAFE_IMAGE_MIMES.has(mime) ? mime : "image/webp";
   const bitmap = await createImageBitmap(fileOrBlob);
   try {
     const srcW = Math.max(1, Number(bitmap.width) || 1);
@@ -483,18 +488,20 @@ function sanitizeNotificationPrefs(raw, fallback = DEFAULT_NOTIFICATION_PREFS) {
       : String(src.quiet_hours_start ?? fallback.quiet_hours_start ?? "22:00");
   const end =
     src.quiet_hours_end_min !== undefined && src.quiet_hours_end_min !== null
-      ? minutesToHhmm(src.quiet_hours_end_min, fallback.quiet_hours_end ?? "08:00")
-      : String(src.quiet_hours_end ?? fallback.quiet_hours_end ?? "08:00");
+      ? minutesToHhmm(src.quiet_hours_end_min, fallback.quiet_hours_end ?? "07:00")
+      : String(src.quiet_hours_end ?? fallback.quiet_hours_end ?? "07:00");
   return {
     enabled: Boolean(src.push_enabled ?? src.enabled ?? fallback.enabled),
     campfire_lit_threshold: Number.isFinite(threshold) ? Math.min(16, Math.max(2, threshold)) : 2,
     quiet_hours_enabled: Boolean(src.quiet_hours_enabled ?? fallback.quiet_hours_enabled),
     quiet_hours_start: HH_MM_RE.test(start) ? start : "22:00",
-    quiet_hours_end: HH_MM_RE.test(end) ? end : "08:00",
+    quiet_hours_end: HH_MM_RE.test(end) ? end : "07:00",
     spark_alerts: Boolean(src.notify_sparks ?? src.spark_alerts ?? fallback.spark_alerts ?? true),
     campfire_lit_alerts: Boolean(
       src.notify_campfire_lit ?? src.campfire_lit_alerts ?? fallback.campfire_lit_alerts ?? true,
     ),
+    notify_dm_messages: Boolean(src.notify_dm_messages ?? fallback.notify_dm_messages ?? true),
+    notify_dm_calls: Boolean(src.notify_dm_calls ?? fallback.notify_dm_calls ?? true),
     muted_channel_ids: Array.isArray(src.muted_channel_ids)
       ? src.muted_channel_ids.map((id) => String(id).trim().toLowerCase()).filter(Boolean)
       : [...(fallback.muted_channel_ids ?? [])],
@@ -506,10 +513,12 @@ function toServerNotificationPrefs(prefs) {
     push_enabled: Boolean(prefs.enabled),
     notify_sparks: Boolean(prefs.spark_alerts),
     notify_campfire_lit: Boolean(prefs.campfire_lit_alerts),
+    notify_dm_messages: Boolean(prefs.notify_dm_messages ?? true),
+    notify_dm_calls: Boolean(prefs.notify_dm_calls ?? true),
     campfire_lit_threshold: Math.min(16, Math.max(2, Number(prefs.campfire_lit_threshold) || 2)),
     quiet_hours_enabled: Boolean(prefs.quiet_hours_enabled),
     quiet_hours_start_min: hhmmToMinutes(prefs.quiet_hours_start, 1320),
-    quiet_hours_end_min: hhmmToMinutes(prefs.quiet_hours_end, 480),
+    quiet_hours_end_min: hhmmToMinutes(prefs.quiet_hours_end, 420),
   };
 }
 
@@ -1101,6 +1110,16 @@ export class CampfireApp {
     this._p2pSessions = new Map();
     this._rtcPeerConnectionImpl = null;
     this._pendingFileInputDm = null;
+    this._modalPrevFocus = null;
+    this._onWindowKeyDown = (event) => {
+      if (!event || event.key !== "Escape") return;
+      if (!this.state.modal) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      this._closeActiveModal({ restoreFocus: true });
+    };
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("keydown", this._onWindowKeyDown);
+    }
     this._onSwMessage = (event) => {
       if (event?.data?.type === "campfire_push_wakeup") {
         void this.handlePushWakeupMessage(event.data);
@@ -1379,6 +1398,14 @@ export class CampfireApp {
       this._shell.virtualList.destroy();
       this._shell.virtualList = null;
     }
+    if (
+      typeof window !== "undefined" &&
+      typeof window.removeEventListener === "function" &&
+      this._onWindowKeyDown
+    ) {
+      window.removeEventListener("keydown", this._onWindowKeyDown);
+    }
+    this._modalPrevFocus = null;
     if (
       typeof navigator !== "undefined" &&
       navigator.serviceWorker &&
@@ -1851,14 +1878,38 @@ export class CampfireApp {
     void this.refreshChannelTraces(targetChId);
   }
 
+  _closeActiveModal({ restoreFocus = true } = {}) {
+    if (!this.state.modal) return;
+    if (this.state.modal === "traces") {
+      this._revokeAllTraceObjectUrls();
+      this.state.tracesModalChannelId = "";
+      this.state.tracesError = "";
+    }
+    this.state.modal = null;
+    this.state.aiMemoryModalAgent = null;
+    this.state.themeImportError = "";
+    this.render(RENDER_REGIONS.MODAL);
+    if (restoreFocus && this._modalPrevFocus && typeof this._modalPrevFocus.focus === "function") {
+      const target = this._modalPrevFocus;
+      this._modalPrevFocus = null;
+      try {
+        target.focus();
+      } catch {
+        // Ignore focus errors on detached elements.
+      }
+    } else if (!restoreFocus) {
+      this._modalPrevFocus = null;
+    }
+  }
+
   closeTracesModal() {
+    if (this.state.modal === "traces") {
+      this._closeActiveModal({ restoreFocus: true });
+      return;
+    }
     this._revokeAllTraceObjectUrls();
     this.state.tracesModalChannelId = "";
     this.state.tracesError = "";
-    if (this.state.modal === "traces") {
-      this.state.modal = null;
-      this.render(RENDER_REGIONS.MODAL);
-    }
   }
 
   async postTraceNote({ channelId = null, surfaceId = null, title = null, body = null, ttlHours = null } = {}) {
@@ -1868,7 +1919,7 @@ export class CampfireApp {
     )
       .trim()
       .toLowerCase();
-    const surf = String(surfaceId ?? this.state.traceDraftSurfaceId ?? "default").trim().toLowerCase() || "default";
+    const surf = String(surfaceId ?? this.state.traceDraftSurfaceId ?? "default").trim() || "default";
     const cleanTitle = String(title ?? this.state.traceDraftTitle ?? "").trim().slice(0, 120);
     const cleanBody = String(body ?? this.state.traceDraftBody ?? "").trim().slice(0, 1500);
     const ttl = Math.min(720, Math.max(1, Number(ttlHours ?? this.state.traceDraftTtlHours ?? 168) || 168));
@@ -1990,6 +2041,10 @@ export class CampfireApp {
     const tid = String(trace?.id ?? "").trim().toLowerCase();
     if (!chId || !tid || !trace?.verified || !trace?.meta) return null;
     if (trace.trace_kind === "pin_note") return null;
+    if (trace.has_blob === false) {
+      this._updateTraceItem(chId, tid, { mediaError: "Media blob upload pending.", mediaLoading: false });
+      return null;
+    }
     if (
       trace.trace_kind === "audio_postcard" &&
       (!Number.isInteger(trace.meta.duration_ms) || trace.meta.duration_ms > TRACE_AUDIO_MAX_DURATION_MS)
@@ -2182,7 +2237,10 @@ export class CampfireApp {
         await this.refreshNotificationSettings();
       }
       this.state.pushStatus = "subscribed";
-      this.setNotice("success", "Zero-metadata WebPush enabled on this device.");
+      const pausedSuffix = !this.state.notificationPrefs?.enabled
+        ? ' Wakeups remain paused until "Enable push wakeups" is checked and saved.'
+        : "";
+      this.setNotice("success", `Zero-metadata WebPush enabled on this device.${pausedSuffix}`);
       return true;
     } catch (err) {
       this.state.pushStatus = "error";
@@ -2249,7 +2307,10 @@ export class CampfireApp {
       }
       this.state.unifiedPushDraftUrl = "";
       this.state.pushStatus = "subscribed";
-      this.setNotice("success", "UnifiedPush endpoint registered (zero metadata).");
+      const pausedSuffix = !this.state.notificationPrefs?.enabled
+        ? ' Wakeups remain paused until "Enable push wakeups" is checked and saved.'
+        : "";
+      this.setNotice("success", `UnifiedPush endpoint registered (zero metadata).${pausedSuffix}`);
       return true;
     } catch (err) {
       this.state.pushError = err?.message || "Failed to register UnifiedPush endpoint.";
@@ -2744,7 +2805,7 @@ export class CampfireApp {
       );
     } else if (frame.type === "campfire_lit") {
       const chId = String(payload.channel_id ?? "").trim().toLowerCase();
-      const count = Number(payload.count ?? payload.participant_count ?? 0) || 0;
+      const count = Number(payload.occupant_count ?? payload.count ?? payload.participant_count ?? 0) || 0;
       const lit = Boolean(payload.lit ?? true);
       const prevLit = Array.isArray(this.state.hearthStatus.litChannels)
         ? this.state.hearthStatus.litChannels
@@ -2785,8 +2846,9 @@ export class CampfireApp {
           [chId]: [trace, ...deduped],
         };
         if (!this.state.demoMode) {
+          const epoch = this._sessionEpoch;
           void this._decryptTraceIfPossible(chId, trace).then((updated) => {
-            if (this._destroyed) return;
+            if (this._destroyed || epoch !== this._sessionEpoch) return;
             const cur = Array.isArray(this.state.tracesByChannel[chId])
               ? this.state.tracesByChannel[chId]
               : [];
@@ -7149,7 +7211,7 @@ export class CampfireApp {
                   el("div", { className: "hearth-spark-row" }, [
                     el("div", { className: "hearth-spark-title" }, [
                       el("strong", {}, [`✨ ${s.username}`]),
-                      el("span", { className: "muted" }, [`${s.ttl_minutes}m`]),
+                      el("span", { className: "muted" }, [`${s.eta_minutes ?? s.ttl_minutes}m`]),
                     ]),
                     s.noteVerified && s.decryptedNote
                       ? el("div", { className: "hearth-spark-note" }, [s.decryptedNote])
@@ -7700,6 +7762,7 @@ export class CampfireApp {
           if (bridgeBotName) {
             tooltipParts.push(`via verified bridge bot ${bridgeBotName}`);
           }
+          tooltipParts.push("Leaves PQ E2EE boundary");
           const authorLabel =
             extHandle && extHandle !== extDisplay
               ? `${extDisplay} (${extHandle})`
@@ -8309,17 +8372,7 @@ export class CampfireApp {
     ) {
       return null;
     }
-    const close = () => {
-      if (this.state.modal === "traces") {
-        this._revokeAllTraceObjectUrls();
-        this.state.tracesModalChannelId = "";
-        this.state.tracesError = "";
-      }
-      this.state.modal = null;
-      this.state.aiMemoryModalAgent = null;
-      this.state.themeImportError = "";
-      this.render(RENDER_REGIONS.MODAL);
-    };
+    const close = () => this._closeActiveModal({ restoreFocus: true });
 
     let body;
     let title = "";
@@ -8373,7 +8426,7 @@ export class CampfireApp {
       });
       const quietEndInput = el("input", {
         type: "time",
-        value: String(prefs.quiet_hours_end || "08:00"),
+        value: String(prefs.quiet_hours_end || "07:00"),
       });
       const quietToggle = el("input", {
         type: "checkbox",
@@ -8390,6 +8443,14 @@ export class CampfireApp {
       const litToggle = el("input", {
         type: "checkbox",
         checked: Boolean(prefs.campfire_lit_alerts),
+      });
+      const dmMessagesToggle = el("input", {
+        type: "checkbox",
+        checked: Boolean(prefs.notify_dm_messages ?? true),
+      });
+      const dmCallsToggle = el("input", {
+        type: "checkbox",
+        checked: Boolean(prefs.notify_dm_calls ?? true),
       });
       const unifiedInput = el("input", {
         type: "url",
@@ -8431,14 +8492,16 @@ export class CampfireApp {
           el("label", { className: "pref-row" }, [enabledToggle, el("span", {}, ["Enable push wakeups"])]),
           el("label", { className: "pref-row" }, [sparkToggle, el("span", {}, ["Spark alerts"])]),
           el("label", { className: "pref-row" }, [litToggle, el("span", {}, ["Campfire Lit alerts"])]),
+          el("label", { className: "pref-row" }, [dmMessagesToggle, el("span", {}, ["DM message alerts"])]),
+          el("label", { className: "pref-row" }, [dmCallsToggle, el("span", {}, ["DM call alerts"])]),
           el("div", { className: "field" }, [
             el("label", {}, ["Campfire Lit threshold (people gathered)"]),
             thresholdInput,
           ]),
-          el("label", { className: "pref-row" }, [quietToggle, el("span", {}, ["Enable quiet hours"])]),
+          el("label", { className: "pref-row" }, [quietToggle, el("span", {}, ["Enable quiet hours (UTC)"])]),
           el("div", { className: "row-inline" }, [
-            el("div", { className: "field" }, [el("label", {}, ["Start"]), quietStartInput]),
-            el("div", { className: "field" }, [el("label", {}, ["End"]), quietEndInput]),
+            el("div", { className: "field" }, [el("label", {}, ["Start (UTC)"]), quietStartInput]),
+            el("div", { className: "field" }, [el("label", {}, ["End (UTC)"]), quietEndInput]),
           ]),
           el("div", { className: "row-inline" }, [
             el(
@@ -8452,10 +8515,12 @@ export class CampfireApp {
                     enabled: Boolean(enabledToggle.checked),
                     spark_alerts: Boolean(sparkToggle.checked),
                     campfire_lit_alerts: Boolean(litToggle.checked),
+                    notify_dm_messages: Boolean(dmMessagesToggle.checked),
+                    notify_dm_calls: Boolean(dmCallsToggle.checked),
                     campfire_lit_threshold: Number(thresholdInput.value || 2),
                     quiet_hours_enabled: Boolean(quietToggle.checked),
                     quiet_hours_start: quietStartInput.value || "22:00",
-                    quiet_hours_end: quietEndInput.value || "08:00",
+                    quiet_hours_end: quietEndInput.value || "07:00",
                   });
                 },
               },
@@ -8505,6 +8570,11 @@ export class CampfireApp {
               ),
             ]),
           ]),
+          subs.length > 0 && !prefs.enabled
+            ? el("div", { className: "pq-notice", role: "status" }, [
+                'Push endpoint registered, but wakeups remain paused until "Enable push wakeups" is checked and saved.',
+              ])
+            : null,
           this.state.pushError
             ? el("div", { className: "muted push-error", role: "alert" }, [this.state.pushError])
             : null,
@@ -8676,7 +8746,7 @@ export class CampfireApp {
               ])
             : el("span", { className: "badge" }, ["Ember: Quiet"]),
           el("span", { className: "muted" }, [
-            "Notes, EXIF-stripped image pins, and 15s audio postcards are E2EE & ML-DSA-65 signed.",
+            "Pin encrypted text notes, or view EXIF-stripped image pins & 15s audio postcards (media creation available on desktop).",
           ]),
         ]),
         this.state.tracesError
@@ -8757,18 +8827,20 @@ export class CampfireApp {
                             alt: t.meta.caption || "Encrypted image pin",
                             className: "trace-media-preview",
                           })
-                        : el(
-                            "button",
-                            {
-                              type: "button",
-                              className: "compact-btn",
-                              disabled: t.mediaLoading,
-                              onClick: () => {
-                                void this.loadTraceMedia(chId, t);
+                        : t.has_blob === false
+                          ? el("div", { className: "muted" }, ["Upload pending…"])
+                          : el(
+                              "button",
+                              {
+                                type: "button",
+                                className: "compact-btn",
+                                disabled: t.mediaLoading,
+                                onClick: () => {
+                                  void this.loadTraceMedia(chId, t);
+                                },
                               },
-                            },
-                            [t.mediaLoading ? "Decrypting…" : "Load Image"],
-                          ),
+                              [t.mediaLoading ? "Decrypting…" : "Load Image"],
+                            ),
                       t.mediaError
                         ? el("div", { className: "trace-error" }, [t.mediaError])
                         : null,
@@ -8784,18 +8856,20 @@ export class CampfireApp {
                             controls: true,
                             className: "trace-audio-player",
                           })
-                        : el(
-                            "button",
-                            {
-                              type: "button",
-                              className: "compact-btn",
-                              disabled: t.mediaLoading,
-                              onClick: () => {
-                                void this.loadTraceMedia(chId, t);
+                        : t.has_blob === false
+                          ? el("div", { className: "muted" }, ["Upload pending…"])
+                          : el(
+                              "button",
+                              {
+                                type: "button",
+                                className: "compact-btn",
+                                disabled: t.mediaLoading,
+                                onClick: () => {
+                                  void this.loadTraceMedia(chId, t);
+                                },
                               },
-                            },
-                            [t.mediaLoading ? "Decrypting…" : "Load Audio"],
-                          ),
+                              [t.mediaLoading ? "Decrypting…" : "Load Audio"],
+                            ),
                       t.mediaError
                         ? el("div", { className: "trace-error" }, [t.mediaError])
                         : null,
@@ -9418,6 +9492,7 @@ export class CampfireApp {
 
     const headerHost = el("div", { className: "header-host" });
     const bridgeBannerHost = el("div", { className: "bridge-banner-host" });
+    const archivedBannerHost = el("div", { className: "archived-banner-host" });
     const callBarHost = el("div", { className: "call-bar-host" });
     const messageListEl = el("div", { className: "message-list" });
     const toysHost = el("div", { className: "toys-host" });
@@ -9453,6 +9528,7 @@ export class CampfireApp {
     const chatMainEl = el("main", { className: "chat-main" }, [
       headerHost,
       bridgeBannerHost,
+      archivedBannerHost,
       callBarHost,
       messageListEl,
       toysHost,
@@ -9525,6 +9601,7 @@ export class CampfireApp {
       profileFooterHost,
       headerHost,
       bridgeBannerHost,
+      archivedBannerHost,
       callBarHost,
       messageListEl,
       toysHost,
@@ -9615,6 +9692,22 @@ export class CampfireApp {
     );
   }
 
+  _buildArchivedChannelBanner() {
+    const ch = this.state.channels.find((c) => c.id === this.state.activeChannelId);
+    if (!ch || ch.is_archived !== true) return null;
+    return el(
+      "div",
+      {
+        className: "archived-readonly-banner",
+        role: "status",
+      },
+      [
+        el("span", { className: "badge archived" }, ["[Archived]"]),
+        el("span", {}, ["Read-only archive — new messages cannot be posted in this channel."]),
+      ],
+    );
+  }
+
   _patchHeader() {
     const ws = this._shell?.workspace;
     if (!ws) return;
@@ -9622,6 +9715,10 @@ export class CampfireApp {
     if (ws.bridgeBannerHost) {
       const banner = this._buildBridgeBoundaryBanner();
       replaceChildrenSafe(ws.bridgeBannerHost, banner ? [banner] : []);
+    }
+    if (ws.archivedBannerHost) {
+      const archivedBanner = this._buildArchivedChannelBanner();
+      replaceChildrenSafe(ws.archivedBannerHost, archivedBanner ? [archivedBanner] : []);
     }
   }
 
@@ -9716,6 +9813,7 @@ export class CampfireApp {
       this._campsiteCanvas = null;
       this._lastCampsiteNodes = [];
     }
+    const prevModalName = this._shell.modalName;
     const modal = this.renderModal();
     if (!modal) {
       this._shell.modalName = null;
@@ -9723,7 +9821,19 @@ export class CampfireApp {
       this._campsiteCanvas = null;
       this._lastCampsiteNodes = [];
       replaceChildrenSafe(this._shell.modalHost, []);
+      if (prevModalName && this._modalPrevFocus && typeof this._modalPrevFocus.focus === "function") {
+        const target = this._modalPrevFocus;
+        this._modalPrevFocus = null;
+        try {
+          target.focus();
+        } catch {
+          // Ignore focus errors on detached elements.
+        }
+      }
       return;
+    }
+    if (!prevModalName && typeof document !== "undefined" && document.activeElement) {
+      this._modalPrevFocus = document.activeElement;
     }
     this._shell.modalName = this.state.modal;
     replaceChildrenSafe(this._shell.modalHost, [modal]);

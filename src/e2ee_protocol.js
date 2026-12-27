@@ -74,7 +74,7 @@ const BRIDGE_CONTROL_RE = /[\u0000-\u001f\u007f]/g;
 const ARCHIVED_ORIGIN_SOURCES = new Set(["discord", "matrix"]);
 const ARCHIVED_ORIGIN_CONTROL_RE = /[\u0000-\u001f\u007f]/g;
 const TRACE_ALLOWED_KINDS = new Set(["pin_note", "pin_image", "audio_postcard"]);
-const TRACE_ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const TRACE_ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/webp"]);
 const TRACE_SHA384_HEX_RE = /^[0-9a-f]{96}$/;
 
 const AES_TAG_BYTES = 16;
@@ -649,7 +649,7 @@ function parsePlainJsonObject(jsonText, label = "payload") {
 export function buildTraceMetaAad(channelId, traceId, surfaceId, authorId, epoch) {
   const ch = assertNoPipe(String(channelId ?? "").trim().toLowerCase(), "channelId");
   const tid = assertNoPipe(String(traceId ?? "").trim().toLowerCase(), "traceId");
-  const sid = assertNoPipe(String(surfaceId ?? "").trim().toLowerCase(), "surfaceId");
+  const sid = assertNoPipe(String(surfaceId ?? "").trim(), "surfaceId");
   const aid = assertNoPipe(String(authorId ?? "").trim().toLowerCase(), "authorId");
   const ep = assertValidEpoch(epoch);
   return utf8Encode(`${TRACE_META_AAD_PREFIX}${ch}|${tid}|${sid}|${aid}|${ep}`);
@@ -658,7 +658,7 @@ export function buildTraceMetaAad(channelId, traceId, surfaceId, authorId, epoch
 export function buildTraceBlobAad(channelId, traceId, surfaceId) {
   const ch = assertNoPipe(String(channelId ?? "").trim().toLowerCase(), "channelId");
   const tid = assertNoPipe(String(traceId ?? "").trim().toLowerCase(), "traceId");
-  const sid = assertNoPipe(String(surfaceId ?? "").trim().toLowerCase(), "surfaceId");
+  const sid = assertNoPipe(String(surfaceId ?? "").trim(), "surfaceId");
   return utf8Encode(`${TRACE_BLOB_AAD_PREFIX}${ch}|${tid}|${sid}`);
 }
 
@@ -783,7 +783,7 @@ export async function encryptAndSignTrace({
   }
   const normChannelId = assertNoPipe(String(channelId ?? "").trim().toLowerCase(), "channelId");
   const normTraceId = assertNoPipe(String(traceId ?? "").trim().toLowerCase(), "traceId");
-  const normSurfaceId = assertNoPipe(String(surfaceId ?? "").trim().toLowerCase(), "surfaceId");
+  const normSurfaceId = assertNoPipe(String(surfaceId ?? "").trim(), "surfaceId");
   const normAuthorId = assertNoPipe(String(authorId ?? "").trim().toLowerCase(), "authorId");
   assertValidEpoch(epoch);
 
@@ -964,7 +964,7 @@ export async function verifyAndDecryptTraceMeta({
 
   const expCh = channelId !== null && channelId !== undefined ? String(channelId).trim().toLowerCase() : null;
   const expTid = traceId !== null && traceId !== undefined ? String(traceId).trim().toLowerCase() : null;
-  const expSid = surfaceId !== null && surfaceId !== undefined ? String(surfaceId).trim().toLowerCase() : null;
+  const expSid = surfaceId !== null && surfaceId !== undefined ? String(surfaceId).trim() : null;
   const expAid = authorId !== null && authorId !== undefined ? String(authorId).trim().toLowerCase() : null;
 
   let normCh;
@@ -981,7 +981,7 @@ export async function verifyAndDecryptTraceMeta({
   try {
     normCh = assertNoPipe(String(rawCh ?? "").trim().toLowerCase(), "channelId");
     normTid = assertNoPipe(String(rawTid ?? "").trim().toLowerCase(), "traceId");
-    normSid = assertNoPipe(String(rawSid ?? "").trim().toLowerCase(), "surfaceId");
+    normSid = assertNoPipe(String(rawSid ?? "").trim(), "surfaceId");
     normAid = assertNoPipe(String(rawAid ?? "").trim().toLowerCase(), "authorId");
     normEp = Number(rawEp);
     assertValidEpoch(normEp);
