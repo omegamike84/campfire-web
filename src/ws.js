@@ -55,9 +55,9 @@ export const PHASE12_WS_EVENTS = Object.freeze([
 
 const VALID_ROOM_POSTURES = new Set(["open", "listening", "heads_down"]);
 const VALID_ACTIVITY_VISIBILITIES = new Set(["friends_only", "all_communities"]);
-const ACTIVITY_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+const ACTIVITY_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/g;
 const MAX_ACTIVITY_TITLE_LEN = 128;
-const MAX_ACTIVITY_APP_ID = 4294967295;
+const MAX_ACTIVITY_APP_ID = 2147483647;
 
 export const KNOWN_WS_EVENTS = Object.freeze(
   new Set([

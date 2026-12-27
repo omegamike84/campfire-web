@@ -172,16 +172,17 @@ test("ws.js exports PHASE12_WS_EVENTS in KNOWN_WS_EVENTS and sends/clears activi
   );
   assert.equal(client.sendActivity({ title: "   \u0000\n", app_id: 1, started_at: null }), false);
   assert.equal(client.sendActivity({ title: "Hades", app_id: 0, started_at: null }), false);
+  assert.equal(client.sendActivity({ title: "Hades", app_id: 2147483648, started_at: null }), false);
   assert.equal(client.sendActivity({ title: "Hades", app_id: true, started_at: null }), false);
   assert.equal(client.sendActivity({ title: "Hades", app_id: 1.5, started_at: null }), false);
   assert.equal(client.sendActivity("not-an-object"), false);
   assert.equal(sent.length, 0);
 
-  // Valid set_activity with control characters stripped
+  // Valid set_activity with C0 and C1 control characters stripped
   assert.equal(
     client.sendActivity(
       {
-        title: "  Stardew\u0000 Valley\n",
+        title: "  Stardew\u0000\u0085 Valley\u009b\n",
         app_id: 413150,
         started_at: "2026-12-27T22:00:00Z",
       },
@@ -199,14 +200,14 @@ test("ws.js exports PHASE12_WS_EVENTS in KNOWN_WS_EVENTS and sends/clears activi
     visibility: "friends_only",
   });
 
-  // all_communities visibility
+  // all_communities visibility + max int32 app_id boundary accepted
   assert.equal(
-    client.sendActivity({ title: "Hades II", app_id: 1145350, started_at: null }, "all_communities"),
+    client.sendActivity({ title: "Hades II", app_id: 2147483647, started_at: null }, "all_communities"),
     true,
   );
   assert.deepEqual(sent[1], {
     type: "set_activity",
-    activity: { title: "Hades II", app_id: 1145350, started_at: null },
+    activity: { title: "Hades II", app_id: 2147483647, started_at: null },
     visibility: "all_communities",
   });
 
@@ -468,12 +469,15 @@ test("CampfireApp uses null-prototype maps, hydrates snapshots/WS, and renders B
     assert.equal(stripText.includes("enc:opaque"), false, "must not expose raw title_ciphertext");
     assert.match(stripText, /Co-Watch: Playing/);
     assert.match(stripText, /Presenter: alice/);
+    assert.match(stripText, /2500 kbps/);
     assert.match(stripText, /Pass the Remote/);
 
     const roomAuxBtn = collectNodes(strip, (n) => hasClass(n, "bard-mode-room_aux"))[0];
     const soloBtn = collectNodes(strip, (n) => hasClass(n, "bard-mode-solo_jukebox"))[0];
     assert.equal(roomAuxBtn.getAttribute("aria-pressed"), "true");
     assert.equal(soloBtn.getAttribute("aria-pressed"), "false");
+    assert.ok(roomAuxBtn.getAttribute("title"), "Room Aux button must have a tooltip title");
+    assert.ok(soloBtn.getAttribute("title"), "Solo Jukebox button must have a tooltip title");
 
     // Toggle to Solo Jukebox
     soloBtn.listeners.get("click")[0]();
@@ -558,6 +562,60 @@ test("CampfireApp uses null-prototype maps, hydrates snapshots/WS, and renders B
       body: { action: "decline", target_user_id: null },
     });
     assert.equal(app.state.notice?.kind, "warning");
+
+    // Presenter sees "Waiting for <name>..." + Cancel button when pending handoff exists
+    app.handleWsEvent({
+      type: "cowatch_state_updated",
+      payload: {
+        channel_id: "ch-fire",
+        actor_user_id: "user-me",
+        cowatch: {
+          active: true,
+          presenter_user_id: "user-me",
+          surface_id: "Screen_main",
+          playing: true,
+          position_ms: 150000,
+          playback_rate: 1.25,
+          max_bitrate_kbps: 1800,
+          pending_handoff_to_user_id: "user-bob",
+        },
+      },
+    });
+    const presenterPendingStrip = app._buildMediaSyncStrip();
+    const pendingText = getAllText(presenterPendingStrip);
+    assert.match(pendingText, /1\.25x/);
+    assert.match(pendingText, /1800 kbps/);
+    assert.match(pendingText, /Waiting for bob\.\.\./);
+    const cancelBtn = collectNodes(presenterPendingStrip, (n) => hasClass(n, "cowatch-handoff-cancel"))[0];
+    assert.ok(cancelBtn, "Cancel button must render for presenter with pending handoff");
+    assert.equal(getAllText(cancelBtn), "Cancel");
+    app.api.cowatchHandoff = async (chId, body) => {
+      handoffCalls.push({ chId, body });
+      return {
+        channel_id: chId,
+        cowatch: {
+          active: true,
+          presenter_user_id: "user-me",
+          surface_id: "Screen_main",
+          playing: true,
+          position_ms: 150000,
+          playback_rate: 1.25,
+          max_bitrate_kbps: 1800,
+          pending_handoff_to_user_id: null,
+        },
+      };
+    };
+    cancelBtn.listeners.get("click")[0]();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(handoffCalls[2], {
+      chId: "ch-fire",
+      body: { action: "cancel", target_user_id: null },
+    });
+    assert.equal(app._getCowatchState("ch-fire").pending_handoff_to_user_id, null);
+    assert.equal(
+      collectNodes(app._buildMediaSyncStrip(), (n) => hasClass(n, "cowatch-handoff-banner")).length,
+      0,
+    );
 
     // Live bard_state_updated disables bard
     app.handleWsEvent({

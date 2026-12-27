@@ -3432,7 +3432,9 @@ export class CampfireApp {
 
   async respondCowatchHandoff(channelId, action) {
     const normAction = String(action ?? "").trim().toLowerCase();
-    if (normAction !== "accept" && normAction !== "decline") return false;
+    if (normAction !== "accept" && normAction !== "decline" && normAction !== "cancel") {
+      return false;
+    }
     const chId = String(channelId ?? "").trim().toLowerCase();
     if (!chId) return false;
     if (this.state.demoMode || typeof this.api?.cowatchHandoff !== "function") {
@@ -10641,6 +10643,7 @@ export class CampfireApp {
                     ? "bard-mode-btn bard-mode-room_aux active"
                     : "bard-mode-btn bard-mode-room_aux",
                   "aria-pressed": !isSolo ? "true" : "false",
+                  title: "Listen to the shared, room-synced Bard Mode audio stream.",
                   onClick: () => this.setBardListenMode("room_aux"),
                 },
                 ["Room Aux"],
@@ -10653,6 +10656,7 @@ export class CampfireApp {
                     ? "bard-mode-btn bard-mode-solo_jukebox active"
                     : "bard-mode-btn bard-mode-solo_jukebox",
                   "aria-pressed": isSolo ? "true" : "false",
+                  title: "Opt out locally: mute Room Aux and listen to your personal jukebox instead.",
                   onClick: () => this.setBardListenMode("solo_jukebox"),
                 },
                 ["Solo Jukebox"],
@@ -10668,6 +10672,8 @@ export class CampfireApp {
       const statusLabel = cowatch.playing ? "Playing" : "Paused";
       const posLabel = formatDurationMs(cowatch.position_ms);
       const rateSuffix = cowatch.playback_rate !== 1 ? ` · ${cowatch.playback_rate}x` : "";
+      const bitrateSuffix =
+        cowatch.max_bitrate_kbps > 0 ? ` · ${cowatch.max_bitrate_kbps} kbps` : "";
       const surfaceLabel = cowatch.surface_id || "Screen_main";
 
       sections.push(
@@ -10679,7 +10685,9 @@ export class CampfireApp {
               [`Co-Watch: ${statusLabel}`],
             ),
             el("span", { className: "cowatch-presenter" }, [`Presenter: ${presenterName}`]),
-            el("span", { className: "muted" }, [`${surfaceLabel} · ${posLabel}${rateSuffix}`]),
+            el("span", { className: "muted" }, [
+              `${surfaceLabel} · ${posLabel}${rateSuffix}${bitrateSuffix}`,
+            ]),
           ]),
         ]),
       );
@@ -10688,6 +10696,12 @@ export class CampfireApp {
         Boolean(myUid) &&
         Boolean(cowatch.pending_handoff_to_user_id) &&
         cowatch.pending_handoff_to_user_id === myUid;
+      const isPresenterPendingHandoff =
+        Boolean(myUid) &&
+        Boolean(cowatch.presenter_user_id) &&
+        cowatch.presenter_user_id === myUid &&
+        Boolean(cowatch.pending_handoff_to_user_id) &&
+        cowatch.pending_handoff_to_user_id !== myUid;
       if (isHandoffTarget) {
         sections.push(
           el(
@@ -10719,6 +10733,34 @@ export class CampfireApp {
                     onClick: () => void this.respondCowatchHandoff(chId, "decline"),
                   },
                   ["Decline"],
+                ),
+              ]),
+            ],
+          ),
+        );
+      } else if (isPresenterPendingHandoff) {
+        const targetName = this._resolveDisplayName(cowatch.pending_handoff_to_user_id);
+        sections.push(
+          el(
+            "div",
+            {
+              className: "cowatch-handoff-banner",
+              role: "status",
+              "aria-label": "Pending Pass the Remote handoff",
+            },
+            [
+              el("span", { className: "cowatch-handoff-text" }, [
+                `Waiting for ${targetName}...`,
+              ]),
+              el("div", { className: "row-inline" }, [
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "ghost compact-btn cowatch-handoff-cancel",
+                    onClick: () => void this.respondCowatchHandoff(chId, "cancel"),
+                  },
+                  ["Cancel"],
                 ),
               ]),
             ],
