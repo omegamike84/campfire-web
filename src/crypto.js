@@ -199,13 +199,18 @@ export async function aesGcmDecrypt(keyOrBytes, iv, ciphertext, aad = null) {
 }
 
 export function zeroBytes(buf) {
+  if (!ArrayBuffer.isView(buf)) {
+    return;
+  }
+  const ab = buf.buffer;
+  if (!ab || ab.detached || ab.byteLength === 0 || buf.byteLength === 0) {
+    return;
+  }
   if (buf instanceof Uint8Array) {
     buf.fill(0);
     return;
   }
-  if (ArrayBuffer.isView(buf)) {
-    new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).fill(0);
-  }
+  new Uint8Array(ab, buf.byteOffset, buf.byteLength).fill(0);
 }
 
 function concatBytes(...parts) {

@@ -19,6 +19,7 @@ import {
   utf8Decode,
   utf8Encode,
   verifyHmacSha384,
+  zeroBytes,
 } from "../src/crypto.js";
 import { createMemoryStoreAdapter, EncryptedCache } from "../src/cache.js";
 
@@ -153,4 +154,23 @@ test("EncryptedCache stores zero plaintext and wipes completely on logout", asyn
   await cache.wipe();
   assert.deepEqual(await adapter.keys(), []);
   await assert.rejects(() => cache.getJson("msg:ch-1:1"));
+});
+
+test("zeroBytes zeroes live views and safely ignores detached/transferred ArrayBuffers", () => {
+  const live = new Uint8Array([1, 2, 3, 4]);
+  zeroBytes(live);
+  assert.deepEqual(Array.from(live), [0, 0, 0, 0]);
+
+  const transferred = new Uint8Array([9, 8, 7, 6]);
+  const cloned = structuredClone(transferred, { transfer: [transferred.buffer] });
+  assert.equal(transferred.buffer.detached, true);
+  assert.doesNotThrow(() => zeroBytes(transferred));
+  zeroBytes(cloned);
+  assert.deepEqual(Array.from(cloned), [0, 0, 0, 0]);
+
+  const dvBuf = new ArrayBuffer(4);
+  const dv = new DataView(dvBuf);
+  dv.setUint32(0, 0xdeadbeef);
+  structuredClone(dvBuf, { transfer: [dvBuf] });
+  assert.doesNotThrow(() => zeroBytes(dv));
 });
