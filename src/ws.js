@@ -47,7 +47,17 @@ export const PHASE11_WAVE2_WS_EVENTS = Object.freeze([
   "posture_updated",
 ]);
 
+export const PHASE12_WS_EVENTS = Object.freeze([
+  "bard_state_updated",
+  "cowatch_state_updated",
+  "activity_updated",
+]);
+
 const VALID_ROOM_POSTURES = new Set(["open", "listening", "heads_down"]);
+const VALID_ACTIVITY_VISIBILITIES = new Set(["friends_only", "all_communities"]);
+const ACTIVITY_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+const MAX_ACTIVITY_TITLE_LEN = 128;
+const MAX_ACTIVITY_APP_ID = 4294967295;
 
 export const KNOWN_WS_EVENTS = Object.freeze(
   new Set([
@@ -71,6 +81,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     ...PHASE98_WS_EVENTS,
     ...PHASE10_WAVE3_WS_EVENTS,
     ...PHASE11_WAVE2_WS_EVENTS,
+    ...PHASE12_WS_EVENTS,
   ]),
 );
 
@@ -297,6 +308,60 @@ export class CampfireWsClient {
       return true;
     }
     return false;
+  }
+
+  sendActivity(activity, visibility = "friends_only") {
+    const normalizedVisibility = String(visibility ?? "friends_only").trim().toLowerCase();
+    if (!VALID_ACTIVITY_VISIBILITIES.has(normalizedVisibility)) return false;
+    if (!this._ws || this._ws.readyState !== 1 || !this._authenticated) return false;
+    if (activity === null || activity === undefined) {
+      this._ws.send(
+        JSON.stringify({
+          type: "set_activity",
+          activity: null,
+          visibility: normalizedVisibility,
+        }),
+      );
+      return true;
+    }
+    if (typeof activity !== "object" || Array.isArray(activity)) return false;
+    if (typeof activity.title !== "string") return false;
+    const cleanTitle = activity.title
+      .replace(ACTIVITY_CONTROL_CHARS_RE, "")
+      .trim()
+      .slice(0, MAX_ACTIVITY_TITLE_LEN);
+    if (!cleanTitle) return false;
+    const rawAppId = activity.app_id;
+    if (
+      typeof rawAppId !== "number" ||
+      !Number.isInteger(rawAppId) ||
+      rawAppId < 1 ||
+      rawAppId > MAX_ACTIVITY_APP_ID
+    ) {
+      return false;
+    }
+    let startedAt = null;
+    if (activity.started_at !== null && activity.started_at !== undefined) {
+      if (typeof activity.started_at !== "string") return false;
+      const trimmedStarted = activity.started_at.replace(ACTIVITY_CONTROL_CHARS_RE, "").trim();
+      startedAt = trimmedStarted || null;
+    }
+    this._ws.send(
+      JSON.stringify({
+        type: "set_activity",
+        activity: {
+          title: cleanTitle,
+          app_id: rawAppId,
+          started_at: startedAt,
+        },
+        visibility: normalizedVisibility,
+      }),
+    );
+    return true;
+  }
+
+  clearActivity(visibility = "friends_only") {
+    return this.sendActivity(null, visibility);
   }
 
   subscribeChannel(channelId) {

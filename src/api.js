@@ -915,6 +915,48 @@ export class CampfireApiClient {
     });
   }
 
+  // --- Phase 12 Wave 2: Bard Mode & Co-Watch Media Sync ---
+  getMediaSync(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/media-sync`);
+  }
+
+  bardEnqueue(channelId, body) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/bard/queue`, {
+      method: "POST",
+      body: body ?? {},
+    });
+  }
+
+  bardRemove(channelId, itemId) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/bard/queue/${encodeURIComponent(itemId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  bardTransport(channelId, body) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/bard/transport`, {
+      method: "PUT",
+      body: body ?? {},
+    });
+  }
+
+  cowatchTransport(channelId, body) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/cowatch/transport`, {
+      method: "PUT",
+      body: body ?? {},
+    });
+  }
+
+  cowatchHandoff(channelId, body) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/cowatch/handoff`, {
+      method: "POST",
+      body: body ?? {},
+    });
+  }
+
   // --- Phase 10 Wave 2: "Campfire Lit" Gathering Rituals & Zero-Metadata WebPush ---
   getHearthStatus() {
     return this.request("/api/v1/hearth/status");

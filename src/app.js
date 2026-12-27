@@ -872,6 +872,156 @@ export function normalizeBoothSummary(raw) {
   };
 }
 
+// --- Phase 12 Wave 2: Bard Mode, Co-Watch & Activity Presence ---
+export const VALID_BARD_LISTEN_MODES = Object.freeze(["room_aux", "solo_jukebox"]);
+
+export function normalizeBardListenMode(raw) {
+  const cleaned = String(raw ?? "").trim().toLowerCase();
+  return VALID_BARD_LISTEN_MODES.includes(cleaned) ? cleaned : "room_aux";
+}
+
+export function normalizeBardQueueItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const itemId = sanitizeRemoteDisplay(raw.item_id ?? raw.id ?? "", 128);
+  if (!itemId) return null;
+  const rawSource = String(raw.source_kind ?? "jukebox").trim().toLowerCase();
+  const sourceKind = rawSource === "local_stream" ? "local_stream" : "jukebox";
+  const trackId =
+    typeof raw.jukebox_track_id === "string" && raw.jukebox_track_id.trim()
+      ? sanitizeRemoteDisplay(raw.jukebox_track_id, 128)
+      : null;
+  const titleCiphertext =
+    typeof raw.title_ciphertext === "string" && raw.title_ciphertext.trim()
+      ? raw.title_ciphertext.trim().slice(0, 1024)
+      : null;
+  const rawDuration = Number(raw.duration_ms ?? 0);
+  const durationMs =
+    Number.isFinite(rawDuration) && rawDuration >= 0 ? Math.min(43200000, Math.trunc(rawDuration)) : 0;
+  const queuedBy =
+    typeof raw.queued_by_user_id === "string" && raw.queued_by_user_id.trim()
+      ? raw.queued_by_user_id.trim().toLowerCase()
+      : null;
+  const rawQueuedAt = Number(raw.queued_at_ms ?? 0);
+  const queuedAtMs = Number.isFinite(rawQueuedAt) && rawQueuedAt >= 0 ? Math.trunc(rawQueuedAt) : 0;
+  return {
+    item_id: itemId,
+    source_kind: sourceKind,
+    jukebox_track_id: trackId,
+    title_ciphertext: titleCiphertext,
+    duration_ms: durationMs,
+    queued_by_user_id: queuedBy,
+    queued_at_ms: queuedAtMs,
+  };
+}
+
+export function normalizeBardState(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawQueue = Array.isArray(raw.queue) ? raw.queue : [];
+  const queue = rawQueue.map(normalizeBardQueueItem).filter(Boolean);
+  const rawIndex = Number(raw.current_index ?? 0);
+  const currentIndex =
+    Number.isFinite(rawIndex) && rawIndex >= 0
+      ? queue.length > 0
+        ? Math.min(queue.length - 1, Math.trunc(rawIndex))
+        : 0
+      : 0;
+  const rawPos = Number(raw.position_ms ?? 0);
+  const positionMs =
+    Number.isFinite(rawPos) && rawPos >= 0 ? Math.min(43200000, Math.trunc(rawPos)) : 0;
+  const rawUpdated = Number(raw.updated_at_ms ?? 0);
+  const updatedAtMs = Number.isFinite(rawUpdated) && rawUpdated >= 0 ? Math.trunc(rawUpdated) : 0;
+  const controllerId =
+    typeof raw.controller_user_id === "string" && raw.controller_user_id.trim()
+      ? raw.controller_user_id.trim().toLowerCase()
+      : null;
+  return {
+    enabled: Boolean(raw.enabled),
+    controller_user_id: controllerId,
+    queue,
+    current_index: currentIndex,
+    playing: Boolean(raw.playing),
+    position_ms: positionMs,
+    updated_at_ms: updatedAtMs,
+  };
+}
+
+export function normalizeCowatchState(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const presenterId =
+    typeof raw.presenter_user_id === "string" && raw.presenter_user_id.trim()
+      ? raw.presenter_user_id.trim().toLowerCase()
+      : null;
+  const surfaceId =
+    typeof raw.surface_id === "string" && raw.surface_id.trim()
+      ? sanitizeRemoteDisplay(raw.surface_id, 64)
+      : null;
+  const pendingHandoffId =
+    typeof raw.pending_handoff_to_user_id === "string" && raw.pending_handoff_to_user_id.trim()
+      ? raw.pending_handoff_to_user_id.trim().toLowerCase()
+      : null;
+  const rawPos = Number(raw.position_ms ?? 0);
+  const positionMs =
+    Number.isFinite(rawPos) && rawPos >= 0 ? Math.min(86400000, Math.trunc(rawPos)) : 0;
+  const rawRate = Number(raw.playback_rate ?? 1);
+  const playbackRate =
+    Number.isFinite(rawRate) && rawRate >= 0.25 && rawRate <= 2 ? rawRate : 1;
+  const rawBitrate = Number(raw.max_bitrate_kbps ?? 0);
+  const maxBitrateKbps =
+    Number.isFinite(rawBitrate) && rawBitrate > 0 ? Math.trunc(rawBitrate) : 0;
+  const rawUpdated = Number(raw.updated_at_ms ?? 0);
+  const updatedAtMs = Number.isFinite(rawUpdated) && rawUpdated >= 0 ? Math.trunc(rawUpdated) : 0;
+  return {
+    active: Boolean(raw.active),
+    presenter_user_id: presenterId,
+    surface_id: surfaceId,
+    playing: Boolean(raw.playing),
+    position_ms: positionMs,
+    playback_rate: playbackRate,
+    max_bitrate_kbps: maxBitrateKbps,
+    updated_at_ms: updatedAtMs,
+    pending_handoff_to_user_id: pendingHandoffId,
+  };
+}
+
+export function normalizeActivity(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const title = sanitizeRemoteDisplay(typeof raw.title === "string" ? raw.title : "", 128);
+  if (!title) return null;
+  const rawAppId = raw.app_id;
+  const appId =
+    typeof rawAppId === "number" && Number.isInteger(rawAppId) && rawAppId > 0
+      ? rawAppId
+      : null;
+  const startedAt =
+    typeof raw.started_at === "string" && raw.started_at.trim()
+      ? sanitizeRemoteDisplay(raw.started_at, 64)
+      : null;
+  return {
+    title,
+    app_id: appId,
+    started_at: startedAt,
+  };
+}
+
+export function formatDurationMs(ms) {
+  const safeMs = Number.isFinite(Number(ms)) && Number(ms) > 0 ? Math.floor(Number(ms)) : 0;
+  const totalSec = Math.floor(safeMs / 1000);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const secStr = String(secs).padStart(2, "0");
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${secStr}`;
+  }
+  return `${mins}:${secStr}`;
+}
+
+export function formatActivityBadgeText(activity) {
+  const norm = normalizeActivity(activity);
+  if (!norm) return "";
+  return `Playing ${norm.title}`;
+}
+
 const SLASH_COMMANDS = [
   { name: "/help", description: "List available commands" },
   { name: "/poll", description: "Create an encrypted poll (question | opt1 | opt2)" },
@@ -1311,6 +1461,10 @@ export class CampfireApp {
       traceDraftSurfaceId: "default",
       boothsByChannel: Object.create(null),
       occupantPosturesByChannel: Object.create(null),
+      bardStateByChannel: Object.create(null),
+      cowatchStateByChannel: Object.create(null),
+      activitiesByUser: Object.create(null),
+      bardListenMode: "room_aux",
     };
     this._traceObjectUrls = new Set();
     this._pendingWsPosture = null;
@@ -3048,6 +3202,24 @@ export class CampfireApp {
         }
         this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL);
       }
+    } else if (frame.type === "bard_state_updated") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      if (chId) {
+        this._setBardState(chId, payload.bard);
+        this.render(RENDER_REGIONS.HEADER);
+      }
+    } else if (frame.type === "cowatch_state_updated") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      if (chId) {
+        this._setCowatchState(chId, payload.cowatch);
+        this.render(RENDER_REGIONS.HEADER);
+      }
+    } else if (frame.type === "activity_updated") {
+      const userId = String(payload.user_id ?? "").trim().toLowerCase();
+      if (userId) {
+        this._setUserActivity(userId, payload.activity);
+        this.render(RENDER_REGIONS.RIGHT_RAIL);
+      }
     } else if (frame.type === "error") {
       const pending = this._pendingWsPosture;
       if (pending) {
@@ -3124,6 +3296,178 @@ export class CampfireApp {
     return normalizePosture(map[uid]);
   }
 
+  _getBardState(channelId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return null;
+    const container = this.state.bardStateByChannel;
+    if (!container || typeof container !== "object" || !Object.hasOwn(container, chId)) {
+      return null;
+    }
+    return container[chId] ?? null;
+  }
+
+  _setBardState(channelId, rawBard) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return;
+    const next = toNullProtoMap(this.state.bardStateByChannel);
+    const normalized = normalizeBardState(rawBard);
+    if (normalized) {
+      next[chId] = normalized;
+    } else if (Object.hasOwn(next, chId)) {
+      delete next[chId];
+    }
+    this.state.bardStateByChannel = next;
+  }
+
+  _getCowatchState(channelId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return null;
+    const container = this.state.cowatchStateByChannel;
+    if (!container || typeof container !== "object" || !Object.hasOwn(container, chId)) {
+      return null;
+    }
+    return container[chId] ?? null;
+  }
+
+  _setCowatchState(channelId, rawCowatch) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return;
+    const next = toNullProtoMap(this.state.cowatchStateByChannel);
+    const normalized = normalizeCowatchState(rawCowatch);
+    if (normalized) {
+      next[chId] = normalized;
+    } else if (Object.hasOwn(next, chId)) {
+      delete next[chId];
+    }
+    this.state.cowatchStateByChannel = next;
+  }
+
+  _getUserActivity(userId) {
+    const uid = String(userId ?? "").trim().toLowerCase();
+    if (!uid) return null;
+    const container = this.state.activitiesByUser;
+    if (!container || typeof container !== "object" || !Object.hasOwn(container, uid)) {
+      return null;
+    }
+    return container[uid] ?? null;
+  }
+
+  _setUserActivity(userId, rawActivity) {
+    const uid = String(userId ?? "").trim().toLowerCase();
+    if (!uid) return;
+    const next = toNullProtoMap(this.state.activitiesByUser);
+    const normalized = normalizeActivity(rawActivity);
+    if (normalized) {
+      next[uid] = normalized;
+    } else if (Object.hasOwn(next, uid)) {
+      delete next[uid];
+    }
+    this.state.activitiesByUser = next;
+  }
+
+  _resolveDisplayName(userId) {
+    const uid = String(userId ?? "").trim().toLowerCase();
+    if (!uid) return "Someone";
+    const me = this.state.user;
+    if (me && String(me.id ?? "").trim().toLowerCase() === uid) {
+      return sanitizeRemoteDisplay(me.display_name || me.username || "You", 64) || "You";
+    }
+    const friend = (Array.isArray(this.state.friends) ? this.state.friends : []).find(
+      (f) => String(f?.id ?? f?.user_id ?? "").trim().toLowerCase() === uid,
+    );
+    if (friend) {
+      return (
+        sanitizeRemoteDisplay(friend.display_name || friend.username || friend.handle || "", 64) ||
+        uid.slice(0, 8)
+      );
+    }
+    const usersById = this.state.usersById;
+    if (usersById && typeof usersById === "object" && Object.hasOwn(usersById, uid)) {
+      const u = usersById[uid];
+      const name = sanitizeRemoteDisplay(u?.display_name || u?.username || "", 64);
+      if (name) return name;
+    }
+    const membersMap = this.state.channelMembersByChannel;
+    if (membersMap && typeof membersMap === "object") {
+      for (const chKey of Object.keys(membersMap)) {
+        if (!Object.hasOwn(membersMap, chKey)) continue;
+        const list = Array.isArray(membersMap[chKey]) ? membersMap[chKey] : [];
+        const match = list.find(
+          (m) => String(m?.id ?? m?.user_id ?? "").trim().toLowerCase() === uid,
+        );
+        if (match) {
+          const name = sanitizeRemoteDisplay(match.display_name || match.username || "", 64);
+          if (name) return name;
+        }
+      }
+    }
+    return sanitizeRemoteDisplay(uid.slice(0, 8), 16) || "Someone";
+  }
+
+  setBardListenMode(mode) {
+    const nextMode = normalizeBardListenMode(mode);
+    if (this.state.bardListenMode === nextMode) return nextMode;
+    this.state.bardListenMode = nextMode;
+    this.render(RENDER_REGIONS.HEADER);
+    return nextMode;
+  }
+
+  async loadChannelMediaSync(channelId) {
+    if (!channelId || this.state.demoMode || typeof this.api?.getMediaSync !== "function") {
+      return null;
+    }
+    try {
+      const res = await this.api.getMediaSync(channelId);
+      const chId = String(res?.channel_id ?? channelId).trim().toLowerCase();
+      if (chId) {
+        if (res && Object.hasOwn(res, "bard")) this._setBardState(chId, res.bard);
+        if (res && Object.hasOwn(res, "cowatch")) this._setCowatchState(chId, res.cowatch);
+        this.render(RENDER_REGIONS.HEADER);
+      }
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async respondCowatchHandoff(channelId, action) {
+    const normAction = String(action ?? "").trim().toLowerCase();
+    if (normAction !== "accept" && normAction !== "decline") return false;
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return false;
+    if (this.state.demoMode || typeof this.api?.cowatchHandoff !== "function") {
+      const current = this._getCowatchState(chId);
+      if (current) {
+        const myUid = String(this.state.user?.id ?? "").trim().toLowerCase();
+        const nextCw = {
+          ...current,
+          presenter_user_id: normAction === "accept" && myUid ? myUid : current.presenter_user_id,
+          pending_handoff_to_user_id: null,
+        };
+        this._setCowatchState(chId, nextCw);
+        this.render(RENDER_REGIONS.HEADER);
+      }
+      return true;
+    }
+    try {
+      const res = await this.api.cowatchHandoff(channelId, {
+        action: normAction,
+        target_user_id: null,
+      });
+      if (res && Object.hasOwn(res, "cowatch")) {
+        this._setCowatchState(chId, res.cowatch);
+        this.render(RENDER_REGIONS.HEADER);
+      }
+      return true;
+    } catch (err) {
+      this.setNotice(
+        "warning",
+        formatFederationError(err, `Failed to ${normAction} Co-Watch remote handoff.`),
+      );
+      return false;
+    }
+  }
+
   applyRoomSnapshot(channelId, snapshot) {
     const chId = String(channelId ?? snapshot?.channel_id ?? "").trim().toLowerCase();
     if (!chId || !snapshot || typeof snapshot !== "object") return;
@@ -3137,12 +3481,23 @@ export class CampfireApp {
       }
     }
     const postureMap = Object.create(null);
+    let activitiesChanged = false;
+    const nextActivities = toNullProtoMap(this.state.activitiesByUser);
     if (Array.isArray(snapshot.occupants)) {
       for (const occ of snapshot.occupants) {
         if (!occ || typeof occ !== "object") continue;
         const uid = String(occ.user_id ?? occ.id ?? "").trim().toLowerCase();
         if (!uid) continue;
         postureMap[uid] = normalizePosture(occ.posture);
+        if (Object.hasOwn(occ, "activity")) {
+          const normAct = normalizeActivity(occ.activity);
+          if (normAct) {
+            nextActivities[uid] = normAct;
+          } else if (Object.hasOwn(nextActivities, uid)) {
+            delete nextActivities[uid];
+          }
+          activitiesChanged = true;
+        }
         const occBoothId = sanitizeRemoteDisplay(occ.booth_id ?? occ.boothId ?? "", 64);
         if (occBoothId) {
           const existing = Object.hasOwn(boothMap, occBoothId)
@@ -3169,6 +3524,15 @@ export class CampfireApp {
     const nextPostures = toNullProtoMap(this.state.occupantPosturesByChannel);
     nextPostures[chId] = postureMap;
     this.state.occupantPosturesByChannel = nextPostures;
+    if (activitiesChanged) {
+      this.state.activitiesByUser = nextActivities;
+    }
+    if (Object.hasOwn(snapshot, "bard")) {
+      this._setBardState(chId, snapshot.bard);
+    }
+    if (Object.hasOwn(snapshot, "cowatch")) {
+      this._setCowatchState(chId, snapshot.cowatch);
+    }
     this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL);
   }
 
@@ -5086,6 +5450,10 @@ export class CampfireApp {
         channelMembersByChannel: this.state.channelMembersByChannel,
         boothsByChannel: this.state.boothsByChannel,
         occupantPosturesByChannel: this.state.occupantPosturesByChannel,
+        bardStateByChannel: this.state.bardStateByChannel,
+        cowatchStateByChannel: this.state.cowatchStateByChannel,
+        activitiesByUser: this.state.activitiesByUser,
+        bardListenMode: this.state.bardListenMode,
         aiAgentsEnabled: this.state.aiAgentsEnabled,
         federationEnabled: this.state.federationEnabled,
         dmFederationPolicy: this.state.dmFederationPolicy,
@@ -5153,6 +5521,10 @@ export class CampfireApp {
       this.state.channelMembersByChannel = {};
       this.state.boothsByChannel = Object.create(null);
       this.state.occupantPosturesByChannel = Object.create(null);
+      this.state.bardStateByChannel = Object.create(null);
+      this.state.cowatchStateByChannel = Object.create(null);
+      this.state.activitiesByUser = Object.create(null);
+      this.state.bardListenMode = "room_aux";
       this._pendingWsPosture = null;
       this.state.modal = null;
       this.state.toysOpen = false;
@@ -5235,6 +5607,10 @@ export class CampfireApp {
       this.state.channelMembersByChannel = saved.channelMembersByChannel;
       this.state.boothsByChannel = cloneNestedNullProtoMap(saved.boothsByChannel);
       this.state.occupantPosturesByChannel = cloneNestedNullProtoMap(saved.occupantPosturesByChannel);
+      this.state.bardStateByChannel = toNullProtoMap(saved.bardStateByChannel);
+      this.state.cowatchStateByChannel = toNullProtoMap(saved.cowatchStateByChannel);
+      this.state.activitiesByUser = toNullProtoMap(saved.activitiesByUser);
+      this.state.bardListenMode = normalizeBardListenMode(saved.bardListenMode);
       this.state.aiAgentsEnabled = saved.aiAgentsEnabled;
       this.state.federationEnabled = saved.federationEnabled;
       this.state.dmFederationPolicy = saved.dmFederationPolicy;
@@ -5688,6 +6064,8 @@ export class CampfireApp {
         try {
           const friends = await this.api.listFriends();
           if (Array.isArray(friends)) {
+            const nextActivities = toNullProtoMap(this.state.activitiesByUser);
+            let sawActivity = false;
             this.state.friends = friends.map((res) => {
               const canonical = formatCanonicalHandle(
                 res?.peer_handle || res?.handle || res?.username || "",
@@ -5695,8 +6073,21 @@ export class CampfireApp {
               );
               const domain = sanitizePeerDomain(res?.peer_domain || extractHandleDomain(canonical));
               const isRemote = isRemoteHandle(canonical, this.state.homeDomain);
+              const fid = res?.peer_user_id || res?.id || canonical;
+              if (res && typeof res === "object" && Object.hasOwn(res, "activity")) {
+                const uid = String(fid ?? "").trim().toLowerCase();
+                if (uid) {
+                  const normAct = normalizeActivity(res.activity);
+                  if (normAct) {
+                    nextActivities[uid] = normAct;
+                  } else if (Object.hasOwn(nextActivities, uid)) {
+                    delete nextActivities[uid];
+                  }
+                  sawActivity = true;
+                }
+              }
               return {
-                id: res?.peer_user_id || res?.id || canonical,
+                id: fid,
                 username: sanitizeRemoteDisplay(
                   res?.display_name || res?.username || canonical.split("@")[0],
                   64,
@@ -5710,6 +6101,9 @@ export class CampfireApp {
                 isBot: Boolean(res?.is_bot),
               };
             });
+            if (sawActivity) {
+              this.state.activitiesByUser = nextActivities;
+            }
           }
         } catch {
           // Non-fatal if friends list is unavailable.
@@ -5865,6 +6259,10 @@ export class CampfireApp {
     this.state.traceDraftSurfaceId = "default";
     this.state.boothsByChannel = Object.create(null);
     this.state.occupantPosturesByChannel = Object.create(null);
+    this.state.bardStateByChannel = Object.create(null);
+    this.state.cowatchStateByChannel = Object.create(null);
+    this.state.activitiesByUser = Object.create(null);
+    this.state.bardListenMode = "room_aux";
     this._pendingWsPosture = null;
     this.state.view = "auth";
     this.state.modal = null;
@@ -8619,39 +9017,58 @@ export class CampfireApp {
   _buildOccupantBadges(channelId, userId) {
     const chId = String(channelId ?? "").trim().toLowerCase();
     const uid = String(userId ?? "").trim().toLowerCase();
-    if (!chId || !uid) return [];
+    if (!uid) return [];
     const badges = [];
-    const activeBooth = this._getUserActiveBooth(chId, uid);
-    if (activeBooth) {
-      const boothTooltip = `In PQ E2EE booth: ${activeBooth.booth_id} (epoch ${activeBooth.epoch}) — ${WEB_BOOTH_LIMITATION_NOTE}`;
-      badges.push(
-        el(
-          "span",
-          {
-            className: "badge booth",
-            tabindex: "0",
-            role: "note",
-            title: boothTooltip,
-            "aria-label": boothTooltip,
-          },
-          ["[PQ E2EE Booth]"],
-        ),
-      );
+    if (chId) {
+      const activeBooth = this._getUserActiveBooth(chId, uid);
+      if (activeBooth) {
+        const boothTooltip = `In PQ E2EE booth: ${activeBooth.booth_id} (epoch ${activeBooth.epoch}) — ${WEB_BOOTH_LIMITATION_NOTE}`;
+        badges.push(
+          el(
+            "span",
+            {
+              className: "badge booth",
+              tabindex: "0",
+              role: "note",
+              title: boothTooltip,
+              "aria-label": boothTooltip,
+            },
+            ["[PQ E2EE Booth]"],
+          ),
+        );
+      }
+      const posture = this._getOccupantPosture(chId, uid);
+      if (posture === "listening" || posture === "heads_down") {
+        badges.push(
+          el(
+            "span",
+            {
+              className: `badge posture-${posture}`,
+              title: formatPostureLabel(posture),
+            },
+            [POSTURE_PILL_LABELS[posture]],
+          ),
+        );
+      }
     }
-    const posture = this._getOccupantPosture(chId, uid);
-    if (posture === "listening" || posture === "heads_down") {
-      badges.push(
-        el(
-          "span",
-          {
-            className: `badge posture-${posture}`,
-            title: formatPostureLabel(posture),
-          },
-          [POSTURE_PILL_LABELS[posture]],
-        ),
-      );
+    const activityBadge = this._buildActivityBadge(uid);
+    if (activityBadge) {
+      badges.push(activityBadge);
     }
     return badges;
+  }
+
+  _buildActivityBadge(userId) {
+    const label = formatActivityBadgeText(this._getUserActivity(userId));
+    if (!label) return null;
+    return el(
+      "span",
+      {
+        className: "badge activity",
+        title: label,
+      },
+      [label],
+    );
   }
 
   _buildPostureSelector(channelId) {
@@ -9942,6 +10359,7 @@ export class CampfireApp {
     const headerHost = el("div", { className: "header-host" });
     const bridgeBannerHost = el("div", { className: "bridge-banner-host" });
     const archivedBannerHost = el("div", { className: "archived-banner-host" });
+    const mediaStripHost = el("div", { className: "media-strip-host" });
     const callBarHost = el("div", { className: "call-bar-host" });
     const messageListEl = el("div", { className: "message-list" });
     const toysHost = el("div", { className: "toys-host" });
@@ -9978,6 +10396,7 @@ export class CampfireApp {
       headerHost,
       bridgeBannerHost,
       archivedBannerHost,
+      mediaStripHost,
       callBarHost,
       messageListEl,
       toysHost,
@@ -10051,6 +10470,7 @@ export class CampfireApp {
       headerHost,
       bridgeBannerHost,
       archivedBannerHost,
+      mediaStripHost,
       callBarHost,
       messageListEl,
       toysHost,
@@ -10157,6 +10577,159 @@ export class CampfireApp {
     );
   }
 
+  _buildMediaSyncStrip() {
+    const chId = String(this.state.activeChannelId ?? "").trim().toLowerCase();
+    if (!chId) return null;
+    const bard = this._getBardState(chId);
+    const cowatch = this._getCowatchState(chId);
+    const showBard = Boolean(bard && bard.enabled);
+    const showCowatch = Boolean(cowatch && cowatch.active);
+    if (!showBard && !showCowatch) return null;
+
+    const myUid = String(this.state.user?.id ?? "").trim().toLowerCase();
+    const sections = [];
+
+    if (showBard) {
+      const mode = normalizeBardListenMode(this.state.bardListenMode);
+      const isSolo = mode === "solo_jukebox";
+      const queueLen = Array.isArray(bard.queue) ? bard.queue.length : 0;
+      const currentItem = queueLen > 0 ? bard.queue[bard.current_index] ?? bard.queue[0] : null;
+      const sourceLabel = currentItem
+        ? currentItem.source_kind === "local_stream"
+          ? "Local Stream"
+          : "Jukebox"
+        : "";
+      const trackLabel = currentItem
+        ? `Track ${bard.current_index + 1}/${queueLen} · ${sourceLabel}`
+        : "Queue empty";
+      const statusText = isSolo
+        ? "Solo Jukebox (Room Aux muted)"
+        : bard.playing
+          ? "Playing"
+          : "Paused";
+      const posText = currentItem
+        ? currentItem.duration_ms > 0
+          ? `${formatDurationMs(bard.position_ms)} / ${formatDurationMs(currentItem.duration_ms)}`
+          : formatDurationMs(bard.position_ms)
+        : "";
+
+      sections.push(
+        el("div", { className: "bard-ticker-bar", role: "region", "aria-label": "Bard Mode" }, [
+          el("div", { className: "bard-ticker-info" }, [
+            el("span", { className: "badge bard" }, ["Bard Mode"]),
+            el(
+              "span",
+              { className: bard.playing && !isSolo ? "badge live" : "badge" },
+              [statusText],
+            ),
+            el("span", { className: "bard-track-label" }, [trackLabel]),
+            posText ? el("span", { className: "muted" }, [posText]) : null,
+          ]),
+          el(
+            "div",
+            {
+              className: "bard-mode-toggle",
+              role: "group",
+              "aria-label": "Bard audio mode",
+            },
+            [
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: !isSolo
+                    ? "bard-mode-btn bard-mode-room_aux active"
+                    : "bard-mode-btn bard-mode-room_aux",
+                  "aria-pressed": !isSolo ? "true" : "false",
+                  onClick: () => this.setBardListenMode("room_aux"),
+                },
+                ["Room Aux"],
+              ),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: isSolo
+                    ? "bard-mode-btn bard-mode-solo_jukebox active"
+                    : "bard-mode-btn bard-mode-solo_jukebox",
+                  "aria-pressed": isSolo ? "true" : "false",
+                  onClick: () => this.setBardListenMode("solo_jukebox"),
+                },
+                ["Solo Jukebox"],
+              ),
+            ],
+          ),
+        ]),
+      );
+    }
+
+    if (showCowatch) {
+      const presenterName = this._resolveDisplayName(cowatch.presenter_user_id);
+      const statusLabel = cowatch.playing ? "Playing" : "Paused";
+      const posLabel = formatDurationMs(cowatch.position_ms);
+      const rateSuffix = cowatch.playback_rate !== 1 ? ` · ${cowatch.playback_rate}x` : "";
+      const surfaceLabel = cowatch.surface_id || "Screen_main";
+
+      sections.push(
+        el("div", { className: "cowatch-strip", role: "region", "aria-label": "Co-Watch" }, [
+          el("div", { className: "row-inline" }, [
+            el(
+              "span",
+              { className: cowatch.playing ? "badge cowatch-playing" : "badge cowatch-paused" },
+              [`Co-Watch: ${statusLabel}`],
+            ),
+            el("span", { className: "cowatch-presenter" }, [`Presenter: ${presenterName}`]),
+            el("span", { className: "muted" }, [`${surfaceLabel} · ${posLabel}${rateSuffix}`]),
+          ]),
+        ]),
+      );
+
+      const isHandoffTarget =
+        Boolean(myUid) &&
+        Boolean(cowatch.pending_handoff_to_user_id) &&
+        cowatch.pending_handoff_to_user_id === myUid;
+      if (isHandoffTarget) {
+        sections.push(
+          el(
+            "div",
+            {
+              className: "cowatch-handoff-banner",
+              role: "alert",
+              "aria-label": "Pass the Remote handoff request",
+            },
+            [
+              el("span", { className: "cowatch-handoff-text" }, [
+                `Pass the Remote — ${presenterName} wants to hand you Co-Watch control.`,
+              ]),
+              el("div", { className: "row-inline" }, [
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "primary compact-btn cowatch-handoff-accept",
+                    onClick: () => void this.respondCowatchHandoff(chId, "accept"),
+                  },
+                  ["Accept"],
+                ),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "danger compact-btn cowatch-handoff-decline",
+                    onClick: () => void this.respondCowatchHandoff(chId, "decline"),
+                  },
+                  ["Decline"],
+                ),
+              ]),
+            ],
+          ),
+        );
+      }
+    }
+
+    return el("div", { className: "media-sync-strip" }, sections);
+  }
+
   _patchHeader() {
     const ws = this._shell?.workspace;
     if (!ws) return;
@@ -10168,6 +10741,10 @@ export class CampfireApp {
     if (ws.archivedBannerHost) {
       const archivedBanner = this._buildArchivedChannelBanner();
       replaceChildrenSafe(ws.archivedBannerHost, archivedBanner ? [archivedBanner] : []);
+    }
+    if (ws.mediaStripHost) {
+      const mediaStrip = this._buildMediaSyncStrip();
+      replaceChildrenSafe(ws.mediaStripHost, mediaStrip ? [mediaStrip] : []);
     }
   }
 
