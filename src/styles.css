@@ -2013,6 +2013,16 @@ button.badge.ai-agent:hover:not(:disabled) {
   color: var(--cf-success);
 }
 
+.badge.tabletop-rng-tamper {
+  border-color: var(--cf-danger);
+  color: var(--cf-danger);
+}
+
+.badge.tabletop-signer-verified {
+  border-color: var(--cf-success);
+  color: var(--cf-success);
+}
+
 .tabletop-launcher-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));

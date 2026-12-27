@@ -20,12 +20,15 @@ import {
   validateAndVerifyServerCardEnvelope,
 } from "./campsite.js";
 import {
+  aesGcmDecrypt,
   computeSafetyFingerprint,
   deriveCacheCryptoKey,
   fromBase64,
   generateAesKeyBytes,
   getPqStatus,
+  hkdfSha384,
   isPqAvailable,
+  pqKemDecapsulate,
   pqKemKeypair,
   pqSigKeypair,
   PQC_SUITE_VERSION,
@@ -113,7 +116,9 @@ import {
 } from "./toys.js";
 import { VirtualMessageList } from "./virtual_list.js";
 import {
+  buildTableSliceAad,
   resolveThemePalette,
+  TABLE_SLICE_SIG_DOMAIN,
   verifyCfcartBytes,
   WasmCartridgeHost,
 } from "./wasm_cartridge_host.js";
@@ -1135,10 +1140,14 @@ export function normalizeTableSession(raw) {
       ? maxSeatsNum
       : TABLE_MAX_SEATS;
   const epochNum = Number(raw.table_epoch);
-  const seqNum = Number(raw.seq);
+  const seqNum =
+    raw.seq === null || raw.seq === undefined || raw.seq === "" ? NaN : Number(raw.seq);
   const rawRngStatus = String(raw.rng_status ?? "idle").trim().toLowerCase();
   const rngStatus =
-    rawRngStatus === "commit_pending" || rawRngStatus === "revealed" || rawRngStatus === "verified"
+    rawRngStatus === "commit_pending" ||
+    rawRngStatus === "revealed" ||
+    rawRngStatus === "verified" ||
+    rawRngStatus === "tamper"
       ? rawRngStatus
       : "idle";
   return {
@@ -1149,7 +1158,7 @@ export function normalizeTableSession(raw) {
     max_seats: maxSeats,
     host_user_id: raw.host_user_id ? String(raw.host_user_id).trim().toLowerCase() : null,
     seats,
-    seq: Number.isInteger(seqNum) && seqNum >= 0 ? seqNum : 0,
+    seq: Number.isInteger(seqNum) && seqNum >= -1 ? seqNum : -1,
     open: raw.open !== false,
     latest_envelope:
       raw.latest_envelope && typeof raw.latest_envelope === "object" && !Array.isArray(raw.latest_envelope)
@@ -1172,7 +1181,20 @@ function formatRngStatusLabel(status) {
   if (status === "commit_pending") return "RNG: Commit Pending";
   if (status === "revealed") return "RNG: Revealed";
   if (status === "verified") return "RNG: Verified";
+  if (status === "tamper") return "RNG: Tamper Detected";
   return "RNG: Idle";
+}
+
+function concatUint8Arrays(...parts) {
+  let total = 0;
+  for (const part of parts) total += part.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
 }
 
 const SLASH_COMMANDS = [
@@ -1624,12 +1646,15 @@ export class CampfireApp {
       tabletopLoadedReport: null,
       tabletopLoading: false,
       tabletopError: "",
+      tabletopNotice: "",
       tabletopSecretPeek: false,
       tabletopPrivateSliceBytes: null,
       tabletopPrivateSliceByTable: Object.create(null),
+      tabletopSliceStatus: "",
       tabletopRngStatus: "idle",
       tabletopSfxCount: 0,
       tabletopLastExportUrl: "",
+      tabletopLastEmittedState: null,
     };
     this._tabletopHost = null;
     this._tabletopCanvas = null;
@@ -2305,6 +2330,7 @@ export class CampfireApp {
       this._clearTabletopPrivateSlice();
       this.state.tabletopSecretPeek = false;
       this.state.tabletopError = "";
+      this.state.tabletopNotice = "";
       this._tabletopCanvas = null;
     }
     this.state.modal = null;
@@ -3641,8 +3667,13 @@ export class CampfireApp {
       nextRngStatus = "revealed";
     } else if (kind === "rng_verified" || kind === "verified") {
       nextRngStatus = "verified";
+    } else if (kind === "rng_tamper" || kind === "tamper") {
+      nextRngStatus = "tamper";
     }
-    const seqVal = Number(payload.seq);
+    const seqVal =
+      payload.seq === null || payload.seq === undefined || payload.seq === ""
+        ? NaN
+        : Number(payload.seq);
     const epochVal = Number(payload.table_epoch);
     const updated = normalizeTableSession({
       ...(prev ?? {
@@ -3655,7 +3686,7 @@ export class CampfireApp {
       }),
       table_id: tid,
       table_epoch: Number.isInteger(epochVal) && epochVal >= 0 ? epochVal : (prev?.table_epoch ?? 0),
-      seq: Number.isInteger(seqVal) && seqVal >= 0 ? seqVal : (prev?.seq ?? 0),
+      seq: Number.isInteger(seqVal) && seqVal >= -1 ? seqVal : (prev?.seq ?? -1),
       latest_envelope: { ...payload },
       rng_status: nextRngStatus,
       open: true,
@@ -3672,33 +3703,163 @@ export class CampfireApp {
     const chId = String(channelId ?? "").trim().toLowerCase();
     const tid = String(tableId ?? "").trim();
     if (!chId || !tid || !payload || typeof payload !== "object") return;
+
+    const mySeat = this._getMyTableSeat(chId, tid);
+    const seatIdx = Number.isInteger(Number(payload.seat_index)) ? Number(payload.seat_index) : -1;
+    // Ignore slices addressed to a different seat when local seat is known.
+    if (mySeat !== null && seatIdx >= 0 && seatIdx !== mySeat) {
+      return;
+    }
+    const currentDeviceId = String(this._e2ee?.deviceId ?? "").trim().toLowerCase();
+    const recipientDeviceId = String(payload.recipient_device_id ?? "").trim().toLowerCase();
+    // Ignore slices addressed to a different device when local device ID is known.
+    if (currentDeviceId && recipientDeviceId && recipientDeviceId !== currentDeviceId) {
+      return;
+    }
+
     const key = tableSliceKey(chId, tid);
     const nextSlices = toNullProtoMap(this.state.tabletopPrivateSliceByTable);
-    nextSlices[key] = {
+    const entry = {
       channel_id: chId,
       table_id: tid,
       table_epoch: Number(payload.table_epoch ?? 0),
-      seat_index: Number.isInteger(Number(payload.seat_index)) ? Number(payload.seat_index) : 0,
+      seat_index: seatIdx >= 0 ? seatIdx : (mySeat ?? 0),
       sender_device_id: String(payload.sender_device_id ?? ""),
-      recipient_device_id: String(payload.recipient_device_id ?? ""),
+      sender_ik_sig_pub_b64: String(payload.sender_ik_sig_pub_b64 ?? ""),
+      recipient_device_id: recipientDeviceId,
       wrapped_slice_b64: String(payload.wrapped_slice_b64 ?? ""),
       kem_ciphertext_b64: String(payload.kem_ciphertext_b64 ?? ""),
+      sender_sig_b64: String(payload.sender_sig_b64 ?? ""),
       received_at: String(payload.created_at ?? new Date().toISOString()),
     };
+    nextSlices[key] = entry;
     this.state.tabletopPrivateSliceByTable = nextSlices;
 
     if (this.state.tabletopSecretPeek && this.state.tabletopActiveTableId === tid) {
-      const encoded = new TextEncoder().encode(String(payload.wrapped_slice_b64 ?? ""));
-      this.state.tabletopPrivateSliceBytes = encoded;
+      // Fail closed: NEVER UTF-8-encode raw wrapped_slice_b64 ciphertext into WASM.
+      this.state.tabletopSliceStatus = "Encrypted slice awaiting local decryption";
+      void this._decryptAndLoadTabletopSlice(chId, tid, entry);
+    }
+  }
+
+  async _decryptAndLoadTabletopSlice(channelId, tableId, entry) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const tid = String(tableId ?? "").trim();
+    const mySeat = this._getMyTableSeat(chId, tid);
+    const clearHostPlaintext = () => {
+      if (this.state.tabletopPrivateSliceBytes instanceof Uint8Array) {
+        this.state.tabletopPrivateSliceBytes.fill(0);
+      }
+      this.state.tabletopPrivateSliceBytes = null;
       if (this._tabletopHost && typeof this._tabletopHost.setPrivateSlice === "function") {
         try {
-          this._tabletopHost.setPrivateSlice(encoded);
-          this._tabletopHost.render();
-          this._renderTabletopCanvas();
-        } catch {
-          // Ignore oversized/unloaded host slice errors cleanly.
+          this._tabletopHost.setPrivateSlice(null);
+        } catch (err) {
+          this.state.tabletopError = err instanceof Error ? err.message : String(err);
         }
       }
+    };
+
+    if (mySeat === null || !this._tabletopHost?.loaded) {
+      clearHostPlaintext();
+      this.state.tabletopSliceStatus = mySeat === null
+        ? "Join a seat to peek private slices."
+        : "Load a cartridge to view private slices.";
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+
+    const dkKemPriv = this._e2ee?.dkKemPriv;
+    const dkKemPub = this._e2ee?.dkKemPub;
+    const deviceId = String(this._e2ee?.deviceId ?? "").trim().toLowerCase();
+    if (
+      !isPqAvailable() ||
+      !deviceId ||
+      !(dkKemPriv instanceof Uint8Array) ||
+      !(dkKemPub instanceof Uint8Array) ||
+      !entry?.kem_ciphertext_b64 ||
+      !entry?.wrapped_slice_b64 ||
+      !entry?.sender_sig_b64 ||
+      !entry?.sender_ik_sig_pub_b64
+    ) {
+      clearHostPlaintext();
+      this.state.tabletopSliceStatus = "Encrypted slice awaiting local decryption";
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+
+    if (entry.recipient_device_id && entry.recipient_device_id.toLowerCase() !== deviceId) {
+      clearHostPlaintext();
+      this.state.tabletopSliceStatus = "Encrypted slice addressed to another device.";
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+
+    let sharedSecret = null;
+    let sliceKey = null;
+    try {
+      const aad = buildTableSliceAad(
+        entry.channel_id,
+        entry.table_id,
+        entry.table_epoch,
+        entry.seat_index,
+        entry.sender_device_id,
+        entry.recipient_device_id || deviceId,
+      );
+      const kemCt = fromBase64(entry.kem_ciphertext_b64);
+      const wrappedSlice = fromBase64(entry.wrapped_slice_b64);
+      const senderSig = fromBase64(entry.sender_sig_b64);
+      const senderIkSigPub = fromBase64(entry.sender_ik_sig_pub_b64);
+      if (wrappedSlice.byteLength < 12 + 16) {
+        throw new Error("Wrapped private slice payload is too short.");
+      }
+      const sigInput = concatUint8Arrays(
+        utf8Encode(TABLE_SLICE_SIG_DOMAIN),
+        aad,
+        Uint8Array.of(0x7c),
+        kemCt,
+        wrappedSlice,
+      );
+      const sigOk = await pqSigVerify(sigInput, senderSig, senderIkSigPub);
+      if (!sigOk) {
+        throw new Error("Private slice PQ signature verification failed.");
+      }
+      sharedSecret = await pqKemDecapsulate(kemCt, dkKemPriv, dkKemPub);
+      sliceKey = await hkdfSha384(sharedSecret, kemCt, aad, 32);
+      const nonce = wrappedSlice.subarray(0, 12);
+      const ct = wrappedSlice.subarray(12);
+      const plaintext = await aesGcmDecrypt(sliceKey, nonce, ct, aad);
+      // Guard against async race if user turned off Secret Hand Peek or switched tables.
+      if (
+        !this.state.tabletopSecretPeek ||
+        this.state.tabletopActiveTableId !== tid ||
+        String(this.state.activeChannelId ?? "").trim().toLowerCase() !== chId
+      ) {
+        zeroBytes(plaintext);
+        return false;
+      }
+      clearHostPlaintext();
+      this.state.tabletopPrivateSliceBytes = plaintext;
+      this.state.tabletopSliceStatus = "Verified & decrypted";
+      if (this._tabletopHost && typeof this._tabletopHost.setPrivateSlice === "function") {
+        this._tabletopHost.setPrivateSlice(plaintext);
+        const renderTick = this._tabletopHost.render();
+        if (renderTick && renderTick.ok === false) {
+          this.state.tabletopError = renderTick.message || renderTick.error || "Cartridge render failed.";
+        }
+        this._renderTabletopCanvas();
+      }
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return true;
+    } catch (err) {
+      clearHostPlaintext();
+      this.state.tabletopSliceStatus = "Encrypted slice awaiting local decryption";
+      this.state.tabletopError = err instanceof Error ? err.message : String(err);
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    } finally {
+      if (sharedSecret instanceof Uint8Array) zeroBytes(sharedSecret);
+      if (sliceKey instanceof Uint8Array) zeroBytes(sliceKey);
     }
   }
 
@@ -3707,6 +3868,7 @@ export class CampfireApp {
       this.state.tabletopPrivateSliceBytes.fill(0);
     }
     this.state.tabletopPrivateSliceBytes = null;
+    this.state.tabletopSliceStatus = "";
     if (channelId !== null && tableId !== null) {
       const key = tableSliceKey(channelId, tableId);
       const next = toNullProtoMap(this.state.tabletopPrivateSliceByTable);
@@ -3718,14 +3880,17 @@ export class CampfireApp {
       this.state.tabletopPrivateSliceByTable = Object.create(null);
     }
     if (this._tabletopHost && typeof this._tabletopHost.setPrivateSlice === "function") {
-      this._tabletopHost.setPrivateSlice(null);
-      if (this._tabletopHost.loaded) {
-        try {
-          this._tabletopHost.render();
+      try {
+        this._tabletopHost.setPrivateSlice(null);
+        if (this._tabletopHost.loaded) {
+          const renderTick = this._tabletopHost.render();
+          if (renderTick && renderTick.ok === false) {
+            this.state.tabletopError = renderTick.message || renderTick.error || "Cartridge render failed.";
+          }
           this._renderTabletopCanvas();
-        } catch {
-          // Ignore render errors if host is tearing down.
         }
+      } catch (err) {
+        this.state.tabletopError = err instanceof Error ? err.message : String(err);
       }
     }
   }
@@ -3738,10 +3903,13 @@ export class CampfireApp {
     this.state.tabletopLoadedReport = null;
     this.state.tabletopLoading = false;
     this.state.tabletopError = "";
+    this.state.tabletopNotice = "";
     this.state.tabletopSecretPeek = false;
+    this.state.tabletopSliceStatus = "";
     this.state.tabletopRngStatus = "idle";
     this.state.tabletopSfxCount = 0;
     this.state.tabletopLastExportUrl = "";
+    this.state.tabletopLastEmittedState = null;
   }
 
   _getMyTableSeat(channelId, tableId = this.state.tabletopActiveTableId) {
@@ -3771,6 +3939,7 @@ export class CampfireApp {
       }
     }
     this.state.tabletopError = "";
+    this.state.tabletopNotice = "";
     this.state.modal = "tabletop";
     this.render(RENDER_REGIONS.MODAL | RENDER_REGIONS.HEADER);
     if (!this.state.demoMode && typeof this.api?.listTables === "function") {
@@ -3786,6 +3955,7 @@ export class CampfireApp {
     this._clearTabletopPrivateSlice();
     this.state.tabletopSecretPeek = false;
     this.state.tabletopError = "";
+    this.state.tabletopNotice = "";
     this._tabletopCanvas = null;
   }
 
@@ -3831,6 +4001,7 @@ export class CampfireApp {
     this.state.tabletopActiveTableId = tid;
     this.state.tabletopLoading = true;
     this.state.tabletopError = "";
+    this.state.tabletopNotice = "";
     this._clearTabletopPrivateSlice();
     this.state.tabletopSecretPeek = false;
     if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
@@ -3850,6 +4021,21 @@ export class CampfireApp {
         ...verifyOptions,
       });
 
+      // Enforce SHA-384 archive & WASM pins from FIRST_PARTY_CARTRIDGES unless tests override trusted signer.
+      const overridesTrustedSigner =
+        verifyOptions &&
+        typeof verifyOptions === "object" &&
+        (Object.hasOwn(verifyOptions, "trustedSignerFpSha384") ||
+          Object.hasOwn(verifyOptions, "trustedFingerprints"));
+      if (!overridesTrustedSigner) {
+        if (verified.archiveSha384 !== meta.archive_sha384) {
+          throw new Error(`Cartridge archive SHA-384 pin mismatch for ${meta.id}.`);
+        }
+        if (verified.wasmSha384 !== meta.wasm_sha384) {
+          throw new Error(`Cartridge WASM SHA-384 pin mismatch for ${meta.id}.`);
+        }
+      }
+
       const host = new WasmCartridgeHost({
         canvasWidth: meta.canvas_width,
         canvasHeight: meta.canvas_height,
@@ -3859,8 +4045,14 @@ export class CampfireApp {
       const mySeat = this._getMyTableSeat(chId, tid);
       const localSeat = mySeat !== null && mySeat < meta.max_seats ? mySeat : 0;
       const seatCount = Math.max(meta.min_seats, Math.min(meta.max_seats, meta.max_seats));
-      host.init(seatCount, localSeat);
+      const initTick = host.init(seatCount, localSeat);
+      if (initTick && initTick.ok === false) {
+        throw new Error(initTick.message || initTick.error || "Cartridge init failed.");
+      }
       const tick = host.render();
+      if (tick && tick.ok === false) {
+        throw new Error(tick.message || tick.error || "Cartridge render failed.");
+      }
       this._tabletopHost = host;
       this.state.tabletopActiveCartridgeId = meta.id;
       this.state.tabletopLoadedReport = verified;
@@ -3895,7 +4087,7 @@ export class CampfireApp {
           max_seats: meta.max_seats,
           host_user_id: this.state.user?.id ?? null,
           seats: Object.create(null),
-          seq: 0,
+          seq: -1,
           open: true,
         });
       }
@@ -4002,31 +4194,35 @@ export class CampfireApp {
   }
 
   toggleTabletopSecretPeek(nextValue = null) {
+    const chId = String(this.state.activeChannelId ?? "").trim().toLowerCase();
+    const tid = String(this.state.tabletopActiveTableId ?? "").trim();
+    const mySeat = this._getMyTableSeat(chId, tid);
     const target = nextValue === null ? !this.state.tabletopSecretPeek : Boolean(nextValue);
-    this.state.tabletopSecretPeek = target;
+
     if (!target) {
       // Strictly clear private slice bytes when Secret Hand Peek is toggled off.
+      this.state.tabletopSecretPeek = false;
       this._clearTabletopPrivateSlice();
+    } else if (mySeat === null || !this._tabletopHost?.loaded) {
+      // Spectators and unloaded hosts cannot peek private seat slices.
+      this.state.tabletopSecretPeek = false;
+      this.state.tabletopSliceStatus = mySeat === null
+        ? "Join a seat to peek private slices."
+        : "Load a cartridge to view private slices.";
     } else {
-      const chId = String(this.state.activeChannelId ?? "").trim().toLowerCase();
-      const tid = String(this.state.tabletopActiveTableId ?? "").trim();
+      this.state.tabletopSecretPeek = true;
       const key = tableSliceKey(chId, tid);
       const cached =
         this.state.tabletopPrivateSliceByTable &&
         Object.hasOwn(this.state.tabletopPrivateSliceByTable, key)
           ? this.state.tabletopPrivateSliceByTable[key]
           : null;
-      if (cached?.wrapped_slice_b64) {
-        const encoded = new TextEncoder().encode(String(cached.wrapped_slice_b64));
-        this.state.tabletopPrivateSliceBytes = encoded;
-        if (this._tabletopHost && typeof this._tabletopHost.setPrivateSlice === "function") {
-          try {
-            this._tabletopHost.setPrivateSlice(encoded);
-            this._tabletopHost.render();
-          } catch {
-            // Ignore unloaded/oversized slice.
-          }
-        }
+      if (cached) {
+        // Fail closed: never encode raw wrapped_slice_b64 ciphertext into host.setPrivateSlice().
+        this.state.tabletopSliceStatus = "Encrypted slice awaiting local decryption";
+        void this._decryptAndLoadTabletopSlice(chId, tid, cached);
+      } else {
+        this.state.tabletopSliceStatus = "No private slice received yet for this seat.";
       }
     }
     if (this.state.modal === "tabletop") {
@@ -4040,9 +4236,13 @@ export class CampfireApp {
     if (!chId) return null;
     try {
       const event = rollDice({ count: 1, sides: 20, modifier: 0 });
+      this.state.tabletopError = "";
       return this.applyChannelToyEvent(chId, event, { appendMessage: true });
     } catch (err) {
-      this.setNotice("warning", err?.message || "Failed to roll battlemap dice.");
+      const msg = err?.message || "Failed to roll battlemap dice.";
+      this.state.tabletopError = msg;
+      this.setNotice("warning", msg);
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
       return null;
     }
   }
@@ -4053,27 +4253,46 @@ export class CampfireApp {
     try {
       const tracker = this.getChannelToys(chId).turnTracker;
       const event = buildAdvanceTurnEvent(tracker);
+      this.state.tabletopError = "";
       return this.applyChannelToyEvent(chId, event, { appendMessage: true });
     } catch (err) {
-      this.setNotice("warning", err?.message || "Failed to advance battlemap turn.");
+      const msg = err?.message || "Failed to advance battlemap turn.";
+      this.state.tabletopError = msg;
+      this.setNotice("warning", msg);
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
       return null;
     }
   }
 
   exportTabletopCanvasPng(canvas = this._tabletopCanvas) {
     if (!canvas || typeof canvas.toDataURL !== "function") {
-      return { ok: false, error: "No active canvas to export." };
+      const msg = "No active canvas to export.";
+      this.state.tabletopError = msg;
+      this.state.tabletopNotice = "";
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return { ok: false, error: msg };
     }
-    const dataUrl = canvas.toDataURL("image/png");
-    const filename = `${this.state.tabletopActiveCartridgeId || "pixel_coaster"}.png`;
-    this.state.tabletopLastExportUrl = dataUrl;
-    if (typeof document !== "undefined" && typeof document.createElement === "function") {
-      const link = el("a", { href: dataUrl, download: filename });
-      if (typeof link.click === "function") {
-        link.click();
+    try {
+      const dataUrl = canvas.toDataURL("image/png");
+      const filename = `${this.state.tabletopActiveCartridgeId || "pixel_coaster"}.png`;
+      this.state.tabletopLastExportUrl = dataUrl;
+      this.state.tabletopError = "";
+      this.state.tabletopNotice = `Exported ${filename}`;
+      if (typeof document !== "undefined" && typeof document.createElement === "function") {
+        const link = el("a", { href: dataUrl, download: filename });
+        if (typeof link.click === "function") {
+          link.click();
+        }
       }
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return { ok: true, dataUrl, filename };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.state.tabletopError = msg || "Failed to export PNG.";
+      this.state.tabletopNotice = "";
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return { ok: false, error: this.state.tabletopError };
     }
-    return { ok: true, dataUrl, filename };
   }
 
   _renderTabletopCanvas() {
@@ -4089,7 +4308,7 @@ export class CampfireApp {
   handleTabletopCanvasPointerDown(event) {
     const canvas = this._tabletopCanvas;
     const host = this._tabletopHost;
-    if (!canvas || !host || !host.loaded) return;
+    if (!canvas || !host || !host.loaded) return null;
     const rect = canvas.getBoundingClientRect?.() ?? { left: 0, top: 0, width: canvas.width, height: canvas.height };
     const relX = Number(event?.clientX ?? 0) - rect.left;
     const relY = Number(event?.clientY ?? 0) - rect.top;
@@ -4099,12 +4318,48 @@ export class CampfireApp {
     const y = Math.max(0, Math.min(canvas.height - 1, Math.floor(relY * scaleY)));
     const mySeat = this._getMyTableSeat(this.state.activeChannelId, this.state.tabletopActiveTableId);
     const localSeat = mySeat ?? 0;
-    const tick = host.onInput({ type: "pointer_down", x, y, seat: localSeat });
-    if (tick?.ok) {
-      host.render();
-      this.state.tabletopSfxCount = tick.sfxQueue?.length ?? 0;
-      this._renderTabletopCanvas();
+    let tick;
+    try {
+      tick = host.onInput({ action: "click", type: "click", x, y, seat: localSeat });
+    } catch (err) {
+      this.state.tabletopError = err instanceof Error ? err.message : String(err);
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return null;
     }
+    if (!tick?.ok) {
+      this.state.tabletopError = tick?.message || tick?.error || "Cartridge input failed.";
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return tick ?? null;
+    }
+    this.state.tabletopError = "";
+    this.state.tabletopSfxCount = tick.sfxQueue?.length ?? 0;
+    if (tick.emittedState instanceof Uint8Array) {
+      this.state.tabletopLastEmittedState = tick.emittedState;
+      if (typeof this.onTabletopStateEmitted === "function") {
+        try {
+          this.onTabletopStateEmitted(tick.emittedState, {
+            channelId: this.state.activeChannelId,
+            tableId: this.state.tabletopActiveTableId,
+            cartridgeId: this.state.tabletopActiveCartridgeId,
+          });
+        } catch (err) {
+          this.state.tabletopError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+    try {
+      const renderTick = host.render();
+      if (renderTick && renderTick.ok === false) {
+        this.state.tabletopError = renderTick.message || renderTick.error || "Cartridge render failed.";
+      }
+      this._renderTabletopCanvas();
+    } catch (err) {
+      this.state.tabletopError = err instanceof Error ? err.message : String(err);
+    }
+    if (this.state.tabletopError && this.state.modal === "tabletop") {
+      this.render(RENDER_REGIONS.MODAL);
+    }
+    return tick;
   }
 
   renderTabletopModal(close) {
@@ -4118,6 +4373,11 @@ export class CampfireApp {
     const activeMeta = getCartridgeMeta(activeCartId) ?? FIRST_PARTY_CARTRIDGES[0];
     const rngStatus = session?.rng_status ?? this.state.tabletopRngStatus ?? "idle";
     const maxSeats = session?.max_seats ?? TABLE_MAX_SEATS;
+    const hostLoaded = Boolean(this._tabletopHost?.loaded);
+    const signerVerified1p =
+      this.state.tabletopLoadedReport?.signature?.signer_fp_sha384 ===
+      FIRST_PARTY_CARTRIDGE_SIGNER_FP_SHA384;
+    const seqLabel = session && session.seq >= 0 ? `Seq ${session.seq}` : "Seq —";
     const sliceKey = tableSliceKey(chId, tableId);
     const cachedSlice =
       this.state.tabletopPrivateSliceByTable &&
@@ -4171,12 +4431,21 @@ export class CampfireApp {
       );
     }
 
+    const peekDisabled = isSpectator || !hostLoaded;
+    const isBattlemapActive = activeCartId === "hearth_battlemap";
+    const secretBoxText = this.state.tabletopPrivateSliceBytes
+      ? `Private slice loaded (${this.state.tabletopPrivateSliceBytes.byteLength} B · seat ${cachedSlice?.seat_index ?? mySeat ?? 0}).`
+      : this.state.tabletopSliceStatus ||
+        (cachedSlice
+          ? "Encrypted slice awaiting local decryption"
+          : "No private slice received yet for this seat.");
+
     return [
       el("div", { className: "tabletop-status-bar" }, [
         el("div", { className: "tabletop-badge-group" }, [
           el("span", { className: "badge" }, [`Table: ${tableId}`]),
           session
-            ? el("span", { className: "badge" }, [`Epoch ${session.table_epoch} · Seq ${session.seq}`])
+            ? el("span", { className: "badge" }, [`Epoch ${session.table_epoch} · ${seqLabel}`])
             : el("span", { className: "badge" }, ["No table open"]),
           isSpectator
             ? el("span", { className: "badge tabletop-spectator" }, ["Spectator"])
@@ -4184,6 +4453,9 @@ export class CampfireApp {
           el("span", { className: `badge tabletop-rng tabletop-rng-${rngStatus}` }, [
             formatRngStatusLabel(rngStatus),
           ]),
+          signerVerified1p
+            ? el("span", { className: "badge tabletop-signer-verified" }, ["Signer: Verified 1P"])
+            : null,
         ]),
         el("div", { className: "row-inline" }, [
           openTables.length > 1
@@ -4221,7 +4493,10 @@ export class CampfireApp {
         ]),
       ]),
       this.state.tabletopError
-        ? el("div", { className: "notice warning", role: "alert" }, [this.state.tabletopError])
+        ? el("div", { className: "banner warning", role: "alert" }, [this.state.tabletopError])
+        : null,
+      this.state.tabletopNotice
+        ? el("div", { className: "banner success", role: "status" }, [this.state.tabletopNotice])
         : null,
       el("div", { className: "section-label" }, ["Tavern Table Games (Signed First-Party WASM)"]),
       el(
@@ -4263,28 +4538,34 @@ export class CampfireApp {
                 type: "button",
                 className: this.state.tabletopSecretPeek ? "primary compact-btn" : "ghost compact-btn",
                 "aria-pressed": String(this.state.tabletopSecretPeek),
+                disabled: peekDisabled,
+                title: "Hidden by default to protect against shoulder-surfing and screen shares. Clears decrypted bytes immediately when hidden.",
                 onClick: () => this.toggleTabletopSecretPeek(),
               },
               [this.state.tabletopSecretPeek ? "Hide Secret Hand" : "Secret Hand Peek"],
             ),
-            el(
-              "button",
-              {
-                type: "button",
-                className: "ghost compact-btn",
-                onClick: () => this.bridgeBattlemapRollDice(chId),
-              },
-              ["Roll Dice"],
-            ),
-            el(
-              "button",
-              {
-                type: "button",
-                className: "ghost compact-btn",
-                onClick: () => this.bridgeBattlemapNextTurn(chId),
-              },
-              ["Next Turn"],
-            ),
+            isBattlemapActive
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "ghost compact-btn",
+                    onClick: () => this.bridgeBattlemapRollDice(chId),
+                  },
+                  ["Roll Dice"],
+                )
+              : null,
+            isBattlemapActive
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "ghost compact-btn",
+                    onClick: () => this.bridgeBattlemapNextTurn(chId),
+                  },
+                  ["Next Turn"],
+                )
+              : null,
           ]),
           el("div", { className: "row-inline" }, [
             el(
@@ -4292,6 +4573,7 @@ export class CampfireApp {
               {
                 type: "button",
                 className: "ghost compact-btn",
+                disabled: !hostLoaded,
                 onClick: () => this.exportTabletopCanvasPng(canvas),
               },
               ["Export PNG"],
@@ -4301,9 +4583,7 @@ export class CampfireApp {
         ]),
         this.state.tabletopSecretPeek
           ? el("div", { className: "tabletop-secret-box", role: "region", "aria-label": "Secret Hand" }, [
-              this.state.tabletopPrivateSliceBytes
-                ? `Private slice loaded (${this.state.tabletopPrivateSliceBytes.byteLength} B · seat ${cachedSlice?.seat_index ?? mySeat ?? 0}).`
-                : "No private slice received yet for this seat.",
+              secretBoxText,
             ])
           : null,
       ]),

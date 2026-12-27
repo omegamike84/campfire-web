@@ -407,7 +407,7 @@ test("tablesByChannel uses null-prototype maps, hydrates from room_snapshot, and
   });
 });
 
-test("Secret Hand Peek toggle reveals and strictly clears private slice bytes when toggled off", () => {
+test("Secret Hand Peek is disabled for spectators and never passes raw wrapped_slice_b64 ciphertext to WASM", () => {
   withFakeDom((fakeDoc) => {
     const app = createTestApp(fakeDoc);
     const sliceCalls = [];
@@ -416,42 +416,206 @@ test("Secret Hand Peek toggle reveals and strictly clears private slice bytes wh
       setPrivateSlice(bytes) {
         sliceCalls.push(bytes ? new Uint8Array(bytes) : null);
       },
-      render() {},
+      render() {
+        return { ok: true };
+      },
+      renderToCanvas2d() {},
     };
     app.state.tabletopActiveTableId = DEFAULT_TABLE_ID;
+    app.state.tablesByChannel["ch-fire-1"] = Object.create(null);
+    app.state.tablesByChannel["ch-fire-1"][DEFAULT_TABLE_ID] = normalizeTableSession({
+      table_id: DEFAULT_TABLE_ID,
+      table_epoch: 1,
+      cartridge_id: "deck_52",
+      max_seats: 8,
+      seats: {},
+      open: true,
+    });
 
+    // Spectator: modal button disabled & toggle refuses to enable.
+    app.state.modal = "tabletop";
+    const spectatorModal = app.renderModal();
+    const spectatorPeekBtn = collectNodes(
+      spectatorModal,
+      (n) => n.tagName === "BUTTON" && getAllText(n).includes("Secret Hand Peek"),
+    )[0];
+    assert.ok(spectatorPeekBtn);
+    assert.equal(spectatorPeekBtn.disabled, true);
+    assert.match(spectatorPeekBtn.getAttribute("title") ?? "", /shoulder-surfing|screen share/i);
+    assert.equal(app.toggleTabletopSecretPeek(true), false);
+    assert.equal(app.state.tabletopSecretPeek, false);
+
+    // Join seat 0 and receive an encrypted slice envelope (without local PQ decryption keys loaded).
+    app.state.tablesByChannel["ch-fire-1"][DEFAULT_TABLE_ID] = normalizeTableSession({
+      table_id: DEFAULT_TABLE_ID,
+      table_epoch: 1,
+      cartridge_id: "deck_52",
+      max_seats: 8,
+      seats: { 0: "user-alice" },
+      open: true,
+    });
+    app._e2ee = { deviceId: "dev-alice-1", dkKemPriv: null, dkKemPub: null };
+
+    // Slice addressed to another seat/device MUST be ignored.
     app.handleWsEvent({
       type: "table_private_slice",
       payload: {
         channel_id: "ch-fire-1",
-        table_id: "Table_hearth_01",
+        table_id: DEFAULT_TABLE_ID,
+        table_epoch: 1,
+        seat_index: 2,
+        recipient_device_id: "dev-bob-2",
+        wrapped_slice_b64: "b3RoZXItc2VhdA==",
+      },
+    });
+    assert.equal(Object.keys(app.state.tabletopPrivateSliceByTable).length, 0);
+
+    // Matching seat/device encrypted slice arrives.
+    app.handleWsEvent({
+      type: "table_private_slice",
+      payload: {
+        channel_id: "ch-fire-1",
+        table_id: DEFAULT_TABLE_ID,
         table_epoch: 1,
         seat_index: 0,
+        recipient_device_id: "dev-alice-1",
         wrapped_slice_b64: "c2VjcmV0LWhhbmQ=",
       },
     });
-
-    // Hidden by default while Secret Hand Peek is OFF.
     assert.equal(app.state.tabletopSecretPeek, false);
     assert.equal(app.state.tabletopPrivateSliceBytes, null);
 
-    // Toggle ON -> populates host and state bytes.
-    app.toggleTabletopSecretPeek(true);
-    assert.equal(app.state.tabletopSecretPeek, true);
-    assert.ok(app.state.tabletopPrivateSliceBytes instanceof Uint8Array);
-    const capturedRef = app.state.tabletopPrivateSliceBytes;
-    assert.ok(capturedRef.byteLength > 0);
-    assert.equal(sliceCalls.length, 1);
-    assert.ok(sliceCalls[0] instanceof Uint8Array);
+    // Toggle ON without local PQ keys -> MUST fail closed (NEVER pass ciphertext to host.setPrivateSlice!).
+    assert.equal(app.toggleTabletopSecretPeek(true), true);
+    assert.equal(app.state.tabletopPrivateSliceBytes, null);
+    assert.equal(app.state.tabletopSliceStatus, "Encrypted slice awaiting local decryption");
+    assert.equal(
+      sliceCalls.some((c) => c instanceof Uint8Array && c.byteLength > 0),
+      false,
+      "Raw wrapped_slice_b64 ciphertext MUST NEVER be passed to host.setPrivateSlice()",
+    );
 
-    // Toggle OFF -> zeroes buffer, nulls state, wipes cache map, clears host slice!
+    const peekModalText = getAllText(app.renderModal());
+    assert.equal(peekModalText.includes("Encrypted slice awaiting local decryption"), true);
+
+    // Toggle OFF -> clears cached slice metadata and calls host.setPrivateSlice(null).
     app.toggleTabletopSecretPeek(false);
     assert.equal(app.state.tabletopSecretPeek, false);
     assert.equal(app.state.tabletopPrivateSliceBytes, null);
-    assert.equal(capturedRef.every((b) => b === 0), true, "Expected previous slice buffer zeroed");
     assert.equal(Object.keys(app.state.tabletopPrivateSliceByTable).length, 0);
     assert.equal(sliceCalls[sliceCalls.length - 1], null);
   });
+});
+
+test("normalizeTableSession preserves seq = -1 and modal displays Seq — and tamper/signer badges", () => {
+  const omitted = normalizeTableSession({ table_id: "Table_hearth_01", table_epoch: 1, open: true });
+  assert.equal(omitted.seq, -1);
+
+  const explicitNeg = normalizeTableSession({
+    table_id: "Table_hearth_01",
+    table_epoch: 1,
+    seq: -1,
+    rng_status: "tamper",
+    open: true,
+  });
+  assert.equal(explicitNeg.seq, -1);
+  assert.equal(explicitNeg.rng_status, "tamper");
+
+  withFakeDom((fakeDoc) => {
+    const app = createTestApp(fakeDoc);
+    app.state.tablesByChannel["ch-fire-1"] = Object.create(null);
+    app.state.tablesByChannel["ch-fire-1"]["Table_hearth_01"] = explicitNeg;
+    app.state.tabletopLoadedReport = {
+      signature: { signer_fp_sha384: FIRST_PARTY_CARTRIDGE_SIGNER_FP_SHA384 },
+    };
+    app.state.tabletopError = "Sample tabletop error";
+    app.state.modal = "tabletop";
+    const modal = app.renderModal();
+    const modalText = getAllText(modal);
+    assert.equal(modalText.includes("Seq —"), true);
+    assert.equal(modalText.includes("RNG: Tamper Detected"), true);
+    assert.equal(modalText.includes("Signer: Verified 1P"), true);
+    assert.equal(
+      collectNodes(modal, (n) => n.className === "badge tabletop-rng tabletop-rng-tamper").length,
+      1,
+    );
+    assert.equal(
+      collectNodes(modal, (n) => n.className === "banner warning").length,
+      1,
+      "Expected tabletop error to use defined .banner.warning style",
+    );
+
+    // Export PNG button disabled when no cartridge host is loaded.
+    const exportBtn = collectNodes(
+      modal,
+      (n) => n.tagName === "BUTTON" && getAllText(n).includes("Export PNG"),
+    )[0];
+    assert.ok(exportBtn);
+    assert.equal(exportBtn.disabled, true);
+
+    // Roll Dice / Next Turn hidden when active cartridge is NOT hearth_battlemap.
+    assert.equal(modalText.includes("Roll Dice"), false);
+    assert.equal(modalText.includes("Next Turn"), false);
+  });
+});
+
+test("handleTabletopCanvasPointerDown sends action click and mutates real pixel_coaster cartridge", async () => {
+  const coasterPath = path.join(WEB_ROOT, "public", "cartridges", "pixel_coaster.cfcart");
+  const coasterBytes = await readFile(coasterPath);
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevLs = globalThis.localStorage;
+  const prevGcs = globalThis.getComputedStyle;
+  const { fakeDoc } = createMinimalDomEnv();
+  const store = new Map();
+  globalThis.document = fakeDoc;
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({ matches: false }),
+    location: { protocol: "https:", host: "campfire.example", origin: "https://campfire.example" },
+  };
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.getComputedStyle = () => ({
+    getPropertyValue: (name) => (name.startsWith("--cf-") ? `var(${name})` : ""),
+  });
+  try {
+    const app = createTestApp(fakeDoc);
+    app.state.modal = "tabletop";
+    app.renderModal();
+
+    // Verify mismatched archive_sha384 pin fails closed when trusted signer is NOT overridden
+    const badMetaRes = await app.launchTabletopCartridge("deck_52", {
+      fetchImpl: async () => new Response(coasterBytes, { status: 200 }),
+      verifyOptions: { verifySigFn: async () => true },
+    });
+    assert.equal(badMetaRes, false);
+    assert.match(app.state.tabletopError, /archive SHA-384 pin mismatch/i);
+
+    // Now launch pixel_coaster validly (with test verifySigFn matching real pinned SHA-384!)
+    const launched = await app.launchTabletopCartridge("pixel_coaster", {
+      fetchImpl: async () => new Response(coasterBytes, { status: 200 }),
+      verifyOptions: { verifySigFn: async () => true },
+    });
+    assert.equal(launched, true);
+
+    // Click inside pixel_coaster drawing grid (CANVAS_X=32, CANVAS_Y=28 -> pick (64, 64))
+    const tick = app.handleTabletopCanvasPointerDown({ clientX: 64, clientY: 64 });
+    assert.ok(tick, "Expected tick result from handleTabletopCanvasPointerDown");
+    assert.equal(tick.ok, true);
+    assert.ok(tick.emittedState instanceof Uint8Array);
+    assert.equal(tick.emittedState.byteLength, 2056);
+    assert.equal(app.state.tabletopLastEmittedState.byteLength, 2056);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.localStorage = prevLs;
+    globalThis.getComputedStyle = prevGcs;
+  }
 });
 
 test("Battlemap quick buttons bridge into toy_event and Tabletop OS renders all required controls", () => {

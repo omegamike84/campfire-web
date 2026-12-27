@@ -38,10 +38,12 @@ import {
   hexToBytes,
   instrumentWasmFuel,
   parseCfcartZip,
+  resolveThemePalette,
   validateWasmBinary,
   verifyCfcartBytes,
   verifyRngCommit,
 } from "../src/wasm_cartridge_host.js";
+import { PRESETS, PRESET_ORDER, computeContrast, tokenToCssVar } from "../src/themes.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
@@ -923,5 +925,195 @@ test("src/wasm_cartridge_host.js has zero unsafe DOM sinks and zero hardcoded he
   assert.equal(PALETTE_TOKEN_NAMES.length, 16);
   for (const token of PALETTE_TOKEN_NAMES) {
     assert.ok(token.startsWith("--cf-"), `Expected --cf-* CSS var, got ${token}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Phase 13 Audit Remediation Regression Tests
+// ---------------------------------------------------------------------------
+
+test("instrumentWasmFuel rejects direct access to reserved __cf_fuel global and bulk memory 0xfc ops", () => {
+  // Attempt to overwrite __cf_fuel (global index == originalGlobalCount == 0) via global.set
+  const tamperSetWasm = buildCartridgeWasm({
+    funcs: [
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(256)] },
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(16384)] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 3, locals: [], code: [0x41, ...sleb(100000), 0x24, 0x00] },
+    ],
+  });
+  assert.throws(
+    () => instrumentWasmFuel(tamperSetWasm, DEFAULT_MAX_FUEL),
+    /Forbidden access to reserved fuel global/,
+  );
+
+  // Attempt to read __cf_fuel (global index == originalGlobalCount == 1) with 1 user global present
+  const tamperGetWasm = buildCartridgeWasm({
+    globals: [{ valType: I32, mut: 1, initBytes: [0x41, 0x00] }],
+    funcs: [
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(256)] },
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(16384)] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 3, locals: [], code: [0x23, 0x01, 0x1a] },
+    ],
+  });
+  assert.throws(
+    () => instrumentWasmFuel(tamperGetWasm, DEFAULT_MAX_FUEL),
+    /Forbidden access to reserved fuel global/,
+  );
+
+  // Valid access to user global 0 is still allowed
+  const validGlobalWasm = buildCartridgeWasm({
+    globals: [{ valType: I32, mut: 1, initBytes: [0x41, 0x00] }],
+    funcs: [
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(256)] },
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(16384)] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 3, locals: [], code: [0x41, 0x01, 0x24, 0x00] },
+    ],
+  });
+  assert.ok(instrumentWasmFuel(validGlobalWasm, DEFAULT_MAX_FUEL).byteLength > validGlobalWasm.byteLength);
+
+  // Reject unmetered 0xfc memory.fill (sub-opcode 11)
+  const memFillWasm = buildCartridgeWasm({
+    funcs: [
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(256)] },
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(16384)] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 3, locals: [], code: [0x41, 0x00, 0x41, 0x00, 0x41, 0x10, 0xfc, 0x0b, 0x00] },
+    ],
+  });
+  assert.throws(() => instrumentWasmFuel(memFillWasm, DEFAULT_MAX_FUEL), /Forbidden bulk memory/);
+
+  // Reject unmetered 0xfc memory.copy (sub-opcode 10)
+  const memCopyWasm = buildCartridgeWasm({
+    funcs: [
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(256)] },
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(16384)] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 3, locals: [], code: [0x41, 0x00, 0x41, 0x00, 0x41, 0x10, 0xfc, 0x0a, 0x00, 0x00] },
+    ],
+  });
+  assert.throws(() => instrumentWasmFuel(memCopyWasm, DEFAULT_MAX_FUEL), /Forbidden bulk memory/);
+});
+
+test("host.load() clears prior privateSlice, rngSeed, localSeat and meters cf_io_buf/cf_io_cap", async () => {
+  const simpleWasm = buildCartridgeWasm();
+  const host = new WasmCartridgeHost({ maxFuel: 1000 });
+  assert.equal(host.localSeat, -1);
+
+  await host.load(simpleWasm);
+  const seed = new Uint8Array(48).fill(0xaa);
+  const slice = utf8("PRIOR_SECRET_SLICE");
+  host.setRngSeed(seed);
+  host.setPrivateSlice(slice);
+  host.init(4, 2);
+
+  const prevSliceRef = host.privateSlice;
+  const prevSeedRef = host.rngSeed;
+
+  // Reloading MUST clear & zero prior privateSlice/rngSeed and reset localSeat to -1
+  await host.load(simpleWasm);
+  assert.equal(host.localSeat, -1);
+  assert.equal(host.rngSeed, null);
+  assert.equal(host.privateSlice.byteLength, 0);
+  assert.equal(prevSliceRef.every((b) => b === 0), true, "Expected prior privateSlice buffer zeroed");
+  assert.equal(prevSeedRef.every((b) => b === 0), true, "Expected prior rngSeed buffer zeroed");
+
+  // Infinite loop inside cf_io_buf() must be trapped via _runTick fuel metering
+  const evilIoBufWasm = buildCartridgeWasm({
+    funcs: [
+      { typeIdx: 2, locals: [], code: [0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00] }, // cf_io_buf loops forever
+      { typeIdx: 2, locals: [], code: [0x41, ...sleb(16384)] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 1, locals: [], code: [] },
+      { typeIdx: 3, locals: [], code: [] },
+    ],
+  });
+  await assert.rejects(() => host.load(evilIoBufWasm), /fuel_exhausted/);
+  assert.equal(host.loaded, false);
+});
+
+test("verifyCfcartBytes fails closed on invalid non-function verifySigFn", async () => {
+  const valid = makeSignedCfcart({ method: 8 });
+  for (const badFn of [true, false, "verify", 42, null, {}]) {
+    await assert.rejects(
+      () => verifyCfcartBytes(valid.archive, { verifySigFn: badFn }),
+      /verifySigFn option must be a function/,
+    );
+  }
+});
+
+test("resolveThemePalette achieves WCAG AA contrast across all 7 built-in presets", () => {
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  try {
+    for (const presetId of PRESET_ORDER) {
+      const tokens = PRESETS[presetId];
+      const cssVars = new Map(
+        Object.entries(tokens).map(([k, v]) => [tokenToCssVar(k), v]),
+      );
+      globalThis.getComputedStyle = () => ({
+        getPropertyValue: (name) => cssVars.get(name) ?? "",
+      });
+      const palette = resolveThemePalette({});
+      assert.equal(palette.length, 16);
+
+      const bg = palette[0];
+      const text = palette[3];
+      const danger = palette[7];
+      const highlight = palette[8];
+      const suitRed = palette[9];
+      const suitDark = palette[10];
+      const tokenBlue = palette[11];
+      const tokenViolet = palette[14];
+      const cardFace = palette[15];
+
+      assert.ok(
+        computeContrast(suitDark, cardFace) >= 4.5,
+        `${presetId}: SUIT_DARK(${suitDark}) vs CARD_FACE(${cardFace}) < 4.5:1`,
+      );
+      assert.ok(
+        computeContrast(suitRed, cardFace) >= 4.5,
+        `${presetId}: SUIT_RED(${suitRed}) vs CARD_FACE(${cardFace}) < 4.5:1`,
+      );
+      assert.ok(
+        computeContrast(text, bg) >= 4.5,
+        `${presetId}: TEXT(${text}) vs BG(${bg}) < 4.5:1`,
+      );
+      assert.ok(
+        computeContrast(danger, bg) >= 4.5,
+        `${presetId}: DANGER(${danger}) vs BG(${bg}) < 4.5:1`,
+      );
+      assert.ok(
+        computeContrast(highlight, bg) >= 4.5,
+        `${presetId}: HIGHLIGHT(${highlight}) vs BG(${bg}) < 4.5:1`,
+      );
+      assert.ok(
+        computeContrast(cardFace, tokenBlue) >= 4.5,
+        `${presetId}: CARD_FACE(${cardFace}) vs TOKEN_BLUE(${tokenBlue}) < 4.5:1`,
+      );
+      assert.ok(
+        computeContrast(cardFace, tokenViolet) >= 4.5,
+        `${presetId}: CARD_FACE(${cardFace}) vs TOKEN_VIOLET(${tokenViolet}) < 4.5:1`,
+      );
+      assert.notEqual(
+        tokenBlue.toLowerCase(),
+        palette[5].toLowerCase(),
+        `${presetId}: TOKEN_BLUE must be distinct from ACCENT`,
+      );
+    }
+  } finally {
+    globalThis.getComputedStyle = prevGetComputedStyle;
   }
 });

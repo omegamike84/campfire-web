@@ -136,14 +136,14 @@ export const PALETTE_TOKEN_NAMES = Object.freeze([
   "--cf-accent", // 5: ACCENT
   "--cf-success", // 6: SUCCESS
   "--cf-danger", // 7: DANGER
-  "--cf-mention-bg", // 8: HIGHLIGHT
+  "--cf-warning", // 8: HIGHLIGHT
   "--cf-danger", // 9: SUIT_RED
-  "--cf-code-bg", // 10: SUIT_DARK
+  "--cf-text-primary", // 10: SUIT_DARK
   "--cf-accent", // 11: TOKEN_BLUE
   "--cf-success", // 12: TOKEN_GREEN
   "--cf-warning", // 13: TOKEN_AMBER
   "--cf-accent-hover", // 14: TOKEN_VIOLET
-  "--cf-bg-elevated", // 15: CARD_FACE
+  "--cf-bg-surface", // 15: CARD_FACE
 ]);
 
 const WASM_MAGIC_HEADER = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
@@ -1096,7 +1096,13 @@ export async function verifyCfcartBytes(bytes, opts = {}) {
     manifestSha384,
   );
 
-  const verifyFn = typeof opts.verifySigFn === "function" ? opts.verifySigFn : pqSigVerify;
+  let verifyFn = pqSigVerify;
+  if (opts.verifySigFn !== undefined) {
+    if (typeof opts.verifySigFn !== "function") {
+      throw new CfcartError("verifySigFn option must be a function.", "INVALID_OPTION");
+    }
+    verifyFn = opts.verifySigFn;
+  }
   const sigValid = await verifyFn(payload, sigRaw, signerPub);
   if (!sigValid) {
     throw new CfcartError("Invalid Hybrid Ed25519 + ML-DSA-65 cartridge signature.", "SIGNATURE_BAD");
@@ -1632,7 +1638,7 @@ function skipBlockType(data, pos, end) {
   return skipLeb(data, pos, end, 5);
 }
 
-function instrumentFunctionBody(data, bodyStart, bodyEnd, fuelGuardBytes) {
+function instrumentFunctionBody(data, bodyStart, bodyEnd, fuelGuardBytes, originalGlobalCount) {
   let pos = bodyStart;
   let localGroupCount;
   [localGroupCount, pos] = readU32Leb(data, pos, bodyEnd);
@@ -1674,9 +1680,16 @@ function instrumentFunctionBody(data, bodyStart, bodyEnd, fuelGuardBytes) {
       // call_indirect: typeidx, tableidx
       pos = skipLeb(data, pos, bodyEnd, 5);
       pos = skipLeb(data, pos, bodyEnd, 5);
-    } else if (op >= 0x20 && op <= 0x24) {
-      // local/global get/set/tee
+    } else if (op >= 0x20 && op <= 0x22) {
+      // local.get / local.set / local.tee
       pos = skipLeb(data, pos, bodyEnd, 5);
+    } else if (op === 0x23 || op === 0x24) {
+      // global.get / global.set — block access to reserved __cf_fuel global
+      let gIdx;
+      [gIdx, pos] = readU32Leb(data, pos, bodyEnd);
+      if (gIdx >= originalGlobalCount) {
+        throw new CfcartError("Forbidden access to reserved fuel global", "WASM_INVALID");
+      }
     } else if (op >= 0x28 && op <= 0x3e) {
       // memory loads/stores: align, offset
       pos = skipLeb(data, pos, bodyEnd, 5);
@@ -1702,26 +1715,12 @@ function instrumentFunctionBody(data, bodyStart, bodyEnd, fuelGuardBytes) {
       let sub;
       [sub, pos] = readU32Leb(data, pos, bodyEnd);
       if (sub <= 7) {
-        // trunc_sat: 0 immediates
-      } else if (sub === 8) {
-        // memory.init: dataidx, memidx(0x00)
-        pos = skipLeb(data, pos, bodyEnd, 5);
-        pos += 1;
-      } else if (sub === 9 || (sub >= 15 && sub <= 17)) {
-        pos = skipLeb(data, pos, bodyEnd, 5);
-      } else if (sub === 10) {
-        // memory.copy: memidx, memidx
-        pos += 2;
-      } else if (sub === 11) {
-        // memory.fill: memidx
-        pos += 1;
-      } else if (sub === 12 || sub === 14) {
-        pos = skipLeb(data, pos, bodyEnd, 5);
-        pos = skipLeb(data, pos, bodyEnd, 5);
-      } else if (sub === 13) {
-        pos = skipLeb(data, pos, bodyEnd, 5);
+        // trunc_sat: 0 immediates (allowed)
       } else {
-        throw new CfcartError(`Unsupported 0xfc sub-opcode ${sub}.`, "WASM_UNSUPPORTED_OPCODE");
+        throw new CfcartError(
+          `Forbidden bulk memory / table 0xfc sub-opcode ${sub}.`,
+          "WASM_UNSUPPORTED_OPCODE",
+        );
       }
     } else {
       throw new CfcartError(`Unsupported WASM opcode 0x${op.toString(16)}.`, "WASM_UNSUPPORTED_OPCODE");
@@ -1839,7 +1838,9 @@ export function instrumentWasmFuel(wasmBytes, maxFuel = DEFAULT_MAX_FUEL) {
         if (bodyEnd > codePayload.byteLength) {
           throw new CfcartError("Truncated function body in WASM code section.", "WASM_INVALID");
         }
-        bodyParts.push(instrumentFunctionBody(codePayload, cPos, bodyEnd, fuelGuardBytes));
+        bodyParts.push(
+          instrumentFunctionBody(codePayload, cPos, bodyEnd, fuelGuardBytes, report.globalCount),
+        );
         cPos = bodyEnd;
       }
       if (cPos !== codePayload.byteLength) {
@@ -1865,17 +1866,168 @@ export function instrumentWasmFuel(wasmBytes, maxFuel = DEFAULT_MAX_FUEL) {
 // Palette Helper (strictly CSS custom properties, ZERO hardcoded hex!)
 // ---------------------------------------------------------------------------
 
+function parseCssColorRgb(rawValue) {
+  const s = String(rawValue ?? "").trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) {
+    return [
+      parseInt(s.slice(1, 3), 16),
+      parseInt(s.slice(3, 5), 16),
+      parseInt(s.slice(5, 7), 16),
+    ];
+  }
+  const m = s.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i);
+  if (m) {
+    return [
+      Math.max(0, Math.min(255, Number(m[1]))),
+      Math.max(0, Math.min(255, Number(m[2]))),
+      Math.max(0, Math.min(255, Number(m[3]))),
+    ];
+  }
+  return null;
+}
+
+function rgbToHexString(rgb) {
+  const byte = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
+  return `#${byte(rgb[0])}${byte(rgb[1])}${byte(rgb[2])}`;
+}
+
+function srgbToLinear(c) {
+  const n = c / 255;
+  return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+}
+
+function rgbRelativeLuminance(rgb) {
+  return 0.2126 * srgbToLinear(rgb[0]) + 0.7152 * srgbToLinear(rgb[1]) + 0.0722 * srgbToLinear(rgb[2]);
+}
+
+function rgbContrastRatio(fgRgb, bgRgb) {
+  const l1 = rgbRelativeLuminance(fgRgb);
+  const l2 = rgbRelativeLuminance(bgRgb);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function rgbToHsv(rgb) {
+  const rn = rgb[0] / 255;
+  const gn = rgb[1] / 255;
+  const bn = rgb[2] / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+  let h = 0;
+  if (d !== 0) {
+    if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) / 6;
+    else if (max === gn) h = ((bn - rn) / d + 2) / 6;
+    else h = ((rn - gn) / d + 4) / 6;
+  }
+  return [h, max === 0 ? 0 : d / max, max];
+}
+
+function hsvToRgb(h, s, v) {
+  const h6 = (((h % 1) + 1) % 1) * 6;
+  const i = Math.floor(h6);
+  const f = h6 - i;
+  const p = v * (1 - s);
+  const q = v * (1 - f * s);
+  const t = v * (1 - (1 - f) * s);
+  const table = [
+    [v, t, p],
+    [q, v, p],
+    [p, v, t],
+    [p, q, v],
+    [t, p, v],
+    [v, p, q],
+  ];
+  return table[i].map((c) => Math.round(c * 255));
+}
+
+function darkenRgbForContrast(fgRgb, bgRgb, minRatio = 4.8) {
+  if (rgbContrastRatio(fgRgb, bgRgb) >= minRatio) {
+    return fgRgb;
+  }
+  const [h, s, v] = rgbToHsv(fgRgb);
+  for (let nv = v * 0.92; nv >= 0.06; nv -= 0.02) {
+    const cand = hsvToRgb(h, Math.min(0.92, Math.max(s, 0.72)), nv);
+    if (rgbContrastRatio(cand, bgRgb) >= minRatio) {
+      return cand;
+    }
+  }
+  return fgRgb.map((c) => Math.round(c * 0.35));
+}
+
 export function resolveThemePalette(rootElement = globalThis.document?.documentElement) {
   const computed = rootElement && typeof globalThis.getComputedStyle === "function"
     ? globalThis.getComputedStyle(rootElement)
     : null;
-  return PALETTE_TOKEN_NAMES.map((cssVar) => {
-    if (!computed) {
-      return `var(${cssVar})`;
+  if (!computed) {
+    return PALETTE_TOKEN_NAMES.map((cssVar) => `var(${cssVar})`);
+  }
+
+  const readVar = (name) => {
+    const val = computed.getPropertyValue(name).trim();
+    return val || `var(${name})`;
+  };
+  const palette = PALETTE_TOKEN_NAMES.map(readVar);
+
+  const bgSurfRgb = parseCssColorRgb(readVar("--cf-bg-surface"));
+  const textPriRgb = parseCssColorRgb(readVar("--cf-text-primary"));
+  const codeBgRgb = parseCssColorRgb(readVar("--cf-code-bg"));
+  const dangerRgb = parseCssColorRgb(readVar("--cf-danger"));
+  const accentRgb = parseCssColorRgb(readVar("--cf-accent"));
+  const warningRgb = parseCssColorRgb(readVar("--cf-warning"));
+
+  // Slot 8 (HIGHLIGHT): strictly --cf-warning for legible contrast on dark & light BG(0).
+  palette[8] = readVar("--cf-warning");
+
+  // Slot 15 (CARD_FACE): high-luminance surface derived strictly from --cf-* tokens.
+  let cardFaceRgb = null;
+  if (bgSurfRgb && textPriRgb) {
+    if (rgbRelativeLuminance(bgSurfRgb) >= 0.5) {
+      cardFaceRgb = bgSurfRgb;
+    } else {
+      const [, tpS, tpV] = rgbToHsv(textPriRgb);
+      cardFaceRgb = hsvToRgb(0.1, Math.min(tpS, 0.08), Math.max(tpV, 0.94));
     }
-    const val = computed.getPropertyValue(cssVar).trim();
-    return val || `var(${cssVar})`;
-  });
+    palette[15] = rgbToHexString(cardFaceRgb);
+  }
+
+  // Slot 10 (SUIT_DARK): pick the darker of --cf-code-bg / --cf-text-primary for high contrast on CARD_FACE(15).
+  if (codeBgRgb && textPriRgb) {
+    const suitDarkRgb = rgbRelativeLuminance(codeBgRgb) < rgbRelativeLuminance(textPriRgb)
+      ? codeBgRgb
+      : textPriRgb;
+    palette[10] = rgbToHexString(suitDarkRgb);
+  }
+
+  // Slot 9 (SUIT_RED): keep red hue from --cf-danger darkened to >= 5.0:1 on CARD_FACE(15).
+  if (dangerRgb && cardFaceRgb) {
+    palette[9] = rgbToHexString(darkenRgbForContrast(dangerRgb, cardFaceRgb, 5.0));
+  }
+
+  // Slot 7 (DANGER): red from --cf-danger (high contrast on BG(0) / SURFACE_ALT(1)).
+  if (dangerRgb) {
+    palette[7] = rgbToHexString(dangerRgb);
+  }
+
+  // Slot 11 (TOKEN_BLUE) & Slot 14 (TOKEN_VIOLET): distinct hues rotated from --cf-accent
+  // and darkened so CARD_FACE(15) glyph labels stay >= 4.6:1 legible.
+  if (accentRgb) {
+    const [ah, as] = rgbToHsv(accentRgb);
+    let blueRgb = hsvToRgb((ah + 0.52) % 1, Math.min(0.85, Math.max(as, 0.65)), 0.75);
+    let violetRgb = hsvToRgb((ah + 0.72) % 1, Math.min(0.8, Math.max(as, 0.6)), 0.72);
+    if (cardFaceRgb) {
+      blueRgb = darkenRgbForContrast(blueRgb, cardFaceRgb, 4.6);
+      violetRgb = darkenRgbForContrast(violetRgb, cardFaceRgb, 4.6);
+    }
+    palette[11] = rgbToHexString(blueRgb);
+    palette[14] = rgbToHexString(violetRgb);
+  }
+
+  if (warningRgb) {
+    palette[8] = rgbToHexString(warningRgb);
+    palette[13] = rgbToHexString(warningRgb);
+  }
+
+  return palette;
 }
 
 // ---------------------------------------------------------------------------
@@ -1913,7 +2065,7 @@ export class WasmCartridgeHost {
     this.ioBufCap = 0;
 
     this.seatCount = 1;
-    this.localSeat = 0;
+    this.localSeat = -1;
     this.rngSeed = null;
     this.privateSlice = new Uint8Array(0);
 
@@ -2054,6 +2206,25 @@ export class WasmCartridgeHost {
   }
 
   async load(wasmBytes) {
+    // Zero and clear any prior cartridge state to prevent cross-cartridge leakage.
+    if (this.privateSlice instanceof Uint8Array && this.privateSlice.byteLength > 0) {
+      this.privateSlice.fill(0);
+    }
+    this.privateSlice = new Uint8Array(0);
+    if (this.rngSeed instanceof Uint8Array && this.rngSeed.byteLength > 0) {
+      this.rngSeed.fill(0);
+    }
+    this.rngSeed = null;
+    this.localSeat = -1;
+    this.seatCount = 1;
+    this.drawCommands = [];
+    this.sfxQueue = [];
+    this.emittedState = null;
+    this.ioBufPtr = 0;
+    this.ioBufCap = 0;
+    this.lastError = null;
+    this.loaded = false;
+
     const raw = toUint8Array(wasmBytes, "wasmBytes");
     const report = validateWasmBinary(raw);
     const instrumented = instrumentWasmFuel(raw, this.maxFuel);
@@ -2070,6 +2241,7 @@ export class WasmCartridgeHost {
     this.memory = exports.memory;
     this.fuelGlobal = fuelGlobal;
     this.report = report;
+    this.loaded = true;
 
     const readIoVal = (sym) => {
       const val = exports[sym];
@@ -2077,14 +2249,34 @@ export class WasmCartridgeHost {
       if (val instanceof WebAssembly.Global) return val.value >>> 0;
       return 0;
     };
-    this.ioBufPtr = readIoVal("cf_io_buf");
-    this.ioBufCap = readIoVal("cf_io_cap");
-    this.loaded = true;
+    let bufPtr = 0;
+    let bufCap = 0;
+    const ioTick = this._runTick(() => {
+      bufPtr = readIoVal("cf_io_buf");
+      bufCap = readIoVal("cf_io_cap");
+    });
+    if (!ioTick.ok) {
+      this.loaded = false;
+      this.instance = null;
+      this.exports = null;
+      this.memory = null;
+      this.fuelGlobal = null;
+      this.report = null;
+      throw new CfcartError(
+        `Failed to query cf_io_buf/cf_io_cap: ${ioTick.error}`,
+        "WASM_IO_INIT_FAILED",
+      );
+    }
+    this.ioBufPtr = bufPtr;
+    this.ioBufCap = bufCap;
     this.lastError = null;
     return report;
   }
 
   setRngSeed(bytes) {
+    if (this.rngSeed instanceof Uint8Array && this.rngSeed.byteLength > 0) {
+      this.rngSeed.fill(0);
+    }
     if (bytes === null || bytes === undefined) {
       this.rngSeed = null;
       return;
@@ -2100,6 +2292,9 @@ export class WasmCartridgeHost {
   }
 
   setPrivateSlice(bytes) {
+    if (this.privateSlice instanceof Uint8Array && this.privateSlice.byteLength > 0) {
+      this.privateSlice.fill(0);
+    }
     if (bytes === null || bytes === undefined) {
       this.privateSlice = new Uint8Array(0);
       return;
