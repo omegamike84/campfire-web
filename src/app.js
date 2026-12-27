@@ -47,8 +47,11 @@ import {
   encryptChannelMessage,
   encryptDeviceLabel,
   encryptMessageEdit,
+  normalizeBridgeBadge,
   parseArchivedOrigin,
+  parseBridgedAuthor,
   resolveDisplayedArchivedOrigin,
+  resolveDisplayedBridgedAuthor,
   signDeviceSelfSig,
   TRACE_AUDIO_MAX_DURATION_MS,
   unwrapCekEnvelope,
@@ -731,6 +734,36 @@ export function formatAiMessageBadge(agent) {
   return `[AI · ${kindLabel}: ${provider}]`;
 }
 
+export function normalizeChannelBridges(raw) {
+  return Array.isArray(raw) ? raw.map(normalizeBridgeBadge).filter(Boolean) : [];
+}
+
+export function formatBridgeNetworkLabels(bridges) {
+  const seen = new Set();
+  const labels = [];
+  for (const raw of Array.isArray(bridges) ? bridges : []) {
+    const b = normalizeBridgeBadge(raw);
+    if (!b) continue;
+    const key = b.network_label.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    labels.push(b.network_label);
+  }
+  return labels.join("/");
+}
+
+export function formatBridgeBoundaryBannerText(bridges) {
+  const labels = formatBridgeNetworkLabels(bridges);
+  if (!labels) return "";
+  return `[Bridge Active · ${labels} — leaves PQ E2EE boundary]`;
+}
+
+export function formatBridgeHeaderBadgeText(bridges) {
+  const labels = formatBridgeNetworkLabels(bridges);
+  if (!labels) return "";
+  return `[Bridge · ${labels}]`;
+}
+
 export function formatAiBoundaryTooltip(agent) {
   const norm = normalizeAiAgentBadge(agent);
   if (!norm) return AI_AGENT_BOUNDARY_TOOLTIP;
@@ -763,10 +796,10 @@ function clampText(value, maxLen) {
 }
 
 const DEMO_CHANNELS = [
-  { id: "ch-campfire", name: "hearth", kind: "campfire", hasBots: true, botCount: 1, botNames: ["hearthbot"], unread: 0, epoch: 3 },
-  { id: "ch-general", name: "general", kind: "text", hasBots: false, botCount: 0, botNames: [], unread: 2, epoch: 4 },
-  { id: "ch-video", name: "studio-2d", kind: "video", hasBots: false, botCount: 0, botNames: [], unread: 0, epoch: 2 },
-  { id: "ch-ops", name: "ops-alerts", kind: "text", hasBots: true, botCount: 1, botNames: ["hearthbot"], unread: 1, epoch: 5 },
+  { id: "ch-campfire", name: "hearth", kind: "campfire", hasBots: true, botCount: 1, botNames: ["hearthbot"], active_bridges: [], unread: 0, epoch: 3 },
+  { id: "ch-general", name: "general", kind: "text", hasBots: false, botCount: 0, botNames: [], active_bridges: [], unread: 2, epoch: 4 },
+  { id: "ch-video", name: "studio-2d", kind: "video", hasBots: false, botCount: 0, botNames: [], active_bridges: [], unread: 0, epoch: 2 },
+  { id: "ch-ops", name: "ops-alerts", kind: "text", hasBots: true, botCount: 1, botNames: ["hearthbot"], active_bridges: [], unread: 1, epoch: 5 },
 ];
 
 const DEMO_FRIENDS = [
@@ -2538,6 +2571,10 @@ export class CampfireApp {
         const incomingAi = Array.isArray(chObj.ai_agents)
           ? chObj.ai_agents.map(normalizeAiAgentBadge).filter(Boolean)
           : null;
+        const hasIncomingBridges = Object.prototype.hasOwnProperty.call(chObj, "active_bridges");
+        const incomingBridges = hasIncomingBridges
+          ? normalizeChannelBridges(chObj.active_bridges)
+          : null;
         this.state.channels = this.state.channels.map((c) => {
           if (c.id !== chId) return c;
           const botNames = Array.isArray(chObj.bot_names) ? chObj.bot_names : (c.botNames ?? []);
@@ -2552,6 +2589,8 @@ export class CampfireApp {
             botNames,
             is_archived: isArchived,
             aiAgents: incomingAi !== null ? incomingAi : this._getChannelAiAgents(c),
+            active_bridges:
+              incomingBridges !== null ? incomingBridges : normalizeChannelBridges(c.active_bridges),
           };
         });
         this.render(
@@ -2814,6 +2853,45 @@ export class CampfireApp {
         ? ch.ai_agents
         : [];
     return list.map(normalizeAiAgentBadge).filter(Boolean);
+  }
+
+  _getChannelActiveBridges(ch) {
+    if (!ch) return [];
+    return normalizeChannelBridges(ch.active_bridges);
+  }
+
+  _getKnownCampfireHandles() {
+    const handles = new Set();
+    const fallbackDomain = sanitizePeerDomain(this.state.homeDomain);
+    const addEntry = (entry) => {
+      if (!entry || typeof entry !== "object") return;
+      const direct = typeof entry.handle === "string" ? entry.handle.trim().toLowerCase() : "";
+      if (direct && direct.includes("@")) {
+        handles.add(direct);
+      }
+      const user = entry.peer_handle || entry.username || "";
+      const domain = sanitizePeerDomain(entry.home_domain || entry.peer_domain || fallbackDomain);
+      if (user && domain) {
+        const canonical = formatCanonicalHandle(user, domain);
+        if (canonical && canonical.includes("@")) {
+          handles.add(canonical);
+        }
+      }
+    };
+    addEntry(this.state.user);
+    for (const u of Object.values(this.state.usersById || {})) {
+      addEntry(u);
+    }
+    for (const f of Array.isArray(this.state.friends) ? this.state.friends : []) {
+      addEntry(f);
+    }
+    for (const members of Object.values(this.state.channelMembersByChannel || {})) {
+      if (!Array.isArray(members)) continue;
+      for (const m of members) {
+        addEntry(m);
+      }
+    }
+    return handles;
   }
 
   _resolveAiAgentForMessage(message, ch) {
@@ -3588,6 +3666,10 @@ export class CampfireApp {
     const archivedOrigin = parseArchivedOrigin(res.archived_origin ?? payloadObj.archived_origin);
     if (archivedOrigin) {
       msg.archived_origin = archivedOrigin;
+    }
+    const bridgedAuthor = parseBridgedAuthor(res.bridged_author ?? payloadObj.bridged_author);
+    if (bridgedAuthor) {
+      msg.bridged_author = bridgedAuthor;
     }
     if (payloadObj.embed && typeof payloadObj.embed === "object") {
       msg.embed = payloadObj.embed;
@@ -4695,6 +4777,7 @@ export class CampfireApp {
         botCount: 0,
         botNames: [],
         aiAgents: [],
+        active_bridges: normalizeChannelBridges(c.active_bridges),
         is_archived: c.is_archived === true,
         unread: 0,
         epoch: Number(c.current_key_epoch ?? 1),
@@ -5200,6 +5283,7 @@ export class CampfireApp {
               botCount,
               botNames,
               aiAgents,
+              active_bridges: normalizeChannelBridges(c.active_bridges),
               is_archived: c.is_archived === true,
               unread: Number(c.unread_count || 0),
               epoch: Number(c.current_key_epoch || 1),
@@ -7526,8 +7610,25 @@ export class CampfireApp {
     const archivedSig = archivedOrigin
       ? `${archivedOrigin.source}|${archivedOrigin.original_author}|${archivedOrigin.original_author_name}|${archivedOrigin.original_timestamp}|${archivedOrigin.original_message_id}`
       : "";
+    const activeBridges = this._getChannelActiveBridges(activeChannel);
+    const bridgedAuthor = resolveDisplayedBridgedAuthor(m, activeBridges, {
+      knownCampfireHandles: this._getKnownCampfireHandles(),
+      localHomeDomain: this.state.homeDomain,
+    });
+    const bridgeBotId =
+      typeof m.author_id === "string" ? m.author_id.trim().toLowerCase() : "";
+    const matchedBridge = bridgedAuthor
+      ? activeBridges.find((b) => b.bot_user_id.trim().toLowerCase() === bridgeBotId) ?? null
+      : null;
+    const bridgedSig = bridgedAuthor
+      ? `${bridgedAuthor.external_network}|${bridgedAuthor.external_handle}|${bridgedAuthor.display_name}|${bridgedAuthor.external_message_id}|${matchedBridge?.network_label ?? ""}|${matchedBridge?.display_name ?? ""}|${matchedBridge?.username ?? ""}`
+      : "";
+    const bridgesListSig = activeBridges
+      .map((b) => `${b.bot_user_id}:${b.network}:${b.network_label}`)
+      .join(",");
     return JSON.stringify([
       m.id ?? "",
+      m.author_id ?? "",
       m.edited_at ?? "",
       Boolean(m.deleted),
       Boolean(m.verified),
@@ -7549,6 +7650,8 @@ export class CampfireApp {
       attachmentsSig,
       activeChannel?.is_archived === true,
       archivedSig,
+      bridgesListSig,
+      bridgedSig,
     ]);
   }
 
@@ -7566,6 +7669,61 @@ export class CampfireApp {
     const toyValidation = isToyEvent && m.toyEvent ? validateToyEvent(m.toyEvent) : null;
     const aiAgent = this._resolveAiAgentForMessage(m, activeChannel);
     const archivedOrigin = resolveDisplayedArchivedOrigin(m, activeChannel);
+    const activeBridges = this._getChannelActiveBridges(activeChannel);
+    const bridgedAuthor = resolveDisplayedBridgedAuthor(m, activeBridges, {
+      knownCampfireHandles: this._getKnownCampfireHandles(),
+      localHomeDomain: this.state.homeDomain,
+    });
+    const bridgeBotId =
+      typeof m.author_id === "string" ? m.author_id.trim().toLowerCase() : "";
+    const matchedBridge = bridgedAuthor
+      ? activeBridges.find((b) => b.bot_user_id.trim().toLowerCase() === bridgeBotId) ?? null
+      : null;
+    const bridgedAuthorEl = bridgedAuthor
+      ? (() => {
+          const networkLabel =
+            matchedBridge?.network_label ||
+            bridgedAuthor.external_network.charAt(0).toUpperCase() +
+              bridgedAuthor.external_network.slice(1);
+          const extDisplay = sanitizeRemoteDisplay(bridgedAuthor.display_name, 64);
+          const extHandle = sanitizeRemoteDisplay(bridgedAuthor.external_handle, 128);
+          const bridgeBotName = matchedBridge
+            ? sanitizeRemoteDisplay(
+                matchedBridge.display_name || matchedBridge.username || matchedBridge.bot_user_id,
+                64,
+              )
+            : "";
+          const tooltipParts = [`Bridged from ${networkLabel}`];
+          if (extHandle) {
+            tooltipParts.push(extHandle);
+          }
+          if (bridgeBotName) {
+            tooltipParts.push(`via verified bridge bot ${bridgeBotName}`);
+          }
+          const authorLabel =
+            extHandle && extHandle !== extDisplay
+              ? `${extDisplay} (${extHandle})`
+              : extDisplay;
+          return [
+            el(
+              "span",
+              {
+                className: `badge bridged-author bridged-author-${bridgedAuthor.external_network}`,
+                title: tooltipParts.join(" · "),
+              },
+              [`[Bridged · ${networkLabel}]`],
+            ),
+            el(
+              "span",
+              {
+                className: "bridged-author-name",
+                title: tooltipParts.join(" · "),
+              },
+              [authorLabel],
+            ),
+          ];
+        })()
+      : null;
     const archivedOriginEl = archivedOrigin
       ? (() => {
           const sourceLabel = archivedOrigin.source === "matrix" ? "Matrix" : "Discord";
@@ -7600,6 +7758,7 @@ export class CampfireApp {
         el("div", { className: "message-meta" }, [
           el("span", { className: "message-author" }, [sanitizeRemoteDisplay(m.author, 64)]),
           archivedOriginEl,
+          ...(bridgedAuthorEl ?? []),
           isVisitor
             ? el("span", { className: "badge visitor" }, [
                 formatVisitorBadge(m.homeDomain || m.home_domain || extractHandleDomain(m.handle)),
@@ -8988,6 +9147,11 @@ export class CampfireApp {
     const headerTitle = ch ? `# ${ch.name}` : dm ? (dm.is_group ? dm.peer : `@ ${dm.peer}`) : "Campfire";
     const isAudioOrVideo = ch && (ch.kind === "campfire" || ch.kind === "video");
     const channelAiAgents = this._getChannelAiAgents(ch);
+    const activeBridges = this._getChannelActiveBridges(ch);
+    const bridgeBadgeText = formatBridgeHeaderBadgeText(activeBridges);
+    const bridgeTooltip = activeBridges.length
+      ? `${formatBridgeBoundaryBannerText(activeBridges)} · Bots: ${activeBridges.map((b) => sanitizeRemoteDisplay(b.display_name || b.username, 64)).join(", ")}`
+      : "";
 
     return el("div", { className: "pane-header" }, [
       el("div", { className: "row-inline" }, [
@@ -9004,6 +9168,9 @@ export class CampfireApp {
         ),
         el("span", { className: "pane-title" }, [headerTitle]),
         ch?.is_archived === true ? el("span", { className: "badge archived" }, ["[Archived]"]) : null,
+        bridgeBadgeText
+          ? el("span", { className: "badge bridge", title: bridgeTooltip }, [bridgeBadgeText])
+          : null,
         ...(!this.state.guestMode
           ? channelAiAgents.map((agent) =>
               el(
@@ -9250,6 +9417,7 @@ export class CampfireApp {
     ]);
 
     const headerHost = el("div", { className: "header-host" });
+    const bridgeBannerHost = el("div", { className: "bridge-banner-host" });
     const callBarHost = el("div", { className: "call-bar-host" });
     const messageListEl = el("div", { className: "message-list" });
     const toysHost = el("div", { className: "toys-host" });
@@ -9284,6 +9452,7 @@ export class CampfireApp {
 
     const chatMainEl = el("main", { className: "chat-main" }, [
       headerHost,
+      bridgeBannerHost,
       callBarHost,
       messageListEl,
       toysHost,
@@ -9355,6 +9524,7 @@ export class CampfireApp {
       sidebarScrollEl,
       profileFooterHost,
       headerHost,
+      bridgeBannerHost,
       callBarHost,
       messageListEl,
       toysHost,
@@ -9426,10 +9596,33 @@ export class CampfireApp {
     replaceChildrenSafe(ws.profileFooterHost, [this._buildProfileFooter()]);
   }
 
+  _buildBridgeBoundaryBanner() {
+    const ch = this.state.channels.find((c) => c.id === this.state.activeChannelId);
+    const activeBridges = this._getChannelActiveBridges(ch);
+    const bannerText = formatBridgeBoundaryBannerText(activeBridges);
+    if (!bannerText) return null;
+    const botNames = activeBridges
+      .map((b) => sanitizeRemoteDisplay(b.display_name || b.username, 64))
+      .join(", ");
+    return el(
+      "div",
+      {
+        className: "bridge-boundary-banner",
+        role: "status",
+        title: `Verified bridge bot(s): ${botNames}`,
+      },
+      [el("span", {}, [bannerText])],
+    );
+  }
+
   _patchHeader() {
     const ws = this._shell?.workspace;
     if (!ws) return;
     replaceChildrenSafe(ws.headerHost, [this._buildHeaderContent()]);
+    if (ws.bridgeBannerHost) {
+      const banner = this._buildBridgeBoundaryBanner();
+      replaceChildrenSafe(ws.bridgeBannerHost, banner ? [banner] : []);
+    }
   }
 
   _patchCallBar() {
