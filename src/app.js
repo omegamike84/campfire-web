@@ -39,17 +39,21 @@ import {
 } from "./crypto.js";
 import {
   decryptAndVerifyMessage,
+  decryptTraceBlob,
   deriveMek,
   derivePasswordKeys,
   encryptAndSignSparkNote,
+  encryptAndSignTrace,
   encryptChannelMessage,
   encryptDeviceLabel,
   encryptMessageEdit,
   signDeviceSelfSig,
+  TRACE_AUDIO_MAX_DURATION_MS,
   unwrapCekEnvelope,
   unwrapVault,
   VAULT_AAD_PASSWORD,
   verifyAndDecryptSparkNote,
+  verifyAndDecryptTraceMeta,
   verifyDeviceSelfSig,
   wrapCekEnvelope,
 } from "./e2ee_protocol.js";
@@ -258,6 +262,131 @@ export function normalizeHearthStatus(raw, selfUserId = null) {
     mySparkChannelId: mine?.channel_id ?? null,
     threshold,
   };
+}
+
+export const EMBER_TIER_LABELS = Object.freeze({
+  cold: "Cold",
+  dim: "Dim",
+  ember: "Ember",
+  warm: "Warm",
+  bright: "Bright",
+  blazing: "Blazing",
+});
+
+const EMBER_TIER_SLUG_RE = /^[a-z0-9_-]{1,24}$/;
+const TRACE_SAFE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const TRACE_SAFE_AUDIO_CODECS = new Map([
+  ["opus", "audio/webm;codecs=opus"],
+  ["ogg", "audio/ogg;codecs=opus"],
+  ["webm", "audio/webm"],
+  ["mp3", "audio/mpeg"],
+  ["mpeg", "audio/mpeg"],
+  ["wav", "audio/wav"],
+  ["aac", "audio/aac"],
+  ["mp4", "audio/mp4"],
+  ["audio/ogg", "audio/ogg"],
+  ["audio/webm", "audio/webm"],
+  ["audio/mpeg", "audio/mpeg"],
+  ["audio/wav", "audio/wav"],
+  ["audio/mp4", "audio/mp4"],
+]);
+
+export function normalizeEmberTier(rawTier) {
+  const clean = String(rawTier ?? "").trim().toLowerCase();
+  if (!clean || !EMBER_TIER_SLUG_RE.test(clean)) return "";
+  return clean;
+}
+
+export function formatEmberTierLabel(rawTier) {
+  const tier = normalizeEmberTier(rawTier);
+  if (!tier) return "";
+  if (EMBER_TIER_LABELS[tier]) return EMBER_TIER_LABELS[tier];
+  return tier.charAt(0).toUpperCase() + tier.slice(1);
+}
+
+export function resolveTraceAudioMime(codec) {
+  const key = String(codec ?? "").trim().toLowerCase();
+  return TRACE_SAFE_AUDIO_CODECS.get(key) ?? "audio/webm";
+}
+
+export function normalizeTrace(raw, fallbackChannelId = "") {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id ?? raw.trace_id ?? "").trim().toLowerCase();
+  const channelId = String(raw.channel_id ?? fallbackChannelId ?? "").trim().toLowerCase();
+  if (!id || !channelId) return null;
+  const surfaceId = String(raw.surface_id ?? "default").trim().toLowerCase() || "default";
+  const authorId = String(raw.author_id ?? "").trim().toLowerCase();
+  const traceKind = String(raw.trace_kind ?? raw.kind ?? "pin_note").trim().toLowerCase();
+  const epochRaw = Number(raw.epoch);
+  const epoch = Number.isInteger(epochRaw) && epochRaw >= 1 ? epochRaw : 1;
+  const ttlRaw = Number(raw.ttl_hours);
+  const ttlHours = Number.isFinite(ttlRaw) && ttlRaw > 0 ? Math.round(ttlRaw) : 168;
+  const expBytesRaw = Number(raw.expected_blob_bytes ?? 0);
+  const expectedBlobBytes = Number.isSafeInteger(expBytesRaw) && expBytesRaw >= 0 ? expBytesRaw : 0;
+  return {
+    id,
+    channel_id: channelId,
+    surface_id: surfaceId,
+    trace_kind: traceKind,
+    author_id: authorId,
+    author_username: sanitizeRemoteDisplay(
+      raw.author_username || raw.display_name || raw.username || (authorId ? authorId.slice(0, 8) : "camper"),
+      64,
+    ),
+    sender_device_id: String(raw.sender_device_id ?? ""),
+    epoch,
+    ttl_hours: ttlHours,
+    meta_nonce: String(raw.meta_nonce ?? ""),
+    meta_ciphertext: String(raw.meta_ciphertext ?? ""),
+    sender_sig: String(raw.sender_sig ?? ""),
+    expected_blob_bytes: expectedBlobBytes,
+    has_blob: Boolean(raw.has_blob ?? expectedBlobBytes > 0),
+    created_at: typeof raw.created_at === "string" ? raw.created_at : "",
+    expires_at: typeof raw.expires_at === "string" ? raw.expires_at : "",
+    verified: Boolean(raw.verified),
+    decryptError: typeof raw.decryptError === "string" ? raw.decryptError : "",
+    meta: raw.meta && typeof raw.meta === "object" ? raw.meta : null,
+    mediaBlobUrl: typeof raw.mediaBlobUrl === "string" ? raw.mediaBlobUrl : "",
+    mediaLoading: Boolean(raw.mediaLoading),
+    mediaError: typeof raw.mediaError === "string" ? raw.mediaError : "",
+  };
+}
+
+export async function stripImageExifToBytes(
+  fileOrBlob,
+  { maxDimension = 1600, mime = "image/webp", quality = 0.85 } = {},
+) {
+  if (!fileOrBlob || typeof createImageBitmap !== "function" || typeof document === "undefined") {
+    throw new Error("Canvas image re-encoding is unavailable in this environment (cannot strip EXIF).");
+  }
+  const safeMime = TRACE_SAFE_IMAGE_MIMES.has(mime) && mime !== "image/gif" ? mime : "image/webp";
+  const bitmap = await createImageBitmap(fileOrBlob);
+  try {
+    const srcW = Math.max(1, Number(bitmap.width) || 1);
+    const srcH = Math.max(1, Number(bitmap.height) || 1);
+    const scale = Math.min(1, maxDimension / Math.max(srcW, srcH));
+    const width = Math.max(1, Math.round(srcW * scale));
+    const height = Math.max(1, Math.round(srcH * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("2D canvas context unavailable (cannot strip EXIF).");
+    }
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    const blob = await new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (out) => (out ? resolve(out) : reject(new Error("Canvas image export failed."))),
+        safeMime,
+        quality,
+      );
+    });
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    return { bytes, mime: blob.type || safeMime, width, height };
+  } finally {
+    if (typeof bitmap.close === "function") bitmap.close();
+  }
 }
 
 export async function subscribeWebPushWithVapid({ api, registration, vapidPublicKey = null }) {
@@ -1024,7 +1153,18 @@ export class CampfireApp {
       unifiedPushDraftUrl: "",
       vapidPublicKey: "",
       pushBusy: false,
+      tracesByChannel: {},
+      emberByChannel: {},
+      tracesModalChannelId: "",
+      tracesLoading: false,
+      tracesBusy: false,
+      tracesError: "",
+      traceDraftTitle: "",
+      traceDraftBody: "",
+      traceDraftTtlHours: "168",
+      traceDraftSurfaceId: "default",
     };
+    this._traceObjectUrls = new Set();
     this._campsiteCanvas = null;
     this._lastCampsiteNodes = [];
 
@@ -1184,6 +1324,7 @@ export class CampfireApp {
     this._bumpSessionEpoch();
     this._stopToyTimerTick();
     this._cancelAllP2pTransfers();
+    this._revokeAllTraceObjectUrls();
     this._clearDmCallState();
     clearMarkdownCache();
     this._zeroE2eeState(this._e2ee);
@@ -1480,6 +1621,427 @@ export class CampfireApp {
       RENDER_REGIONS.SIDEBAR |
         RENDER_REGIONS.HEADER |
         (this.state.modal === "spark" ? RENDER_REGIONS.MODAL : 0),
+    );
+    return true;
+  }
+
+  _revokeTraceObjectUrl(url) {
+    if (!url || typeof url !== "string") return;
+    if (this._traceObjectUrls) this._traceObjectUrls.delete(url);
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors.
+      }
+    }
+  }
+
+  _revokeAllTraceObjectUrls() {
+    if (this._traceObjectUrls && this._traceObjectUrls.size > 0) {
+      for (const url of [...this._traceObjectUrls]) {
+        this._revokeTraceObjectUrl(url);
+      }
+      this._traceObjectUrls.clear();
+    }
+    const map = this.state?.tracesByChannel;
+    if (map && typeof map === "object") {
+      for (const chId of Object.keys(map)) {
+        const list = map[chId];
+        if (!Array.isArray(list)) continue;
+        let changed = false;
+        const next = list.map((t) => {
+          if (t && t.mediaBlobUrl) {
+            changed = true;
+            return { ...t, mediaBlobUrl: "" };
+          }
+          return t;
+        });
+        if (changed) map[chId] = next;
+      }
+    }
+  }
+
+  _lookupTraceSenderPub(trace) {
+    if (!trace) return null;
+    if (trace.sender_device_id && this._e2ee?.peerKeysByDeviceId instanceof Map) {
+      const devEntry = this._e2ee.peerKeysByDeviceId.get(trace.sender_device_id);
+      if (devEntry?.ikSigPub instanceof Uint8Array) return devEntry.ikSigPub;
+      const b64 = devEntry?.ik_sig_pub ?? devEntry?.ik_sig_pub_b64 ?? "";
+      if (typeof b64 === "string" && b64) {
+        try {
+          return fromBase64(b64);
+        } catch {
+          // fall through
+        }
+      }
+    }
+    if (
+      this._e2ee?.deviceId &&
+      trace.sender_device_id &&
+      String(this._e2ee.deviceId) === String(trace.sender_device_id) &&
+      this._e2ee?.ikSigPub instanceof Uint8Array
+    ) {
+      return this._e2ee.ikSigPub;
+    }
+    if (
+      this.state.user?.id &&
+      trace.author_id &&
+      String(this.state.user.id).toLowerCase() === String(trace.author_id).toLowerCase() &&
+      this._e2ee?.ikSigPub instanceof Uint8Array
+    ) {
+      return this._e2ee.ikSigPub;
+    }
+    const userEntry = this.state.usersById?.[trace.author_id];
+    const cachedPubB64 = userEntry?.ik_sig_pub ?? userEntry?.ik_sig_pub_b64 ?? null;
+    if (typeof cachedPubB64 === "string" && cachedPubB64) {
+      try {
+        return fromBase64(cachedPubB64);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  async _decryptTraceIfPossible(channelId, trace) {
+    if (!trace) return trace;
+    const chId = String(channelId || trace.channel_id || "").trim().toLowerCase();
+    const cekEntry = this._getCek(chId, trace.epoch) ?? this._getLatestCek(chId);
+    const cek = cekEntry instanceof Uint8Array ? cekEntry : cekEntry?.cek ?? null;
+    if (!(cek instanceof Uint8Array)) {
+      return { ...trace, verified: false, meta: null, decryptError: "missing_cek" };
+    }
+
+    let senderPub = this._lookupTraceSenderPub(trace);
+    if (!senderPub && typeof this.api?.listUserKeys === "function" && trace.author_id) {
+      try {
+        const keys = await this.api.listUserKeys(trace.author_id);
+        const list = Array.isArray(keys) ? keys : Array.isArray(keys?.devices) ? keys.devices : [];
+        const matched =
+          (trace.sender_device_id
+            ? list.find((d) => String(d?.device_id ?? d?.id ?? "") === String(trace.sender_device_id))
+            : null) ?? list.find((d) => typeof (d?.ik_sig_pub ?? d?.ik_sig_pub_b64) === "string");
+        const pubB64 = matched?.ik_sig_pub ?? matched?.ik_sig_pub_b64 ?? "";
+        if (pubB64) senderPub = fromBase64(pubB64);
+      } catch {
+        senderPub = null;
+      }
+    }
+    if (!senderPub) {
+      return { ...trace, verified: false, meta: null, decryptError: "missing_sender_key" };
+    }
+
+    const res = await verifyAndDecryptTraceMeta({
+      trace,
+      channelId: chId,
+      traceId: trace.id,
+      surfaceId: trace.surface_id,
+      authorId: trace.author_id,
+      epoch: trace.epoch,
+      cek,
+      senderIkSigPub: senderPub,
+    });
+    if (res.ok && res.verified) {
+      return { ...trace, verified: true, meta: res.meta, decryptError: "" };
+    }
+    return { ...trace, verified: false, meta: null, decryptError: res.error || "verification_failed" };
+  }
+
+  _getEmberInfo(channelId) {
+    const norm = String(channelId ?? "").trim().toLowerCase();
+    if (!norm) return null;
+    return this.state.emberByChannel?.[norm] ?? null;
+  }
+
+  async refreshChannelTraces(channelId) {
+    if (this._destroyed || this.state.guestMode) return;
+    const normChId = String(channelId ?? this.state.activeChannelId ?? "").trim().toLowerCase();
+    if (!normChId) return;
+    if (this.state.demoMode || typeof this.api?.getChannelTraces !== "function") {
+      if (this.state.modal === "traces") this.render(RENDER_REGIONS.MODAL);
+      return;
+    }
+    if (!this.api?.getAccessToken?.()) return;
+    this.state.tracesLoading = true;
+    this.state.tracesError = "";
+    if (this.state.modal === "traces") this.render(RENDER_REGIONS.MODAL);
+    try {
+      const res = await this.api.getChannelTraces(normChId);
+      if (this._destroyed) return;
+      const tier = normalizeEmberTier(res?.ember_tier);
+      const warmth = Number.isFinite(Number(res?.ember_warmth)) ? Number(res.ember_warmth) : 0;
+      this.state.emberByChannel = {
+        ...this.state.emberByChannel,
+        [normChId]: { ember_warmth: warmth, ember_tier: tier },
+      };
+      const rawTraces = Array.isArray(res?.traces) ? res.traces : [];
+      const normalized = rawTraces.map((t) => normalizeTrace(t, normChId)).filter(Boolean);
+      const decrypted = await Promise.all(
+        normalized.map((t) => this._decryptTraceIfPossible(normChId, t)),
+      );
+      if (this._destroyed) return;
+      const prevList = Array.isArray(this.state.tracesByChannel[normChId])
+        ? this.state.tracesByChannel[normChId]
+        : [];
+      for (const old of prevList) {
+        if (old?.mediaBlobUrl) this._revokeTraceObjectUrl(old.mediaBlobUrl);
+      }
+      this.state.tracesByChannel = {
+        ...this.state.tracesByChannel,
+        [normChId]: decrypted,
+      };
+    } catch (err) {
+      this.state.tracesError = err?.message || "Failed to load hearth traces.";
+    } finally {
+      this.state.tracesLoading = false;
+      this.render(
+        RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          (this.state.modal === "traces" ? RENDER_REGIONS.MODAL : 0),
+      );
+    }
+  }
+
+  openTracesModal(channelId = null) {
+    if (this.state.guestMode) return;
+    const targetChId = String(channelId ?? this.state.activeChannelId ?? this.state.channels[0]?.id ?? "")
+      .trim()
+      .toLowerCase();
+    if (!targetChId) return;
+    this.state.tracesModalChannelId = targetChId;
+    this.state.tracesError = "";
+    this.state.modal = "traces";
+    this.render(RENDER_REGIONS.MODAL);
+    void this.refreshChannelTraces(targetChId);
+  }
+
+  closeTracesModal() {
+    this._revokeAllTraceObjectUrls();
+    this.state.tracesModalChannelId = "";
+    this.state.tracesError = "";
+    if (this.state.modal === "traces") {
+      this.state.modal = null;
+      this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async postTraceNote({ channelId = null, surfaceId = null, title = null, body = null, ttlHours = null } = {}) {
+    if (this.state.guestMode) return false;
+    const chId = String(
+      channelId ?? this.state.tracesModalChannelId ?? this.state.activeChannelId ?? "",
+    )
+      .trim()
+      .toLowerCase();
+    const surf = String(surfaceId ?? this.state.traceDraftSurfaceId ?? "default").trim().toLowerCase() || "default";
+    const cleanTitle = String(title ?? this.state.traceDraftTitle ?? "").trim().slice(0, 120);
+    const cleanBody = String(body ?? this.state.traceDraftBody ?? "").trim().slice(0, 1500);
+    const ttl = Math.min(720, Math.max(1, Number(ttlHours ?? this.state.traceDraftTtlHours ?? 168) || 168));
+    if (!chId) {
+      this.state.tracesError = "Select a channel first.";
+      if (this.state.modal === "traces") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+    if (!cleanTitle && !cleanBody) {
+      this.state.tracesError = "Enter a title or note body.";
+      if (this.state.modal === "traces") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+
+    const ch = this.state.channels.find((c) => String(c.id).toLowerCase() === chId);
+    const epoch = Math.max(1, Number(ch?.epoch ?? 1) || 1);
+    const selfId = String(this.state.user?.id ?? "local-user").trim().toLowerCase();
+    const traceId = generateUuidV4();
+
+    if (this.state.demoMode) {
+      const demoTrace = normalizeTrace(
+        {
+          id: traceId,
+          channel_id: chId,
+          surface_id: surf,
+          trace_kind: "pin_note",
+          author_id: selfId,
+          author_username: this.state.user?.username || "you",
+          epoch,
+          ttl_hours: ttl,
+          expected_blob_bytes: 0,
+          verified: true,
+          meta: { v: 1, kind: "pin_note", title: cleanTitle, body: cleanBody },
+          created_at: new Date().toISOString(),
+        },
+        chId,
+      );
+      const existing = Array.isArray(this.state.tracesByChannel[chId])
+        ? this.state.tracesByChannel[chId]
+        : [];
+      this.state.tracesByChannel = {
+        ...this.state.tracesByChannel,
+        [chId]: [demoTrace, ...existing],
+      };
+      this.state.traceDraftTitle = "";
+      this.state.traceDraftBody = "";
+      this.state.tracesError = "";
+      this.render(RENDER_REGIONS.MODAL);
+      return true;
+    }
+
+    const cekEntry = this._getCek(ch?.id ?? chId, epoch) ?? this._getLatestCek(ch?.id ?? chId);
+    const cek = cekEntry instanceof Uint8Array ? cekEntry : cekEntry?.cek ?? null;
+    if (!(cek instanceof Uint8Array) || !this._e2ee?.ikSigPriv) {
+      this.state.tracesError =
+        "Cannot encrypt trace note: channel CEK or post-quantum signing key is unavailable (fail-closed).";
+      if (this.state.modal === "traces") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+
+    this.state.tracesBusy = true;
+    this.state.tracesError = "";
+    if (this.state.modal === "traces") this.render(RENDER_REGIONS.MODAL);
+    try {
+      const enc = await encryptAndSignTrace({
+        channelId: chId,
+        traceId,
+        surfaceId: surf,
+        authorId: selfId,
+        senderDeviceId: this._e2ee?.deviceId ? String(this._e2ee.deviceId) : "",
+        epoch,
+        ttlHours: ttl,
+        kind: "pin_note",
+        meta: { title: cleanTitle, body: cleanBody },
+        cek,
+        ikSigPriv: this._e2ee.ikSigPriv,
+      });
+      const res = await this.api.createChannelTrace(chId, enc.payload);
+      const created = normalizeTrace(
+        {
+          ...(res && typeof res === "object" ? res : {}),
+          id: res?.id ?? enc.id,
+          channel_id: res?.channel_id ?? chId,
+          surface_id: res?.surface_id ?? surf,
+          trace_kind: "pin_note",
+          author_id: res?.author_id ?? selfId,
+          author_username: this.state.user?.username || "you",
+          epoch: res?.epoch ?? epoch,
+          ttl_hours: res?.ttl_hours ?? ttl,
+          expected_blob_bytes: 0,
+          verified: true,
+          meta: { v: 1, kind: "pin_note", title: cleanTitle, body: cleanBody },
+        },
+        chId,
+      );
+      const prev = Array.isArray(this.state.tracesByChannel[chId])
+        ? this.state.tracesByChannel[chId]
+        : [];
+      const deduped = prev.filter((t) => t.id !== created.id);
+      this.state.tracesByChannel = {
+        ...this.state.tracesByChannel,
+        [chId]: [created, ...deduped],
+      };
+      this.state.traceDraftTitle = "";
+      this.state.traceDraftBody = "";
+      this.setNotice("success", "Encrypted trace note pinned.");
+      return true;
+    } catch (err) {
+      this.state.tracesError = err?.message || "Failed to post encrypted trace note.";
+      return false;
+    } finally {
+      this.state.tracesBusy = false;
+      if (this.state.modal === "traces") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async loadTraceMedia(channelId, trace) {
+    const chId = String(channelId ?? trace?.channel_id ?? "").trim().toLowerCase();
+    const tid = String(trace?.id ?? "").trim().toLowerCase();
+    if (!chId || !tid || !trace?.verified || !trace?.meta) return null;
+    if (trace.trace_kind === "pin_note") return null;
+    if (
+      trace.trace_kind === "audio_postcard" &&
+      (!Number.isInteger(trace.meta.duration_ms) || trace.meta.duration_ms > TRACE_AUDIO_MAX_DURATION_MS)
+    ) {
+      this._updateTraceItem(chId, tid, { mediaError: "Audio postcard exceeds 15s limit.", mediaLoading: false });
+      return null;
+    }
+    this._updateTraceItem(chId, tid, { mediaLoading: true, mediaError: "" });
+    try {
+      const rawBuf = await this.api.downloadTraceBlob(chId, tid);
+      const dec = await decryptTraceBlob({
+        meta: trace.meta,
+        blobCiphertext: rawBuf,
+        channelId: chId,
+        traceId: tid,
+        surfaceId: trace.surface_id,
+        expectedBlobBytes: trace.expected_blob_bytes,
+      });
+      if (!dec.ok || !dec.bytes) {
+        this._updateTraceItem(chId, tid, {
+          mediaLoading: false,
+          mediaError: dec.error || "Media verification failed.",
+        });
+        return null;
+      }
+      const mimeType =
+        trace.trace_kind === "pin_image"
+          ? TRACE_SAFE_IMAGE_MIMES.has(dec.mime)
+            ? dec.mime
+            : "image/png"
+          : resolveTraceAudioMime(dec.codec);
+      if (typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        if (trace.mediaBlobUrl) this._revokeTraceObjectUrl(trace.mediaBlobUrl);
+        const blob = new Blob([dec.bytes], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        this._traceObjectUrls.add(url);
+        this._updateTraceItem(chId, tid, { mediaLoading: false, mediaBlobUrl: url, mediaError: "" });
+        return url;
+      }
+      this._updateTraceItem(chId, tid, { mediaLoading: false, mediaError: "" });
+      return dec.bytes;
+    } catch (err) {
+      this._updateTraceItem(chId, tid, {
+        mediaLoading: false,
+        mediaError: err?.message || "Failed to load encrypted trace media.",
+      });
+      return null;
+    }
+  }
+
+  _updateTraceItem(channelId, traceId, patch) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const tid = String(traceId ?? "").trim().toLowerCase();
+    const list = this.state.tracesByChannel?.[chId];
+    if (!Array.isArray(list)) return;
+    this.state.tracesByChannel = {
+      ...this.state.tracesByChannel,
+      [chId]: list.map((t) => (t.id === tid ? { ...t, ...patch } : t)),
+    };
+    if (this.state.modal === "traces") this.render(RENDER_REGIONS.MODAL);
+  }
+
+  async deleteTrace(channelId, traceId) {
+    if (this.state.guestMode) return false;
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const tid = String(traceId ?? "").trim().toLowerCase();
+    if (!chId || !tid) return false;
+    if (!this.state.demoMode && typeof this.api?.deleteChannelTrace === "function") {
+      try {
+        await this.api.deleteChannelTrace(chId, tid);
+      } catch (err) {
+        this.state.tracesError = err?.message || "Failed to delete trace.";
+        if (this.state.modal === "traces") this.render(RENDER_REGIONS.MODAL);
+        return false;
+      }
+    }
+    const list = Array.isArray(this.state.tracesByChannel?.[chId])
+      ? this.state.tracesByChannel[chId]
+      : [];
+    const target = list.find((t) => t.id === tid);
+    if (target?.mediaBlobUrl) this._revokeTraceObjectUrl(target.mediaBlobUrl);
+    this.state.tracesByChannel = {
+      ...this.state.tracesByChannel,
+      [chId]: list.filter((t) => t.id !== tid),
+    };
+    this.render(
+      RENDER_REGIONS.HEADER | (this.state.modal === "traces" ? RENDER_REGIONS.MODAL : 0),
     );
     return true;
   }
@@ -2163,6 +2725,76 @@ export class CampfireApp {
         }
       }
       this.render(RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.BANNERS);
+    } else if (frame.type === "trace_created") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      const trace = normalizeTrace(payload, chId);
+      if (trace && chId) {
+        const prev = Array.isArray(this.state.tracesByChannel[chId])
+          ? this.state.tracesByChannel[chId]
+          : [];
+        const deduped = prev.filter((t) => t.id !== trace.id);
+        this.state.tracesByChannel = {
+          ...this.state.tracesByChannel,
+          [chId]: [trace, ...deduped],
+        };
+        if (!this.state.demoMode) {
+          void this._decryptTraceIfPossible(chId, trace).then((updated) => {
+            if (this._destroyed) return;
+            const cur = Array.isArray(this.state.tracesByChannel[chId])
+              ? this.state.tracesByChannel[chId]
+              : [];
+            if (!cur.some((t) => t.id === updated.id)) return;
+            this.state.tracesByChannel = {
+              ...this.state.tracesByChannel,
+              [chId]: cur.map((t) => (t.id === updated.id ? updated : t)),
+            };
+            if (this.state.modal === "traces") this.render(RENDER_REGIONS.MODAL);
+          });
+        }
+        this.render(
+          RENDER_REGIONS.HEADER | (this.state.modal === "traces" ? RENDER_REGIONS.MODAL : 0),
+        );
+      }
+    } else if (frame.type === "trace_deleted") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      const traceId = String(payload.trace_id ?? payload.id ?? "").trim().toLowerCase();
+      if (traceId) {
+        const targetChannels = chId ? [chId] : Object.keys(this.state.tracesByChannel || {});
+        let mutated = false;
+        const nextMap = { ...this.state.tracesByChannel };
+        for (const cid of targetChannels) {
+          const list = Array.isArray(nextMap[cid]) ? nextMap[cid] : null;
+          if (!list) continue;
+          const victim = list.find((t) => t.id === traceId);
+          if (!victim) continue;
+          if (victim.mediaBlobUrl) this._revokeTraceObjectUrl(victim.mediaBlobUrl);
+          nextMap[cid] = list.filter((t) => t.id !== traceId);
+          mutated = true;
+        }
+        if (mutated) {
+          this.state.tracesByChannel = nextMap;
+          this.render(
+            RENDER_REGIONS.HEADER | (this.state.modal === "traces" ? RENDER_REGIONS.MODAL : 0),
+          );
+        }
+      }
+    } else if (frame.type === "ember_warmth_updated") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      if (chId) {
+        const tier = normalizeEmberTier(payload.ember_tier);
+        const warmth = Number.isFinite(Number(payload.ember_warmth))
+          ? Number(payload.ember_warmth)
+          : 0;
+        this.state.emberByChannel = {
+          ...this.state.emberByChannel,
+          [chId]: { ember_warmth: warmth, ember_tier: tier },
+        };
+        this.render(
+          RENDER_REGIONS.SIDEBAR |
+            RENDER_REGIONS.HEADER |
+            (this.state.modal === "traces" ? RENDER_REGIONS.MODAL : 0),
+        );
+      }
     }
   }
 
@@ -4732,6 +5364,17 @@ export class CampfireApp {
     this.state.unifiedPushDraftUrl = "";
     this.state.vapidPublicKey = "";
     this.state.pushBusy = false;
+    this._revokeAllTraceObjectUrls();
+    this.state.tracesByChannel = {};
+    this.state.emberByChannel = {};
+    this.state.tracesModalChannelId = "";
+    this.state.tracesLoading = false;
+    this.state.tracesBusy = false;
+    this.state.tracesError = "";
+    this.state.traceDraftTitle = "";
+    this.state.traceDraftBody = "";
+    this.state.traceDraftTtlHours = "168";
+    this.state.traceDraftSurfaceId = "default";
     this.state.view = "auth";
     this.state.modal = null;
     this.state.demoMode = false;
@@ -6431,6 +7074,20 @@ export class CampfireApp {
               !isGuest && litChannelIds.has(String(ch.id).toLowerCase())
                 ? el("span", { className: "badge hearth-lit" }, ["Lit"])
                 : null,
+              (() => {
+                if (isGuest || ch.kind !== "campfire") return null;
+                const ember = this._getEmberInfo(ch.id);
+                const tier = normalizeEmberTier(ember?.ember_tier);
+                if (!tier) return null;
+                return el(
+                  "span",
+                  {
+                    className: `badge ember-warmth ember-${tier}`,
+                    title: `Ember warmth: ${formatEmberTierLabel(tier)}`,
+                  },
+                  [formatEmberTierLabel(tier)],
+                );
+              })(),
               !isGuest && ch.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
               ch.unread > 0 ? el("span", { className: "badge unread" }, [String(ch.unread)]) : null,
             ]),
@@ -7427,11 +8084,17 @@ export class CampfireApp {
         this.state.modal === "group_members" ||
         this.state.modal === "ai_agents" ||
         this.state.modal === "campsite" ||
-        this.state.modal === "spark")
+        this.state.modal === "spark" ||
+        this.state.modal === "traces")
     ) {
       return null;
     }
     const close = () => {
+      if (this.state.modal === "traces") {
+        this._revokeAllTraceObjectUrls();
+        this.state.tracesModalChannelId = "";
+        this.state.tracesError = "";
+      }
       this.state.modal = null;
       this.state.aiMemoryModalAgent = null;
       this.state.themeImportError = "";
@@ -7732,6 +8395,222 @@ export class CampfireApp {
               )
             : null,
           el("button", { type: "button", onClick: close }, ["Cancel"]),
+        ]),
+      ];
+    } else if (this.state.modal === "traces") {
+      cardClass = "modal-card modal-card-wide";
+      const chId = String(this.state.tracesModalChannelId || this.state.activeChannelId || "").trim().toLowerCase();
+      const chObj = this.state.channels.find((c) => String(c.id).toLowerCase() === chId);
+      const ember = this._getEmberInfo(chId);
+      const emberTier = normalizeEmberTier(ember?.ember_tier);
+      title = chObj ? `Hearth Traces · #${chObj.name}` : "Hearth Traces";
+      const traces = Array.isArray(this.state.tracesByChannel?.[chId]) ? this.state.tracesByChannel[chId] : [];
+      const selfId = String(this.state.user?.id ?? "").trim().toLowerCase();
+      const role = String(this.state.user?.role ?? "").toLowerCase();
+      const isModOrAdmin = Boolean(
+        this.state.user?.is_admin ||
+          this.state.user?.is_moderator ||
+          this.state.user?.is_mod ||
+          role === "owner" ||
+          role === "admin" ||
+          role === "mod" ||
+          role === "moderator",
+      );
+      const titleInput = el("input", {
+        type: "text",
+        maxlength: "120",
+        placeholder: "Note title (encrypted)",
+        value: String(this.state.traceDraftTitle || ""),
+        onInput: (e) => {
+          this.state.traceDraftTitle = e.target.value;
+        },
+      });
+      const bodyInput = el("textarea", {
+        rows: "2",
+        maxlength: "1500",
+        placeholder: "Write an encrypted note to pin by the campfire…",
+        value: String(this.state.traceDraftBody || ""),
+        onInput: (e) => {
+          this.state.traceDraftBody = e.target.value;
+        },
+      });
+      const ttlSelect = el(
+        "select",
+        {
+          value: String(this.state.traceDraftTtlHours || "168"),
+          onChange: (e) => {
+            this.state.traceDraftTtlHours = e.target.value;
+          },
+        },
+        [
+          el("option", { value: "24", selected: String(this.state.traceDraftTtlHours) === "24" }, ["24 hours"]),
+          el("option", { value: "72", selected: String(this.state.traceDraftTtlHours) === "72" }, ["3 days"]),
+          el("option", { value: "168", selected: String(this.state.traceDraftTtlHours) === "168" }, ["7 days"]),
+        ],
+      );
+      body = [
+        el("div", { className: "row-inline" }, [
+          emberTier
+            ? el("span", { className: `badge ember-warmth ember-${emberTier}` }, [
+                `Ember: ${formatEmberTierLabel(emberTier)}`,
+              ])
+            : el("span", { className: "badge" }, ["Ember: Quiet"]),
+          el("span", { className: "muted" }, [
+            "Notes, EXIF-stripped image pins, and 15s audio postcards are E2EE & ML-DSA-65 signed.",
+          ]),
+        ]),
+        this.state.tracesError
+          ? el("div", { className: "notice danger trace-error", role: "alert" }, [this.state.tracesError])
+          : null,
+        el("div", { className: "trace-form" }, [
+          el("div", { className: "field" }, [el("label", {}, ["Pin Note Title"]), titleInput]),
+          el("div", { className: "field" }, [el("label", {}, ["Note Body"]), bodyInput]),
+          el("div", { className: "row-inline" }, [
+            ttlSelect,
+            el(
+              "button",
+              {
+                type: "button",
+                className: "primary",
+                disabled: this.state.tracesBusy,
+                onClick: () => {
+                  void this.postTraceNote({
+                    channelId: chId,
+                    title: titleInput.value,
+                    body: bodyInput.value,
+                    ttlHours: Number(ttlSelect.value || 168),
+                  });
+                },
+              },
+              ["Pin Note"],
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                disabled: this.state.tracesLoading,
+                onClick: () => {
+                  void this.refreshChannelTraces(chId);
+                },
+              },
+              ["Refresh"],
+            ),
+          ]),
+        ]),
+        this.state.tracesLoading
+          ? el("div", { className: "muted" }, ["Loading encrypted traces…"])
+          : traces.length
+            ? el(
+                "div",
+                { className: "trace-list" },
+                traces.map((t) => {
+                  const canDelete =
+                    isModOrAdmin || (selfId && t.author_id && t.author_id.toLowerCase() === selfId);
+                  const kindLabel =
+                    t.trace_kind === "pin_image"
+                      ? "Image Pin"
+                      : t.trace_kind === "audio_postcard"
+                        ? "Audio Postcard"
+                        : "Note";
+                  let contentNode;
+                  if (!t.verified || !t.meta) {
+                    contentNode = el("div", { className: "muted" }, [
+                      t.decryptError === "missing_cek" || t.decryptError === "missing_sender_key"
+                        ? "🔒 Locked — channel key or sender key unavailable."
+                        : "⚠ Signature/decryption verification failed (fail-closed).",
+                    ]);
+                  } else if (t.trace_kind === "pin_note") {
+                    contentNode = el("div", { className: "trace-note-body" }, [
+                      t.meta.title ? el("strong", {}, [t.meta.title]) : null,
+                      t.meta.body ? el("div", {}, [t.meta.body]) : null,
+                    ]);
+                  } else if (t.trace_kind === "pin_image") {
+                    contentNode = el("div", { className: "trace-media-wrap" }, [
+                      t.meta.caption ? el("div", {}, [t.meta.caption]) : null,
+                      el("div", { className: "muted" }, [
+                        `${t.meta.width}×${t.meta.height} · EXIF-stripped`,
+                      ]),
+                      t.mediaBlobUrl
+                        ? el("img", {
+                            src: t.mediaBlobUrl,
+                            alt: t.meta.caption || "Encrypted image pin",
+                            className: "trace-media-preview",
+                          })
+                        : el(
+                            "button",
+                            {
+                              type: "button",
+                              className: "compact-btn",
+                              disabled: t.mediaLoading,
+                              onClick: () => {
+                                void this.loadTraceMedia(chId, t);
+                              },
+                            },
+                            [t.mediaLoading ? "Decrypting…" : "Load Image"],
+                          ),
+                      t.mediaError
+                        ? el("div", { className: "trace-error" }, [t.mediaError])
+                        : null,
+                    ]);
+                  } else {
+                    const sec = (Number(t.meta.duration_ms || 0) / 1000).toFixed(1);
+                    contentNode = el("div", { className: "trace-media-wrap" }, [
+                      t.meta.caption ? el("div", {}, [t.meta.caption]) : null,
+                      el("div", { className: "muted" }, [`${sec}s · ${t.meta.codec}`]),
+                      t.mediaBlobUrl
+                        ? el("audio", {
+                            src: t.mediaBlobUrl,
+                            controls: true,
+                            className: "trace-audio-player",
+                          })
+                        : el(
+                            "button",
+                            {
+                              type: "button",
+                              className: "compact-btn",
+                              disabled: t.mediaLoading,
+                              onClick: () => {
+                                void this.loadTraceMedia(chId, t);
+                              },
+                            },
+                            [t.mediaLoading ? "Decrypting…" : "Load Audio"],
+                          ),
+                      t.mediaError
+                        ? el("div", { className: "trace-error" }, [t.mediaError])
+                        : null,
+                    ]);
+                  }
+                  return el("div", { className: "trace-card" }, [
+                    el("div", { className: "trace-card-head" }, [
+                      el("span", { className: "row-inline" }, [
+                        el("span", { className: "badge" }, [kindLabel]),
+                        el("strong", {}, [t.author_username || "camper"]),
+                        t.verified
+                          ? el("span", { className: "badge live" }, ["Verified"])
+                          : el("span", { className: "badge warning" }, ["Unverified"]),
+                      ]),
+                      canDelete
+                        ? el(
+                            "button",
+                            {
+                              type: "button",
+                              className: "compact-btn danger",
+                              onClick: () => {
+                                void this.deleteTrace(chId, t.id);
+                              },
+                            },
+                            ["Delete"],
+                          )
+                        : null,
+                    ]),
+                    contentNode,
+                  ]);
+                }),
+              )
+            : el("div", { className: "muted" }, ["No hearth traces pinned in this channel yet."]),
+        el("div", { className: "row-inline" }, [
+          el("button", { type: "button", onClick: close }, ["Close"]),
         ]),
       ];
     } else if (this.state.modal === "new_group") {
@@ -8082,6 +8961,20 @@ export class CampfireApp {
         !this.state.guestMode && this.state.hearthStatus?.campfireLit
           ? el("span", { className: "badge hearth-lit" }, ["🔥 Campfire Lit"])
           : null,
+        (() => {
+          if (this.state.guestMode || !ch) return null;
+          const ember = this._getEmberInfo(ch.id);
+          const tier = normalizeEmberTier(ember?.ember_tier);
+          if (!tier) return null;
+          return el(
+            "span",
+            {
+              className: `badge ember-warmth ember-${tier}`,
+              title: `Ember warmth: ${formatEmberTierLabel(tier)}`,
+            },
+            [`Ember: ${formatEmberTierLabel(tier)}`],
+          );
+        })(),
         ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
         dm?.is_group
           ? el("span", { className: "badge" }, [`${dm.memberCount || dm.participants?.length || 0} members`])
@@ -8185,6 +9078,18 @@ export class CampfireApp {
           },
           ["Toys"],
         ),
+        !this.state.guestMode && ch
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                title: "View & pin encrypted Hearth Traces",
+                onClick: () => this.openTracesModal(ch.id),
+              },
+              ["Traces"],
+            )
+          : null,
         !this.state.guestMode
           ? this.state.hearthStatus?.mySparkId
             ? el(

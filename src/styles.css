@@ -547,6 +547,97 @@ button.badge.ai-agent:hover:not(:disabled) {
   color: var(--cf-danger);
 }
 
+/* Phase 10 Wave 3: Async Hearth Traces & Living Ember Warmth */
+.badge.ember-warmth {
+  border-color: var(--cf-border);
+  background: var(--cf-bg-elevated);
+  color: var(--cf-text-muted);
+}
+
+.badge.ember-warmth.ember-cold {
+  border-color: var(--cf-border);
+  color: var(--cf-text-muted);
+}
+
+.badge.ember-warmth.ember-dim,
+.badge.ember-warmth.ember-ember {
+  border-color: var(--cf-warning);
+  color: var(--cf-warning);
+}
+
+.badge.ember-warmth.ember-warm,
+.badge.ember-warmth.ember-bright,
+.badge.ember-warmth.ember-blazing {
+  border-color: var(--cf-warning);
+  background: var(--cf-mention-bg);
+  color: var(--cf-accent-hover);
+}
+
+.trace-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.7rem;
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  background: var(--cf-bg-elevated);
+}
+
+.trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.trace-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  background: var(--cf-bg-base);
+}
+
+.trace-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.trace-note-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  word-break: break-word;
+}
+
+.trace-media-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.trace-media-preview {
+  max-width: 100%;
+  max-height: 280px;
+  border-radius: var(--cf-radius-sm);
+  border: 1px solid var(--cf-border);
+  object-fit: contain;
+}
+
+.trace-audio-player {
+  width: 100%;
+}
+
+.trace-error {
+  color: var(--cf-danger);
+}
+
 .portal-item {
   width: 100%;
   text-align: left;

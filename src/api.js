@@ -951,4 +951,45 @@ export class CampfireApiClient {
       method: "DELETE",
     });
   }
+
+  // --- Phase 10 Wave 3: Async Hearth Traces & Living Ember Warmth ---
+  getChannelTraces(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/traces`);
+  }
+
+  createChannelTrace(channelId, payload = {}) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/traces`, {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
+
+  uploadTraceBlob(channelId, traceId, bytes) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/traces/${encodeURIComponent(traceId)}/blob`,
+      {
+        method: "PUT",
+        rawBody: bytes,
+        headers: { "Content-Type": "application/octet-stream" },
+      },
+    );
+  }
+
+  downloadTraceBlob(channelId, traceId) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/traces/${encodeURIComponent(traceId)}/blob`,
+      {
+        responseType: "arrayBuffer",
+      },
+    );
+  }
+
+  deleteChannelTrace(channelId, traceId) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/traces/${encodeURIComponent(traceId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
 }

@@ -45,6 +45,16 @@ export const MSG_EDIT_AAD_PREFIX = "campfire-msg-edit-aad-v1|";
 export const MSG_EDIT_SIG_DOMAIN = "campfire-msg-edit-sig-v1|";
 export const SPARK_NOTE_AAD_PREFIX = "campfire-spark-note-v1|";
 export const SPARK_SIG_DOMAIN = "campfire-spark-sig-v1|";
+export const TRACE_META_AAD_PREFIX = "campfire-trace-meta-v1|";
+export const TRACE_BLOB_AAD_PREFIX = "campfire-trace-blob-v1|";
+export const TRACE_SIG_DOMAIN = "campfire-trace-sig-v1|";
+export const TRACE_META_MIN_BYTES = 16;
+export const TRACE_META_MAX_BYTES = 4096;
+export const TRACE_AUDIO_MAX_DURATION_MS = 15000;
+
+const TRACE_ALLOWED_KINDS = new Set(["pin_note", "pin_image", "audio_postcard"]);
+const TRACE_ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const TRACE_SHA384_HEX_RE = /^[0-9a-f]{96}$/;
 
 const AES_TAG_BYTES = 16;
 const MAX_VAULT_BLOB_BYTES = 256 * 1024;
@@ -576,6 +586,582 @@ export async function verifyAndDecryptSparkNote({
   } finally {
     zeroBytes(kObj);
     if (ptBytes) zeroBytes(ptBytes);
+  }
+}
+
+function constantTimeEqualStr(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  const len = Math.max(sa.length, sb.length);
+  let diff = sa.length ^ sb.length;
+  for (let i = 0; i < len; i += 1) {
+    const ca = i < sa.length ? sa.charCodeAt(i) : 0;
+    const cb = i < sb.length ? sb.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
+}
+
+function toUint8Bytes(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  throw new TypeError("Expected Uint8Array or ArrayBuffer.");
+}
+
+function parsePlainJsonObject(jsonText, label = "payload") {
+  const parsed = JSON.parse(jsonText, (key, value) => {
+    if (FORBIDDEN_VAULT_KEYS.has(key)) {
+      throw new Error(`${label} contains forbidden key "${key}".`);
+    }
+    return value;
+  });
+  const proto = parsed && typeof parsed === "object" ? Object.getPrototypeOf(parsed) : null;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || (proto !== Object.prototype && proto !== null)) {
+    throw new Error(`${label} is not a plain JSON object.`);
+  }
+  return parsed;
+}
+
+export function buildTraceMetaAad(channelId, traceId, surfaceId, authorId, epoch) {
+  const ch = assertNoPipe(String(channelId ?? "").trim().toLowerCase(), "channelId");
+  const tid = assertNoPipe(String(traceId ?? "").trim().toLowerCase(), "traceId");
+  const sid = assertNoPipe(String(surfaceId ?? "").trim().toLowerCase(), "surfaceId");
+  const aid = assertNoPipe(String(authorId ?? "").trim().toLowerCase(), "authorId");
+  const ep = assertValidEpoch(epoch);
+  return utf8Encode(`${TRACE_META_AAD_PREFIX}${ch}|${tid}|${sid}|${aid}|${ep}`);
+}
+
+export function buildTraceBlobAad(channelId, traceId, surfaceId) {
+  const ch = assertNoPipe(String(channelId ?? "").trim().toLowerCase(), "channelId");
+  const tid = assertNoPipe(String(traceId ?? "").trim().toLowerCase(), "traceId");
+  const sid = assertNoPipe(String(surfaceId ?? "").trim().toLowerCase(), "surfaceId");
+  return utf8Encode(`${TRACE_BLOB_AAD_PREFIX}${ch}|${tid}|${sid}`);
+}
+
+function buildTraceSigInput(metaAad, metaNonce, metaCiphertext, expectedBlobBytes) {
+  return concatBytes(
+    utf8Encode(TRACE_SIG_DOMAIN),
+    metaAad,
+    PIPE_BYTE,
+    metaNonce,
+    metaCiphertext,
+    PIPE_BYTE,
+    utf8Encode(String(expectedBlobBytes)),
+  );
+}
+
+function validateTraceMetaPayload(metaObj) {
+  if (!metaObj || typeof metaObj !== "object" || Array.isArray(metaObj)) {
+    return { ok: false, error: "invalid_meta" };
+  }
+  if (metaObj.v !== 1) {
+    return { ok: false, error: "unsupported_trace_version" };
+  }
+  const kind = metaObj.kind;
+  if (!TRACE_ALLOWED_KINDS.has(kind)) {
+    return { ok: false, error: "invalid_trace_kind" };
+  }
+  if (kind === "pin_note") {
+    if (typeof metaObj.title !== "string" || typeof metaObj.body !== "string") {
+      return { ok: false, error: "invalid_pin_note_meta" };
+    }
+    return { ok: true, kind, meta: { v: 1, kind: "pin_note", title: metaObj.title, body: metaObj.body } };
+  }
+  if (typeof metaObj.caption !== "string") {
+    return { ok: false, error: "invalid_caption" };
+  }
+  if (typeof metaObj.fek_b64 !== "string" || !metaObj.fek_b64) {
+    return { ok: false, error: "missing_fek" };
+  }
+  if (typeof metaObj.blob_nonce_b64 !== "string" || !metaObj.blob_nonce_b64) {
+    return { ok: false, error: "missing_blob_nonce" };
+  }
+  if (typeof metaObj.blob_sha384 !== "string" || !TRACE_SHA384_HEX_RE.test(metaObj.blob_sha384)) {
+    return { ok: false, error: "invalid_blob_sha384" };
+  }
+  if (kind === "pin_image") {
+    const mime = String(metaObj.mime ?? "").trim().toLowerCase();
+    if (!TRACE_ALLOWED_IMAGE_MIMES.has(mime)) {
+      return { ok: false, error: "invalid_image_mime" };
+    }
+    const width = Number(metaObj.width);
+    const height = Number(metaObj.height);
+    if (!Number.isInteger(width) || width < 1 || !Number.isInteger(height) || height < 1) {
+      return { ok: false, error: "invalid_image_dimensions" };
+    }
+    return {
+      ok: true,
+      kind,
+      meta: {
+        v: 1,
+        kind: "pin_image",
+        caption: metaObj.caption,
+        fek_b64: metaObj.fek_b64,
+        blob_nonce_b64: metaObj.blob_nonce_b64,
+        blob_sha384: metaObj.blob_sha384,
+        mime,
+        width,
+        height,
+      },
+    };
+  }
+  // audio_postcard
+  if (typeof metaObj.codec !== "string" || !metaObj.codec.trim()) {
+    return { ok: false, error: "invalid_audio_codec" };
+  }
+  const durationMs = Number(metaObj.duration_ms);
+  if (!Number.isInteger(durationMs) || durationMs < 1 || durationMs > TRACE_AUDIO_MAX_DURATION_MS) {
+    return { ok: false, error: "audio_duration_exceeded" };
+  }
+  const sampleRate = Number(metaObj.sample_rate);
+  if (!Number.isInteger(sampleRate) || sampleRate < 1) {
+    return { ok: false, error: "invalid_sample_rate" };
+  }
+  return {
+    ok: true,
+    kind,
+    meta: {
+      v: 1,
+      kind: "audio_postcard",
+      caption: metaObj.caption,
+      fek_b64: metaObj.fek_b64,
+      blob_nonce_b64: metaObj.blob_nonce_b64,
+      blob_sha384: metaObj.blob_sha384,
+      codec: metaObj.codec.trim(),
+      duration_ms: durationMs,
+      sample_rate: sampleRate,
+    },
+  };
+}
+
+export async function encryptAndSignTrace({
+  channelId,
+  traceId,
+  surfaceId = "default",
+  authorId,
+  senderDeviceId = "",
+  epoch,
+  ttlHours = 168,
+  kind = null,
+  meta = {},
+  mediaBytes = null,
+  cek,
+  ikSigPriv,
+  metaNonce = null,
+  blobNonce = null,
+  fek = null,
+}) {
+  if (!(cek instanceof Uint8Array) || cek.byteLength !== AES_KEY_BYTES) {
+    throw new RangeError(`CEK must be exactly ${AES_KEY_BYTES} bytes.`);
+  }
+  if (!(ikSigPriv instanceof Uint8Array) || ikSigPriv.byteLength === 0) {
+    throw new TypeError("ikSigPriv must be a non-empty Uint8Array.");
+  }
+  const normChannelId = assertNoPipe(String(channelId ?? "").trim().toLowerCase(), "channelId");
+  const normTraceId = assertNoPipe(String(traceId ?? "").trim().toLowerCase(), "traceId");
+  const normSurfaceId = assertNoPipe(String(surfaceId ?? "").trim().toLowerCase(), "surfaceId");
+  const normAuthorId = assertNoPipe(String(authorId ?? "").trim().toLowerCase(), "authorId");
+  assertValidEpoch(epoch);
+
+  const traceKind = String(kind ?? meta?.kind ?? "").trim();
+  if (!TRACE_ALLOWED_KINDS.has(traceKind)) {
+    throw new RangeError(`Unsupported trace kind: ${traceKind}`);
+  }
+
+  const usedMetaNonce = metaNonce ?? getRandomBytes(AES_IV_BYTES);
+  if (!(usedMetaNonce instanceof Uint8Array) || usedMetaNonce.byteLength !== AES_IV_BYTES) {
+    throw new RangeError(`metaNonce must be exactly ${AES_IV_BYTES} bytes.`);
+  }
+
+  let metaObj;
+  let blobCiphertext = null;
+  let blobSha384 = null;
+  let expectedBlobBytes = 0;
+
+  if (traceKind === "pin_note") {
+    if (mediaBytes !== null && mediaBytes !== undefined && toUint8Bytes(mediaBytes).byteLength > 0) {
+      throw new Error("pin_note traces must not include media bytes.");
+    }
+    if (typeof meta?.title !== "string" || typeof meta?.body !== "string") {
+      throw new TypeError("pin_note requires string title and body.");
+    }
+    metaObj = {
+      v: 1,
+      kind: "pin_note",
+      title: meta.title,
+      body: meta.body,
+    };
+  } else {
+    if (mediaBytes === null || mediaBytes === undefined) {
+      throw new TypeError(`${traceKind} requires mediaBytes.`);
+    }
+    const rawMedia = toUint8Bytes(mediaBytes);
+    if (rawMedia.byteLength === 0) {
+      throw new RangeError(`${traceKind} mediaBytes must not be empty.`);
+    }
+
+    let usedFek;
+    let ownsFek = false;
+    if (fek !== null && fek !== undefined) {
+      if (!(fek instanceof Uint8Array) || fek.byteLength !== AES_KEY_BYTES) {
+        throw new RangeError(`FEK must be exactly ${AES_KEY_BYTES} bytes.`);
+      }
+      usedFek = fek;
+    } else {
+      usedFek = getRandomBytes(AES_KEY_BYTES);
+      ownsFek = true;
+    }
+
+    const usedBlobNonce = blobNonce ?? getRandomBytes(AES_IV_BYTES);
+    if (!(usedBlobNonce instanceof Uint8Array) || usedBlobNonce.byteLength !== AES_IV_BYTES) {
+      if (ownsFek) zeroBytes(usedFek);
+      throw new RangeError(`blobNonce must be exactly ${AES_IV_BYTES} bytes.`);
+    }
+
+    try {
+      const blobAad = buildTraceBlobAad(normChannelId, normTraceId, normSurfaceId);
+      const encBlob = await aesGcmEncrypt(usedFek, rawMedia, blobAad, usedBlobNonce);
+      blobCiphertext = encBlob.ciphertext;
+      blobSha384 = await sha384Hex(blobCiphertext);
+      expectedBlobBytes = blobCiphertext.byteLength;
+
+      if (traceKind === "pin_image") {
+        const mime = String(meta?.mime ?? "image/png").trim().toLowerCase();
+        if (!TRACE_ALLOWED_IMAGE_MIMES.has(mime)) {
+          throw new RangeError(`Unsupported trace image mime: ${mime}`);
+        }
+        const width = Number(meta?.width);
+        const height = Number(meta?.height);
+        if (!Number.isInteger(width) || width < 1 || !Number.isInteger(height) || height < 1) {
+          throw new RangeError("pin_image requires positive integer width and height.");
+        }
+        metaObj = {
+          v: 1,
+          kind: "pin_image",
+          caption: String(meta?.caption ?? ""),
+          fek_b64: toBase64(usedFek),
+          blob_nonce_b64: toBase64(usedBlobNonce),
+          blob_sha384: blobSha384,
+          mime,
+          width,
+          height,
+        };
+      } else {
+        const durationMs = Number(meta?.duration_ms);
+        if (!Number.isInteger(durationMs) || durationMs < 1 || durationMs > TRACE_AUDIO_MAX_DURATION_MS) {
+          throw new RangeError(`audio_postcard duration_ms must be between 1 and ${TRACE_AUDIO_MAX_DURATION_MS}.`);
+        }
+        const sampleRate = Number(meta?.sample_rate ?? 48000);
+        if (!Number.isInteger(sampleRate) || sampleRate < 1) {
+          throw new RangeError("audio_postcard sample_rate must be a positive integer.");
+        }
+        const codec = String(meta?.codec ?? "opus").trim();
+        if (!codec) {
+          throw new RangeError("audio_postcard codec must not be empty.");
+        }
+        metaObj = {
+          v: 1,
+          kind: "audio_postcard",
+          caption: String(meta?.caption ?? ""),
+          fek_b64: toBase64(usedFek),
+          blob_nonce_b64: toBase64(usedBlobNonce),
+          blob_sha384: blobSha384,
+          codec,
+          duration_ms: durationMs,
+          sample_rate: sampleRate,
+        };
+      }
+    } finally {
+      if (ownsFek) zeroBytes(usedFek);
+    }
+  }
+
+  const metaAad = buildTraceMetaAad(normChannelId, normTraceId, normSurfaceId, normAuthorId, epoch);
+  const metaKey = await deriveObjectKey(cek, usedMetaNonce, normTraceId);
+  const metaPt = utf8Encode(JSON.stringify(metaObj));
+  try {
+    const { ciphertext: metaCiphertext } = await aesGcmEncrypt(metaKey, metaPt, metaAad, usedMetaNonce);
+    if (metaCiphertext.byteLength < TRACE_META_MIN_BYTES || metaCiphertext.byteLength > TRACE_META_MAX_BYTES) {
+      throw new RangeError(
+        `Encrypted trace metadata must be between ${TRACE_META_MIN_BYTES} and ${TRACE_META_MAX_BYTES} bytes.`,
+      );
+    }
+    const sigInput = buildTraceSigInput(metaAad, usedMetaNonce, metaCiphertext, expectedBlobBytes);
+    const senderSig = await pqSigSign(sigInput, ikSigPriv);
+    const payload = {
+      id: normTraceId,
+      surface_id: normSurfaceId,
+      trace_kind: traceKind,
+      epoch,
+      sender_device_id: senderDeviceId ? String(senderDeviceId) : "",
+      ttl_hours: ttlHours,
+      meta_nonce: toBase64(usedMetaNonce),
+      meta_ciphertext: toBase64(metaCiphertext),
+      sender_sig: toBase64(senderSig),
+      expected_blob_bytes: expectedBlobBytes,
+    };
+    return {
+      ...payload,
+      payload,
+      blob_ciphertext: blobCiphertext,
+      blob_sha384: blobSha384,
+    };
+  } finally {
+    zeroBytes(metaKey);
+    zeroBytes(metaPt);
+  }
+}
+
+export async function verifyAndDecryptTraceMeta({
+  trace,
+  channelId = null,
+  traceId = null,
+  surfaceId = null,
+  authorId = null,
+  epoch = null,
+  cek,
+  senderIkSigPub,
+}) {
+  if (!trace || typeof trace !== "object") {
+    return { ok: false, verified: false, meta: null, error: "invalid_trace" };
+  }
+  if (!(cek instanceof Uint8Array) || cek.byteLength !== AES_KEY_BYTES) {
+    return { ok: false, verified: false, meta: null, error: "missing_cek" };
+  }
+  if (!(senderIkSigPub instanceof Uint8Array) || senderIkSigPub.byteLength === 0) {
+    return { ok: false, verified: false, meta: null, error: "missing_sender_key" };
+  }
+
+  const rawCh = trace.channel_id ?? channelId;
+  const rawTid = trace.id ?? trace.trace_id ?? traceId;
+  const rawSid = trace.surface_id ?? surfaceId;
+  const rawAid = trace.author_id ?? authorId;
+  const rawEp = trace.epoch ?? epoch;
+
+  const expCh = channelId !== null && channelId !== undefined ? String(channelId).trim().toLowerCase() : null;
+  const expTid = traceId !== null && traceId !== undefined ? String(traceId).trim().toLowerCase() : null;
+  const expSid = surfaceId !== null && surfaceId !== undefined ? String(surfaceId).trim().toLowerCase() : null;
+  const expAid = authorId !== null && authorId !== undefined ? String(authorId).trim().toLowerCase() : null;
+
+  let normCh;
+  let normTid;
+  let normSid;
+  let normAid;
+  let normEp;
+  let metaNonce;
+  let metaCiphertext;
+  let senderSig;
+  let expectedBlobBytes;
+  let metaAad;
+
+  try {
+    normCh = assertNoPipe(String(rawCh ?? "").trim().toLowerCase(), "channelId");
+    normTid = assertNoPipe(String(rawTid ?? "").trim().toLowerCase(), "traceId");
+    normSid = assertNoPipe(String(rawSid ?? "").trim().toLowerCase(), "surfaceId");
+    normAid = assertNoPipe(String(rawAid ?? "").trim().toLowerCase(), "authorId");
+    normEp = Number(rawEp);
+    assertValidEpoch(normEp);
+
+    if (expCh !== null && expCh !== normCh) {
+      return { ok: false, verified: false, meta: null, error: "channel_id_mismatch" };
+    }
+    if (expTid !== null && expTid !== normTid) {
+      return { ok: false, verified: false, meta: null, error: "trace_id_mismatch" };
+    }
+    if (expSid !== null && expSid !== normSid) {
+      return { ok: false, verified: false, meta: null, error: "surface_id_mismatch" };
+    }
+    if (expAid !== null && expAid !== normAid) {
+      return { ok: false, verified: false, meta: null, error: "author_id_mismatch" };
+    }
+    if (epoch !== null && epoch !== undefined && Number(epoch) !== normEp) {
+      return { ok: false, verified: false, meta: null, error: "epoch_mismatch" };
+    }
+
+    expectedBlobBytes = Number(trace.expected_blob_bytes ?? 0);
+    if (!Number.isSafeInteger(expectedBlobBytes) || expectedBlobBytes < 0) {
+      return { ok: false, verified: false, meta: null, error: "invalid_expected_blob_bytes" };
+    }
+
+    metaNonce = fromBase64(trace.meta_nonce ?? "");
+    metaCiphertext = fromBase64(trace.meta_ciphertext ?? "");
+    senderSig = fromBase64(trace.sender_sig ?? "");
+
+    if (metaNonce.byteLength !== AES_IV_BYTES) {
+      return { ok: false, verified: false, meta: null, error: "invalid_meta_nonce" };
+    }
+    if (
+      metaCiphertext.byteLength < TRACE_META_MIN_BYTES ||
+      metaCiphertext.byteLength > TRACE_META_MAX_BYTES
+    ) {
+      return { ok: false, verified: false, meta: null, error: "invalid_meta_ciphertext_length" };
+    }
+    if (senderSig.byteLength === 0) {
+      return { ok: false, verified: false, meta: null, error: "missing_signature" };
+    }
+
+    metaAad = buildTraceMetaAad(normCh, normTid, normSid, normAid, normEp);
+  } catch (err) {
+    return {
+      ok: false,
+      verified: false,
+      meta: null,
+      error: err instanceof Error ? err.message : "malformed_trace",
+    };
+  }
+
+  // Fail-closed: verify hybrid signature BEFORE deriving meta key or decrypting.
+  const sigInput = buildTraceSigInput(metaAad, metaNonce, metaCiphertext, expectedBlobBytes);
+  let verified = false;
+  try {
+    verified = await pqSigVerify(sigInput, senderSig, senderIkSigPub);
+  } catch {
+    verified = false;
+  }
+  if (!verified) {
+    return { ok: false, verified: false, meta: null, error: "invalid_signature" };
+  }
+
+  const metaKey = await deriveObjectKey(cek, metaNonce, normTid);
+  let ptBytes = null;
+  try {
+    ptBytes = await aesGcmDecrypt(metaKey, metaNonce, metaCiphertext, metaAad);
+    const parsed = parsePlainJsonObject(utf8Decode(ptBytes), "Trace metadata");
+    const validated = validateTraceMetaPayload(parsed);
+    if (!validated.ok) {
+      return {
+        ok: false,
+        verified: false,
+        sigVerified: true,
+        meta: null,
+        error: validated.error,
+      };
+    }
+    if (trace.trace_kind && String(trace.trace_kind).trim() !== validated.kind) {
+      return {
+        ok: false,
+        verified: false,
+        sigVerified: true,
+        meta: null,
+        error: "trace_kind_mismatch",
+      };
+    }
+    if (validated.kind === "pin_note" && expectedBlobBytes !== 0) {
+      return {
+        ok: false,
+        verified: false,
+        sigVerified: true,
+        meta: null,
+        error: "unexpected_blob_for_note",
+      };
+    }
+    if (validated.kind !== "pin_note" && expectedBlobBytes < AES_TAG_BYTES) {
+      return {
+        ok: false,
+        verified: false,
+        sigVerified: true,
+        meta: null,
+        error: "missing_expected_blob_bytes",
+      };
+    }
+    return {
+      ok: true,
+      verified: true,
+      meta: validated.meta,
+      traceKind: validated.kind,
+      expectedBlobBytes,
+      channelId: normCh,
+      traceId: normTid,
+      surfaceId: normSid,
+      authorId: normAid,
+      epoch: normEp,
+    };
+  } catch {
+    return {
+      ok: false,
+      verified: false,
+      sigVerified: true,
+      meta: null,
+      error: "decryption_failed",
+    };
+  } finally {
+    zeroBytes(metaKey);
+    if (ptBytes) zeroBytes(ptBytes);
+  }
+}
+
+export async function decryptTraceBlob({
+  meta,
+  blobCiphertext,
+  channelId,
+  traceId,
+  surfaceId,
+  expectedBlobBytes = null,
+}) {
+  const validated = validateTraceMetaPayload(meta);
+  if (!validated.ok) {
+    return { ok: false, bytes: null, error: validated.error };
+  }
+  if (validated.kind === "pin_note") {
+    return { ok: false, bytes: null, error: "note_has_no_blob" };
+  }
+  const cleanMeta = validated.meta;
+  let bytes;
+  try {
+    bytes = toUint8Bytes(blobCiphertext);
+  } catch {
+    return { ok: false, bytes: null, error: "invalid_blob_bytes" };
+  }
+  if (bytes.byteLength < AES_TAG_BYTES) {
+    return { ok: false, bytes: null, error: "blob_too_short" };
+  }
+  if (expectedBlobBytes !== null && expectedBlobBytes !== undefined) {
+    const exp = Number(expectedBlobBytes);
+    if (!Number.isSafeInteger(exp) || bytes.byteLength !== exp) {
+      return { ok: false, bytes: null, error: "blob_size_mismatch" };
+    }
+  }
+
+  // Verify SHA-384 digest over encrypted blob BEFORE decrypting or returning media bytes.
+  let actualSha;
+  try {
+    actualSha = await sha384Hex(bytes);
+  } catch {
+    return { ok: false, bytes: null, error: "sha384_failed" };
+  }
+  if (!constantTimeEqualStr(actualSha, cleanMeta.blob_sha384)) {
+    return { ok: false, bytes: null, error: "blob_sha384_mismatch" };
+  }
+
+  let fek = null;
+  let blobNonce = null;
+  let blobAad = null;
+  try {
+    fek = fromBase64(cleanMeta.fek_b64);
+    blobNonce = fromBase64(cleanMeta.blob_nonce_b64);
+    if (fek.byteLength !== AES_KEY_BYTES) {
+      return { ok: false, bytes: null, error: "invalid_fek_length" };
+    }
+    if (blobNonce.byteLength !== AES_IV_BYTES) {
+      return { ok: false, bytes: null, error: "invalid_blob_nonce_length" };
+    }
+    blobAad = buildTraceBlobAad(channelId, traceId, surfaceId);
+    const ptBytes = await aesGcmDecrypt(fek, blobNonce, bytes, blobAad);
+    return {
+      ok: true,
+      bytes: ptBytes,
+      sha384: actualSha,
+      mime: cleanMeta.kind === "pin_image" ? cleanMeta.mime : null,
+      codec: cleanMeta.kind === "audio_postcard" ? cleanMeta.codec : null,
+      duration_ms: cleanMeta.kind === "audio_postcard" ? cleanMeta.duration_ms : null,
+    };
+  } catch {
+    return { ok: false, bytes: null, error: "blob_decryption_failed" };
+  } finally {
+    if (fek) zeroBytes(fek);
   }
 }
 

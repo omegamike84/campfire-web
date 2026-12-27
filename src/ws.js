@@ -36,6 +36,12 @@ export const PHASE98_WS_EVENTS = Object.freeze([
   "dm_p2p_signal",
 ]);
 
+export const PHASE10_WAVE3_WS_EVENTS = Object.freeze([
+  "trace_created",
+  "trace_deleted",
+  "ember_warmth_updated",
+]);
+
 export const KNOWN_WS_EVENTS = Object.freeze(
   new Set([
     "auth_ok",
@@ -55,6 +61,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     ...PHASE7_WS_EVENTS,
     ...PHASE8_WS_EVENTS,
     ...PHASE98_WS_EVENTS,
+    ...PHASE10_WAVE3_WS_EVENTS,
   ]),
 );
 
