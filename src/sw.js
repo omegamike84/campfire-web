@@ -6,7 +6,7 @@
  * and cross-origin requests. Never caches API responses or E2EE blobs.
  */
 
-const CACHE_NAME = "campfire-shell-v0.7.0";
+const CACHE_NAME = "campfire-shell-v0.9.0";
 export const APP_SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -16,12 +16,20 @@ export const APP_SHELL_ASSETS = [
   "/src/app.js",
   "/src/themes.js",
   "/src/crypto.js",
+  "/src/pq_wasm_loader.js",
+  "/src/pq_worker.js",
+  "/src/e2ee_protocol.js",
+  "/assets/campfire_pq.wasm",
   "/src/cache.js",
   "/src/sanitize.js",
+  "/src/virtual_list.js",
   "/src/api.js",
   "/src/ws.js",
   "/src/livekit_adapter.js",
+  "/src/p2p_file_transfer.js",
   "/src/avatar_crop.js",
+  "/src/toys.js",
+  "/src/campsite.js",
 ];
 
 const APP_SHELL_SET = new Set(APP_SHELL_ASSETS);
@@ -35,6 +43,7 @@ export function isAppShellAsset(urlOrPath, sameOrigin = "https://localhost") {
     return false;
   }
   if (parsed.origin !== new URL(sameOrigin).origin) return false;
+  if (parsed.search !== "") return false;
   return APP_SHELL_SET.has(parsed.pathname);
 }
 

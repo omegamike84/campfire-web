@@ -1,24 +1,117 @@
 /**
- * Same-origin REST client matching Campfire server protocol v0.7.
+ * Same-origin REST client matching Campfire server protocol v0.11 (Phase 9 Discovery Graph & Nexus).
  * Never logs or appends auth tokens to URLs / query strings.
+ * Enforces strict origin token isolation so home Bearer tokens/cookies are NEVER
+ * sent to peered servers during discovery or guest passport exchange.
  */
 
+import { sanitizeUrl } from "./sanitize.js";
+
+const ERROR_SLUG_RE = /^[a-z][a-z0-9_]+$/;
+
+export function isLoopbackHost(hostname) {
+  const h = String(hostname ?? "").trim().toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
+}
+
+export function normalizeBaseUrl(rawUrl) {
+  if (!rawUrl) return "";
+  const safe = sanitizeUrl(String(rawUrl));
+  if (!safe) {
+    throw new ApiError("Invalid server base URL (must be http:// or https://).", {
+      code: "invalid_peer_url",
+    });
+  }
+  return safe.replace(/\/+$/, "");
+}
+
+export function enforceSecurePeerUrl(rawUrl, { label = "Peer server URL" } = {}) {
+  const normalized = normalizeBaseUrl(rawUrl);
+  if (!normalized) {
+    throw new ApiError(`${label} is required.`, { code: "invalid_peer_url" });
+  }
+  const parsed = new URL(normalized);
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopbackHost(parsed.hostname))) {
+    throw new ApiError(`${label} must use https:// (http:// is only allowed for loopback hosts).`, {
+      code: "insecure_peer_url",
+    });
+  }
+  return normalized;
+}
+
+export function constantTimeEqual(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  const len = Math.max(sa.length, sb.length);
+  let diff = sa.length ^ sb.length;
+  for (let i = 0; i < len; i += 1) {
+    const ca = i < sa.length ? sa.charCodeAt(i) : 0;
+    const cb = i < sb.length ? sb.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
+}
+
 export class ApiError extends Error {
-  constructor(message, { status = 0, code = "api_error", detail = null } = {}) {
+  constructor(message, { status = 0, code = "api_error", detail = null, mfaRequired = false } = {}) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.detail = detail;
+    this.mfaRequired = Boolean(mfaRequired);
   }
 }
 
 export class CampfireApiClient {
-  constructor({ baseUrl = "", fetchImpl = null } = {}) {
-    this._baseUrl = baseUrl.replace(/\/+$/, "");
+  constructor({
+    baseUrl = "",
+    fetchImpl = null,
+    credentials = "same-origin",
+    onTokensRefreshed = null,
+  } = {}) {
+    this._baseUrl = baseUrl ? baseUrl.replace(/\/+$/, "") : "";
     this._fetch = fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
+    this._credentials = credentials;
     this._accessToken = null;
     this._refreshToken = null;
+    this._refreshInFlight = null;
+    this._tokenEpoch = 0;
+    this.onTokensRefreshed = typeof onTokensRefreshed === "function" ? onTokensRefreshed : null;
+  }
+
+  get accessToken() {
+    return this._accessToken;
+  }
+
+  set accessToken(value) {
+    this._accessToken = value ?? null;
+  }
+
+  get refreshToken() {
+    return this._refreshToken;
+  }
+
+  set refreshToken(value) {
+    this._refreshToken = value ?? null;
+  }
+
+  getBaseUrl() {
+    return this._baseUrl;
+  }
+
+  /**
+   * Create a separate API client bound to a federated peer server.
+   * Starts with NO auth tokens and defaults to credentials: "omit" so home
+   * cookies and Bearer tokens can never leak to the peer origin.
+   */
+  createPeerClient(peerBaseUrl) {
+    const clean = enforceSecurePeerUrl(peerBaseUrl, { label: "Peer server URL" });
+    return new CampfireApiClient({
+      baseUrl: clean,
+      fetchImpl: this._fetch,
+      credentials: "omit",
+    });
   }
 
   setTokens({ accessToken = null, refreshToken = null } = {}) {
@@ -35,24 +128,113 @@ export class CampfireApiClient {
   }
 
   clearTokens() {
+    this._tokenEpoch += 1;
     this._accessToken = null;
     this._refreshToken = null;
+    this._refreshInFlight = null;
   }
 
-  _url(path) {
+  _shouldSkipAutoRefresh(path) {
+    const cleanPath = String(path || "").split("?")[0];
+    return (
+      cleanPath.startsWith("/api/v1/auth/login") ||
+      cleanPath === "/api/v1/auth/register" ||
+      cleanPath === "/api/v1/auth/refresh"
+    );
+  }
+
+  async refreshAccessToken() {
+    if (this._refreshInFlight) return this._refreshInFlight;
+    const rt = this._refreshToken;
+    if (!rt) {
+      throw new ApiError("No refresh token available.", {
+        status: 401,
+        code: "no_refresh_token",
+      });
+    }
+    const epoch = this._tokenEpoch;
+    const promise = (async () => {
+      const data = await this.request("/api/v1/auth/refresh", {
+        method: "POST",
+        body: { refresh_token: rt },
+        auth: false,
+        _retry: true,
+      });
+      if (epoch !== this._tokenEpoch) {
+        return null;
+      }
+      const nextAccess = data?.access_token ?? null;
+      const nextRefresh = data?.refresh_token ?? rt;
+      if (!nextAccess) {
+        throw new ApiError("Token refresh did not return an access token.", {
+          status: 401,
+          code: "refresh_failed",
+        });
+      }
+      this.setTokens({ accessToken: nextAccess, refreshToken: nextRefresh });
+      if (typeof this.onTokensRefreshed === "function") {
+        this.onTokensRefreshed({ accessToken: nextAccess, refreshToken: nextRefresh });
+      }
+      return data;
+    })();
+    this._refreshInFlight = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this._refreshInFlight === promise) {
+        this._refreshInFlight = null;
+      }
+    }
+  }
+
+  _url(path, baseUrlOverride = null) {
     const clean = path.startsWith("/") ? path : `/${path}`;
-    return `${this._baseUrl}${clean}`;
+    const base = baseUrlOverride !== null ? baseUrlOverride.replace(/\/+$/, "") : this._baseUrl;
+    return `${base}${clean}`;
   }
 
-  async request(path, { method = "GET", body = undefined, headers = {}, auth = true, rawBody = undefined, responseType = "json" } = {}) {
+  _isCrossOriginOverride(baseUrlOverride) {
+    if (baseUrlOverride === null || baseUrlOverride === undefined || baseUrlOverride === "") {
+      return false;
+    }
+    return baseUrlOverride.replace(/\/+$/, "") !== this._baseUrl;
+  }
+
+  async request(
+    path,
+    {
+      method = "GET",
+      body = undefined,
+      headers = {},
+      auth = true,
+      rawBody = undefined,
+      responseType = "json",
+      baseUrl = null,
+      credentials = null,
+      accessToken = undefined,
+      _retry = false,
+    } = {},
+  ) {
+    const hasOverride = baseUrl !== null && baseUrl !== undefined && String(baseUrl).trim() !== "";
+    const resolvedBase = hasOverride ? normalizeBaseUrl(baseUrl) : null;
+    const isPeerOverride = hasOverride && this._isCrossOriginOverride(resolvedBase);
+
     const reqHeaders = { Accept: "application/json", ...headers };
-    if (auth && this._accessToken) {
-      reqHeaders.Authorization = `Bearer ${this._accessToken}`;
+    if (auth) {
+      if (isPeerOverride && accessToken === undefined) {
+        throw new ApiError("Refusing to send home auth token to a different server origin.", {
+          code: "cross_origin_token_blocked",
+        });
+      }
+      const tokenToUse = accessToken !== undefined ? accessToken : this._accessToken;
+      if (tokenToUse) {
+        reqHeaders.Authorization = `Bearer ${tokenToUse}`;
+      }
     }
     const init = {
       method,
       headers: reqHeaders,
-      credentials: "same-origin",
+      credentials: credentials ?? (isPeerOverride ? "omit" : this._credentials),
     };
     if (rawBody !== undefined) {
       init.body = rawBody;
@@ -61,20 +243,70 @@ export class CampfireApiClient {
       init.body = JSON.stringify(body);
     }
 
-    const res = await this._fetch(this._url(path), init);
+    const res = await this._fetch(this._url(path, resolvedBase), init);
     if (res.status === 204) return null;
 
     if (!res.ok) {
+      let errJson = null;
       let detail = null;
+      let code = "api_error";
       let msg = `Request failed (${res.status})`;
+      let mfaRequired = false;
       try {
-        const errJson = await res.json();
-        detail = errJson.detail ?? errJson;
-        if (typeof detail === "string") msg = detail;
+        errJson = await res.json();
+        if (errJson && typeof errJson === "object") {
+          mfaRequired = Boolean(errJson.mfa_required);
+          detail = errJson.mfa_required ? errJson : (errJson.detail ?? errJson);
+          const rawMsg = errJson.detail;
+          if (typeof rawMsg === "string") {
+            msg = rawMsg;
+            if (ERROR_SLUG_RE.test(rawMsg)) {
+              code = rawMsg;
+            }
+          }
+        }
       } catch {
         // Ignore non-JSON error body.
       }
-      throw new ApiError(msg, { status: res.status, detail });
+      const canAutoRefresh =
+        res.status === 401 &&
+        !_retry &&
+        auth &&
+        accessToken === undefined &&
+        !isPeerOverride &&
+        Boolean(this._refreshToken) &&
+        !mfaRequired &&
+        !this._shouldSkipAutoRefresh(path);
+      if (canAutoRefresh) {
+        const epoch = this._tokenEpoch;
+        let refreshData;
+        try {
+          refreshData = await this.refreshAccessToken();
+        } catch (refreshErr) {
+          throw new ApiError(msg, {
+            status: res.status,
+            code,
+            detail: detail ?? refreshErr?.detail ?? null,
+            mfaRequired,
+          });
+        }
+        if (!refreshData || epoch !== this._tokenEpoch) {
+          throw new ApiError(msg, { status: res.status, code, detail, mfaRequired });
+        }
+        return this.request(path, {
+          method,
+          body,
+          headers,
+          auth,
+          rawBody,
+          responseType,
+          baseUrl,
+          credentials,
+          accessToken: undefined,
+          _retry: true,
+        });
+      }
+      throw new ApiError(msg, { status: res.status, code, detail, mfaRequired });
     }
 
     if (responseType === "blob") return res.blob();
@@ -90,6 +322,118 @@ export class CampfireApiClient {
 
   getHealth() {
     return this.request("/healthz", { auth: false });
+  }
+
+  // --- Phase 8 Federation ("Campfire Portals" & Guest Passports) ---
+  discoverWellKnown(baseUrl = "") {
+    const hasBase = typeof baseUrl === "string" && baseUrl.trim() !== "";
+    const safeBase = hasBase ? enforceSecurePeerUrl(baseUrl, { label: "Peer discovery URL" }) : null;
+    return this.request("/.well-known/campfire-server", {
+      auth: false,
+      baseUrl: safeBase,
+      credentials: "omit",
+    });
+  }
+
+  listFederationPeers() {
+    return this.request("/api/v1/federation/peers");
+  }
+
+  mintGuestPassport({ targetDomain, channelId = null, ttlSeconds = 300 } = {}) {
+    const body = {
+      target_domain: String(targetDomain || "").trim().toLowerCase(),
+      ttl_seconds: Math.min(300, Math.max(30, Number(ttlSeconds) || 300)),
+    };
+    if (channelId) {
+      body.channel_id = channelId;
+    }
+    return this.request("/api/v1/federation/passports", {
+      method: "POST",
+      body,
+    });
+  }
+
+  exchangeGuestPassport(passport, peerBaseUrl = "") {
+    const hasBase = typeof peerBaseUrl === "string" && peerBaseUrl.trim() !== "";
+    const safeBase = hasBase ? enforceSecurePeerUrl(peerBaseUrl, { label: "Peer server URL" }) : null;
+    return this.request("/api/v1/federation/guest/exchange", {
+      method: "POST",
+      body: { passport },
+      auth: false,
+      baseUrl: safeBase,
+      credentials: "omit",
+    });
+  }
+
+  guestEnterChannel(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/guest/enter`, {
+      method: "POST",
+      body: {},
+    });
+  }
+
+  guestLeaveChannel(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/guest/leave`, {
+      method: "POST",
+      body: {},
+    });
+  }
+
+  // --- Phase 9 "The Campsite" Discovery Graph & Nexus Directory ---
+  getServerCard() {
+    return this.request("/api/v1/federation/card", { auth: false });
+  }
+
+  getFederationDirectory() {
+    return this.request("/api/v1/federation/directory");
+  }
+
+  fetchNexusDirectory(
+    relayUrl,
+    { q = "", tag = "", theme = "", minOpenSeats = "", limit = "", offset = "" } = {},
+  ) {
+    const safeBase = enforceSecurePeerUrl(relayUrl, { label: "Nexus relay URL" });
+    const parsed = new URL(safeBase);
+    if (parsed.username || parsed.password || parsed.hash) {
+      throw new ApiError("Nexus relay URL must not contain credentials or fragments.", {
+        code: "invalid_peer_url",
+      });
+    }
+    const params = new URLSearchParams();
+    if (q !== undefined && q !== null && String(q).trim() !== "") {
+      params.set("q", String(q).trim());
+    }
+    if (tag !== undefined && tag !== null && String(tag).trim() !== "") {
+      params.set("tag", String(tag).trim().toLowerCase());
+    }
+    if (theme !== undefined && theme !== null && String(theme).trim() !== "") {
+      params.set("theme", String(theme).trim().toLowerCase());
+    }
+    if (
+      minOpenSeats !== undefined &&
+      minOpenSeats !== null &&
+      String(minOpenSeats).trim() !== ""
+    ) {
+      const n = Number.parseInt(String(minOpenSeats), 10);
+      if (Number.isFinite(n) && n > 0) params.set("min_open_seats", String(n));
+    }
+    if (limit !== undefined && limit !== null && String(limit).trim() !== "") {
+      const n = Number.parseInt(String(limit), 10);
+      if (Number.isFinite(n) && n > 0) params.set("limit", String(n));
+    }
+    if (offset !== undefined && offset !== null && String(offset).trim() !== "") {
+      const n = Number.parseInt(String(offset), 10);
+      if (Number.isFinite(n) && n >= 0) params.set("offset", String(n));
+    }
+    const qs = params.toString();
+    const path = qs ? `/api/v1/nexus/directory?${qs}` : "/api/v1/nexus/directory";
+    return this.request(path, {
+      auth: false,
+      accessToken: null,
+      baseUrl: safeBase,
+      credentials: "omit",
+      headers: { Accept: "application/json" },
+    });
   }
 
   // --- Auth ---
@@ -125,6 +469,10 @@ export class CampfireApiClient {
   }
 
   // --- Keys / Devices ---
+  registerDevice(payload) {
+    return this.request("/api/v1/keys/devices", { method: "POST", body: payload });
+  }
+
   listMyDevices() {
     return this.request("/api/v1/keys/devices/me");
   }
@@ -133,9 +481,79 @@ export class CampfireApiClient {
     return this.request(`/api/v1/users/${encodeURIComponent(userId)}/keys`);
   }
 
+  listChannelKeys(channelId, { paginated = true, limit = 200, afterDeviceId = null } = {}) {
+    const params = new URLSearchParams();
+    if (paginated) params.set("paginated", "true");
+    if (limit !== null && limit !== undefined) {
+      params.set("limit", String(Math.min(200, Math.max(1, Number(limit) || 200))));
+    }
+    if (afterDeviceId) params.set("after_device_id", String(afterDeviceId));
+    const qs = params.toString();
+    const base = `/api/v1/channels/${encodeURIComponent(channelId)}/keys`;
+    return this.request(qs ? `${base}?${qs}` : base);
+  }
+
+  async listAllChannelKeys(channelId, { limit = 200, maxPages = 50 } = {}) {
+    const allItems = [];
+    let afterDeviceId = null;
+    for (let page = 0; page < maxPages; page += 1) {
+      const res = await this.listChannelKeys(channelId, {
+        paginated: true,
+        limit,
+        afterDeviceId,
+      });
+      if (Array.isArray(res)) {
+        allItems.push(...res);
+        return allItems;
+      }
+      const items = Array.isArray(res?.items) ? res.items : [];
+      allItems.push(...items);
+      if (res?.has_more !== true || !res?.next_cursor || items.length === 0) {
+        if (res?.has_more === true && page === maxPages - 1) {
+          throw new Error(
+            `Channel key listing exceeded maxPages (${maxPages}) with has_more=true; refusing to truncate devices.`,
+          );
+        }
+        return allItems;
+      }
+      if (page === maxPages - 1) {
+        throw new Error(
+          `Channel key listing exceeded maxPages (${maxPages}) with has_more=true; refusing to truncate devices.`,
+        );
+      }
+      afterDeviceId = res.next_cursor;
+    }
+    return allItems;
+  }
+
+  listChannelEpochs(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/epochs`);
+  }
+
+  createChannelEpoch(channelId, payload) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/epochs`, {
+      method: "POST",
+      body: payload,
+    });
+  }
+
+  uploadEnvelopes(channelId, payload) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/envelopes`, {
+      method: "POST",
+      body: payload,
+    });
+  }
+
   // --- Users & Avatars ---
-  listUsers() {
-    return this.request("/api/v1/users");
+  listUsers({ paginated = true, limit = 200, afterId = null } = {}) {
+    const params = new URLSearchParams();
+    if (paginated) params.set("paginated", "true");
+    if (limit !== null && limit !== undefined) {
+      params.set("limit", String(Math.min(200, Math.max(1, Number(limit) || 200))));
+    }
+    if (afterId) params.set("after_id", String(afterId));
+    const qs = params.toString();
+    return this.request(qs ? `/api/v1/users?${qs}` : "/api/v1/users");
   }
 
   uploadMyAvatar(imageBase64) {
@@ -202,8 +620,111 @@ export class CampfireApiClient {
     return this.request("/api/v1/dms", { method: "POST", body });
   }
 
+  createGroupDm(memberUserIds, encryptedName = null) {
+    const body = { member_user_ids: Array.isArray(memberUserIds) ? memberUserIds : [] };
+    if (encryptedName && typeof encryptedName === "object") {
+      const ct = encryptedName.name_ciphertext_b64 ?? encryptedName.nameCiphertextB64 ?? null;
+      const nonce = encryptedName.name_nonce_b64 ?? encryptedName.nameNonceB64 ?? null;
+      if (ct !== null && nonce !== null) {
+        body.name_ciphertext_b64 = ct;
+        body.name_nonce_b64 = nonce;
+      }
+    }
+    return this.request("/api/v1/dms/group", { method: "POST", body });
+  }
+
+  addGroupDmMember(dmId, userId) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/members`, {
+      method: "POST",
+      body: { user_id: userId },
+    });
+  }
+
+  removeGroupDmMember(dmId, userId) {
+    return this.request(
+      `/api/v1/dms/${encodeURIComponent(dmId)}/members/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  updateGroupDmName(dmId, nameCiphertextB64, nameNonceB64) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}`, {
+      method: "PATCH",
+      body: {
+        name_ciphertext_b64: nameCiphertextB64 ?? null,
+        name_nonce_b64: nameNonceB64 ?? null,
+      },
+    });
+  }
+
   getDmKeys(dmId) {
     return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/keys`);
+  }
+
+  // --- Phase 9.8 DM Calling & E2EE P2P File Signaling ---
+  getDmCall(dmId) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/call`);
+  }
+
+  ringDmCall(dmId, callType = "audio") {
+    const normalized = callType === "video" ? "video" : "audio";
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/call/ring`, {
+      method: "POST",
+      body: { call_type: normalized },
+    });
+  }
+
+  acceptDmCall(dmId, callId) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/call/accept`, {
+      method: "POST",
+      body: { call_id: String(callId) },
+    });
+  }
+
+  declineDmCall(dmId, callId, reason = null) {
+    const body = { call_id: String(callId) };
+    if (reason !== null && reason !== undefined && String(reason).trim() !== "") {
+      body.reason = String(reason).trim().slice(0, 64);
+    }
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/call/decline`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  endDmCall(dmId, callId = null) {
+    const body = {};
+    if (callId !== null && callId !== undefined && String(callId).trim() !== "") {
+      body.call_id = String(callId);
+    }
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/call/end`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  getIceServers() {
+    return this.request("/api/v1/p2p/ice-servers");
+  }
+
+  sendP2pSignal(dmId, payload) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/p2p-signal`, {
+      method: "POST",
+      body: payload,
+    });
+  }
+
+  // --- Custom Rooms & Jukebox (Zero-Plaintext Encrypted Assets) ---
+  listCustomRooms() {
+    return this.request("/api/v1/custom-rooms");
+  }
+
+  listJukeboxTracks(channelId = null) {
+    if (channelId) {
+      const params = new URLSearchParams({ channel_id: String(channelId) });
+      return this.request(`/api/v1/jukebox/tracks?${params.toString()}`);
+    }
+    return this.request("/api/v1/jukebox/tracks");
   }
 
   // --- Channels & Read States ---
@@ -223,8 +744,15 @@ export class CampfireApiClient {
     };
   }
 
-  getMyEnvelopes(channelId) {
-    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/envelopes/me`);
+  getMyEnvelopes(channelId, { deviceId = null, epoch = null, sinceEpoch = null, limit = null } = {}) {
+    const params = new URLSearchParams();
+    if (deviceId) params.set("device_id", String(deviceId));
+    if (epoch !== null && epoch !== undefined) params.set("epoch", String(epoch));
+    if (sinceEpoch !== null && sinceEpoch !== undefined) params.set("since_epoch", String(sinceEpoch));
+    if (limit !== null && limit !== undefined) params.set("limit", String(limit));
+    const qs = params.toString();
+    const base = `/api/v1/channels/${encodeURIComponent(channelId)}/envelopes/me`;
+    return this.request(qs ? `${base}?${qs}` : base);
   }
 
   listReadStates() {
@@ -250,6 +778,13 @@ export class CampfireApiClient {
       method: "POST",
       body: envelope,
     });
+  }
+
+  editMessage(channelId, messageId, payload) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
+      { method: "PATCH", body: payload },
+    );
   }
 
   deleteMessage(channelId, messageId) {
@@ -309,11 +844,54 @@ export class CampfireApiClient {
     });
   }
 
+  downloadAttachment(attachmentId) {
+    return this.downloadEncryptedAttachment(attachmentId);
+  }
+
+  downloadAttachmentPreview(attachmentId) {
+    return this.request(`/api/v1/attachments/${encodeURIComponent(attachmentId)}/preview`, {
+      responseType: "arrayBuffer",
+    });
+  }
+
+  // --- Opt-In AI Agents (User Privacy Controls) ---
+  viewMyAiMemories(botId, { refresh = false } = {}) {
+    const base = `/api/v1/ai-agents/${encodeURIComponent(botId)}/memories/me`;
+    return this.request(refresh ? `${base}?refresh=true` : base);
+  }
+
+  forgetMyAiMemories(botId) {
+    return this.request(`/api/v1/ai-agents/${encodeURIComponent(botId)}/memories/me`, {
+      method: "DELETE",
+    });
+  }
+
   // --- Rooms / Campfire Audio-Only & 2D Video ---
   joinRoom(channelId) {
     return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/join`, {
       method: "POST",
       body: {},
+    });
+  }
+
+  /**
+   * Join a channel/DM call hosted on a federated remote server using ONLY an
+   * explicitly provided guest access token. Strictly enforces HTTPS (or loopback
+   * HTTP) and credentials: "omit" so home tokens/cookies never leave origin.
+   */
+  joinChannelAtHost(hostBaseUrl, channelId, guestAccessToken, body = {}) {
+    const safeBase = enforceSecurePeerUrl(hostBaseUrl, { label: "Remote call host URL" });
+    if (typeof guestAccessToken !== "string" || !guestAccessToken.trim()) {
+      throw new ApiError("A scoped guest access token is required to join a remote host call.", {
+        code: "guest_token_required",
+      });
+    }
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/join`, {
+      method: "POST",
+      body: body ?? {},
+      baseUrl: safeBase,
+      credentials: "omit",
+      accessToken: guestAccessToken.trim(),
     });
   }
 

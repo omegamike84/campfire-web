@@ -8,12 +8,62 @@
  * - Encrypted IndexedDB cache wiped completely on logout.
  */
 
-import { CampfireApiClient } from "./api.js";
+import { ApiError, CampfireApiClient, constantTimeEqual, enforceSecurePeerUrl } from "./api.js";
 import { cropAvatarToCircularData } from "./avatar_crop.js";
 import { EncryptedCache } from "./cache.js";
-import { computeSafetyFingerprint, generateAesKeyBytes, getPqStatus, isPqAvailable, PQC_SUITE_VERSION } from "./crypto.js";
+import {
+  buildMutualEdges,
+  filterDirectoryCards,
+  HYBRID_SIG_PUB_LEN,
+  renderConstellationCanvas,
+  summarizeCardRooms,
+  validateAndVerifyServerCardEnvelope,
+} from "./campsite.js";
+import {
+  computeSafetyFingerprint,
+  fromBase64,
+  generateAesKeyBytes,
+  getPqStatus,
+  isPqAvailable,
+  pqKemKeypair,
+  pqSigKeypair,
+  PQC_SUITE_VERSION,
+  pqSigVerify,
+  registerPqProvider,
+  sha384Hex,
+  toBase64,
+  utf8Decode,
+  utf8Encode,
+  zeroBytes,
+} from "./crypto.js";
+import {
+  decryptAndVerifyMessage,
+  deriveMek,
+  derivePasswordKeys,
+  encryptChannelMessage,
+  encryptDeviceLabel,
+  encryptMessageEdit,
+  signDeviceSelfSig,
+  unwrapCekEnvelope,
+  unwrapVault,
+  VAULT_AAD_PASSWORD,
+  verifyDeviceSelfSig,
+  wrapCekEnvelope,
+} from "./e2ee_protocol.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
-import { renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
+import {
+  decryptP2pSignal,
+  encryptP2pSignal,
+  formatByteSize,
+  P2P_DEFAULT_CHUNK_SIZE,
+  P2P_HEX_SHA384_RE,
+  P2P_MAX_CHUNK_SIZE,
+  P2P_MAX_INCOMING_SIZE_BYTES,
+  sanitizeFilename,
+  WebRtcP2pSession,
+} from "./p2p_file_transfer.js";
+import { createWorkerPqProvider } from "./pq_wasm_loader.js";
+import { clearMarkdownCache, renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
 import {
   applyThemeToDocument,
   CUSTOM_PREFIX,
@@ -27,7 +77,284 @@ import {
   PRESET_ORDER,
   saveThemeState,
 } from "./themes.js";
-import { CampfireWsClient } from "./ws.js";
+import {
+  applyToyEvent,
+  buildAddTurnEvent,
+  buildAdvanceTurnEvent,
+  buildClearTurnEvent,
+  buildTimerEvent,
+  computeTimerRemainingMs,
+  createInitialToysState,
+  DICE_HISTORY_CAP,
+  formatTimerMs,
+  MAX_DICE_COUNT,
+  MAX_DICE_MODIFIER,
+  MAX_DICE_SIDES,
+  MIN_DICE_COUNT,
+  MIN_DICE_SIDES,
+  rollDice,
+  summarizeToyEvent,
+  TIMER_MAX_MS,
+  TIMER_MIN_MS,
+  TURN_TRACKER_CAP,
+  validateToyEvent,
+} from "./toys.js";
+import { VirtualMessageList } from "./virtual_list.js";
+import { buildPeerWsUrl, CampfireWsClient, extractWsPayload } from "./ws.js";
+
+export const RENDER_REGIONS = Object.freeze({
+  BANNERS:        1 << 0,
+  HEADER:         1 << 1,
+  SIDEBAR:        1 << 2,
+  PROFILE_FOOTER: 1 << 3,
+  CALL_BAR:       1 << 4,
+  MESSAGES:       1 << 5,
+  TOYS:           1 << 6,
+  TOYS_TIMER:     1 << 7,
+  COMPOSER:       1 << 8,
+  RIGHT_RAIL:     1 << 9,
+  MODAL:          1 << 10,
+  CAMPSITE_BODY:  1 << 11,
+  ALL:            0xfff,
+});
+
+const MIN_GROUP_DM_PICK = 2;
+const MAX_GROUP_DM_PICK = 15;
+const MAX_AI_MEMORY_EVENTS = 20;
+const MAX_AI_MEMORY_JSON_CHARS = 16384;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+const HYBRID_KEM_PUB_LEN = 1216;
+const HYBRID_KEM_PRIV_LEN = 2432;
+const HYBRID_SIG_PRIV_LEN = 4064;
+const HYDRATE_COOLDOWN_MS = 5000;
+
+export const FEDERATION_ERROR_MESSAGES = Object.freeze({
+  friend_acceptance_required:
+    "Friend request must be accepted before exchanging federated DMs with this user.",
+  peer_not_trusted:
+    "That server is not a trusted peer under your server's federation policy.",
+  federated_group_dms_not_supported:
+    "Federated group DMs are not supported in V1. Use a 1:1 DM for remote friends.",
+  guest_stream_broadcast_forbidden:
+    "Visiting guests are not permitted to start screen broadcasts on this server.",
+  federation_disabled:
+    "Federation is currently disabled on this server.",
+  peer_suspended:
+    "Connection to that federated server has been suspended.",
+});
+
+export function formatFederationError(err, fallback = "Federation request failed.") {
+  if (!err) return fallback;
+  const code = typeof err === "string" ? err : err.code || err.detail || err.message || "";
+  if (typeof code === "string" && Object.hasOwn(FEDERATION_ERROR_MESSAGES, code)) {
+    return FEDERATION_ERROR_MESSAGES[code];
+  }
+  const msg = typeof err === "string" ? err : err.message;
+  if (typeof msg === "string" && Object.hasOwn(FEDERATION_ERROR_MESSAGES, msg)) {
+    return FEDERATION_ERROR_MESSAGES[msg];
+  }
+  return msg || fallback;
+}
+
+export function sanitizePeerDomain(raw) {
+  return String(raw ?? "")
+    .replace(CONTROL_CHARS_RE, "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "")
+    .slice(0, 255);
+}
+
+export function sanitizeRemoteDisplay(raw, maxLen = 64) {
+  return String(raw ?? "")
+    .replace(CONTROL_CHARS_RE, "")
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function validateFederatedCallHostUrl(rawUrl, hostDomain) {
+  if (typeof rawUrl !== "string") {
+    throw new ApiError("Remote DM call host URL is required.", { code: "invalid_peer_url" });
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) {
+    throw new ApiError("Remote DM call host URL must not contain query or fragment components.", {
+      code: "invalid_peer_url",
+    });
+  }
+  const schemeSep = trimmed.indexOf("://");
+  if (schemeSep < 0) {
+    throw new ApiError("Remote DM call host URL must be http:// or https://.", {
+      code: "invalid_peer_url",
+    });
+  }
+  const rest = trimmed.slice(schemeSep + 3);
+  const slashIdx = rest.indexOf("/");
+  const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+  if (authority.includes("@")) {
+    throw new ApiError("Remote DM call host URL must not contain userinfo.", {
+      code: "invalid_peer_url",
+    });
+  }
+  const hostBaseUrl = enforceSecurePeerUrl(trimmed, {
+    label: "Remote DM call host URL",
+  });
+  const parsed = new URL(hostBaseUrl);
+  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") {
+    throw new ApiError("Remote DM call host URL must not contain userinfo, query, or fragment components.", {
+      code: "invalid_peer_url",
+    });
+  }
+  if (typeof hostDomain !== "string") {
+    throw new ApiError("Remote DM call host_domain is required.", { code: "peer_domain_mismatch" });
+  }
+  const rawDomain = hostDomain.trim();
+  if (!rawDomain || /[\s/@\\?#\u0000-\u001f\u007f]/.test(rawDomain)) {
+    throw new ApiError("Remote DM call host_domain is invalid.", { code: "peer_domain_mismatch" });
+  }
+  const expectedHost = rawDomain.toLowerCase().replace(/\.+$/, "");
+  const actualHost = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!actualHost || !expectedHost || actualHost !== expectedHost) {
+    throw new ApiError(
+      "Remote DM call host_api_base_url hostname does not match host_domain — connection refused.",
+      { code: "peer_domain_mismatch" },
+    );
+  }
+  return hostBaseUrl;
+}
+
+export function extractHandleDomain(handle) {
+  const s = String(handle ?? "").trim().toLowerCase();
+  const idx = s.lastIndexOf("@");
+  if (idx <= 0 || idx === s.length - 1) return "";
+  return sanitizePeerDomain(s.slice(idx + 1));
+}
+
+export function formatCanonicalHandle(username, homeDomain = "") {
+  const rawUser = String(username ?? "").replace(CONTROL_CHARS_RE, "").trim().toLowerCase();
+  if (!rawUser) return "";
+  if (rawUser.includes("@")) {
+    const at = rawUser.lastIndexOf("@");
+    const u = rawUser.slice(0, at);
+    const d = sanitizePeerDomain(rawUser.slice(at + 1));
+    return d ? `${u}@${d}` : u;
+  }
+  const d = sanitizePeerDomain(homeDomain);
+  return d ? `${rawUser}@${d}` : rawUser;
+}
+
+export function isRemoteHandle(handle, localHomeDomain = "") {
+  const domain = extractHandleDomain(handle);
+  if (!domain) return false;
+  const local = sanitizePeerDomain(localHomeDomain);
+  if (!local) return true;
+  return domain !== local;
+}
+
+export function formatVisitorBadge(homeDomain) {
+  const domain = sanitizePeerDomain(homeDomain) || "remote";
+  return `[Visitor · ${domain}]`;
+}
+
+export function normalizeFederationPeer(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const domain = sanitizePeerDomain(raw.domain);
+  if (!domain) return null;
+  const rawBaseUrl = typeof raw.base_url === "string" && raw.base_url.trim() ? sanitizeUrl(raw.base_url.trim()) : null;
+  return {
+    domain,
+    rawDomain: String(raw.domain ?? "").replace(CONTROL_CHARS_RE, "").trim().toLowerCase().replace(/\.+$/, ""),
+    base_url: rawBaseUrl,
+    community_name: sanitizeRemoteDisplay(raw.community_name || domain, 80) || domain,
+    fingerprint_sha384: String(raw.fingerprint_sha384 ?? "").replace(CONTROL_CHARS_RE, "").trim().toLowerCase(),
+    status: raw.status === "suspended" ? "suspended" : "peered",
+    allow_campfires: Boolean(raw.allow_campfires),
+    allow_text_channels: Boolean(raw.allow_text_channels),
+    allow_stream_broadcast: Boolean(raw.allow_stream_broadcast),
+    max_concurrent_guests: Number(raw.max_concurrent_guests ?? 0),
+  };
+}
+
+export const P2P_IP_DISCLOSURE_NOTICE =
+  "Direct P2P shares your IP with this friend · 0 server disk/bandwidth";
+
+export function normalizeAttachmentSummary(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const attachmentId = raw.attachment_id || raw.id || "";
+  if (!attachmentId) return null;
+  const originRaw = typeof raw.origin_domain === "string" ? raw.origin_domain.trim().toLowerCase() : "";
+  return {
+    attachment_id: String(attachmentId),
+    ciphertext_byte_size: Math.max(0, Number(raw.ciphertext_byte_size ?? 0) || 0),
+    has_preview: Boolean(raw.has_preview || raw.origin_has_preview),
+    origin_domain: originRaw ? sanitizePeerDomain(originRaw) : null,
+  };
+}
+
+export const AI_AGENT_BOUNDARY_TOOLTIP =
+  "Text-channel CEK only — zero voice, video, or 3D access.";
+
+export function normalizeAiAgentBadge(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const botUserId = raw.bot_user_id || raw.botUserId || raw.id || "";
+  if (!botUserId) return null;
+  const providerType =
+    String(raw.provider_type ?? raw.providerType ?? "cloud").toLowerCase() === "local"
+      ? "local"
+      : "cloud";
+  const rawLabel =
+    typeof (raw.provider_label ?? raw.providerLabel) === "string"
+      ? (raw.provider_label ?? raw.providerLabel).trim()
+      : "";
+  const providerLabel = rawLabel || (providerType === "local" ? "Ollama" : "Cloud");
+  const username = typeof raw.username === "string" ? raw.username.trim() : "";
+  const displayName =
+    typeof (raw.display_name ?? raw.displayName) === "string"
+      ? (raw.display_name ?? raw.displayName).trim()
+      : "";
+  return {
+    bot_user_id: String(botUserId),
+    username: username || displayName || "ai-agent",
+    display_name: displayName || username || "AI Agent",
+    provider_type: providerType,
+    provider_label: providerLabel,
+  };
+}
+
+export function formatAiChannelBadge(agent) {
+  const providerType =
+    String(agent?.provider_type ?? agent?.providerType ?? "cloud").toLowerCase() === "local"
+      ? "local"
+      : "cloud";
+  const rawLabel =
+    typeof (agent?.provider_label ?? agent?.providerLabel) === "string"
+      ? (agent.provider_label ?? agent.providerLabel).trim()
+      : "";
+  const kindLabel = providerType === "local" ? "Local" : "Cloud";
+  const provider = rawLabel || (providerType === "local" ? "Ollama" : "Cloud");
+  return `[AI Agent · ${kindLabel}: ${provider}]`;
+}
+
+export function formatAiMessageBadge(agent) {
+  const providerType =
+    String(agent?.provider_type ?? agent?.providerType ?? "cloud").toLowerCase() === "local"
+      ? "local"
+      : "cloud";
+  const rawLabel =
+    typeof (agent?.provider_label ?? agent?.providerLabel) === "string"
+      ? (agent.provider_label ?? agent.providerLabel).trim()
+      : "";
+  const kindLabel = providerType === "local" ? "Local" : "Cloud";
+  const provider = rawLabel || (providerType === "local" ? "Ollama" : "Cloud");
+  return `[AI · ${kindLabel}: ${provider}]`;
+}
+
+export function formatAiBoundaryTooltip(agent) {
+  const norm = normalizeAiAgentBadge(agent);
+  if (!norm) return AI_AGENT_BOUNDARY_TOOLTIP;
+  const kindLabel = norm.provider_type === "local" ? "Local" : "Cloud";
+  return `${norm.display_name} (${kindLabel}: ${norm.provider_label}) — ${AI_AGENT_BOUNDARY_TOOLTIP}`;
+}
 
 const SLASH_COMMANDS = [
   { name: "/help", description: "List available commands" },
@@ -68,9 +395,74 @@ const DEMO_FRIENDS = [
 ];
 
 const DEMO_DMS = [
-  { id: "dm-maya", channelId: "ch-dm-maya", peer: "maya", handle: "maya@campfire.local", presence: "online", unread: 1 },
-  { id: "dm-dev", channelId: "ch-dm-dev", peer: "devon", handle: "devon@campfire.local", presence: "away", unread: 0 },
+  {
+    id: "dm-maya",
+    channelId: "ch-dm-maya",
+    is_group: false,
+    owner_id: null,
+    peer: "maya",
+    handle: "maya@campfire.local",
+    participants: [{ id: "u-maya", username: "maya", handle: "maya@campfire.local", presence: "online" }],
+    presence: "online",
+    unread: 1,
+  },
+  {
+    id: "dm-dev",
+    channelId: "ch-dm-dev",
+    is_group: false,
+    owner_id: null,
+    peer: "devon",
+    handle: "devon@campfire.local",
+    participants: [{ id: "u-dev", username: "devon", handle: "devon@campfire.local", presence: "away" }],
+    presence: "away",
+    unread: 0,
+  },
 ];
+
+function normalizeDmThread(raw, selfUserId = null) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = raw.dm_id || raw.id || raw.channel_id || raw.channelId;
+  const channelId = raw.channel_id || raw.channelId || id;
+  if (!id || !channelId) return null;
+  const isGroup = Boolean(raw.is_group);
+  const rawParticipants = Array.isArray(raw.participants) ? raw.participants : [];
+  const participants = rawParticipants.map((p) => ({
+    id: p.id,
+    username: p.username || p.display_name || p.handle || "member",
+    handle: p.handle || "",
+    display_name: p.display_name || p.username || "member",
+    presence: p.presence || "offline",
+  }));
+  const peerObj = raw.peer && typeof raw.peer === "object" ? raw.peer : null;
+  const peerName = isGroup
+    ? (typeof raw.label === "string" && raw.label.trim()
+        ? raw.label.trim()
+        : (participants.length
+            ? participants
+                .filter((p) => !selfUserId || p.id !== selfUserId)
+                .map((p) => p.username)
+                .slice(0, 3)
+                .join(", ") || "Group DM"
+            : "Group DM"))
+    : (peerObj ? peerObj.username : (typeof raw.peer === "string" ? raw.peer : "DM"));
+  return {
+    id,
+    channelId,
+    is_group: isGroup,
+    owner_id: raw.owner_id ?? null,
+    name_ciphertext_b64: raw.name_ciphertext_b64 ?? null,
+    name_nonce_b64: raw.name_nonce_b64 ?? null,
+    peer: peerName,
+    handle: peerObj?.handle || raw.handle || "",
+    participants,
+    memberCount: isGroup
+      ? Math.max(participants.length, Number(raw.member_count || 0))
+      : Math.max(participants.length, 2),
+    presence: peerObj?.presence || raw.presence || "offline",
+    unread: Number(raw.unread_count ?? raw.unread ?? 0),
+    epoch: Number(raw.current_key_epoch ?? raw.epoch ?? 1),
+  };
+}
 
 function createInitialMessages() {
   return {
@@ -151,6 +543,81 @@ function el(tag, props = {}, children = []) {
   return node;
 }
 
+function replaceChildrenSafe(host, nodes) {
+  if (!host) return;
+  while (host.firstChild) host.removeChild(host.firstChild);
+  if (nodes === null || nodes === undefined || nodes === false) return;
+  const list = Array.isArray(nodes) ? nodes : [nodes];
+  for (const node of list) {
+    if (node === null || node === undefined || node === false) continue;
+    host.appendChild(typeof node === "string" ? document.createTextNode(node) : node);
+  }
+}
+
+function syncInputValue(inputEl, value) {
+  if (!inputEl) return;
+  const next = value === undefined || value === null ? "" : String(value);
+  if (inputEl.value !== next) {
+    inputEl.value = next;
+  }
+}
+
+function saveScrollTop(node) {
+  return typeof node?.scrollTop === "number" ? node.scrollTop : null;
+}
+
+function restoreScrollTop(node, scrollTop) {
+  if (scrollTop !== null && typeof node?.scrollTop === "number") {
+    node.scrollTop = scrollTop;
+  }
+}
+
+function safeSigJson(value) {
+  if (value === null || value === undefined) return "";
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function createEmptyE2eeState() {
+  return {
+    deviceId: null,
+    vaultDeviceId: null,
+    ikSigPub: null,
+    ikSigPriv: null,
+    dkKemPub: null,
+    dkKemPriv: null,
+    vaultDkKemPriv: null,
+    vaultKey: null,
+    cekKeyring: new Map(),
+    peerKeysByDeviceId: new Map(),
+    peerKeysByUserId: new Map(),
+    tofuFingerprints: new Map(),
+  };
+}
+
+function generateClientUuid() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function formatMessageTime(isoOrDate) {
+  if (!isoOrDate) return "";
+  const s = String(isoOrDate);
+  if (s.length >= 16 && s[10] === "T") return s.slice(11, 16);
+  if (/^\d{2}:\d{2}$/.test(s)) return s;
+  return "";
+}
+
 function makeAvatarNode(name, avatarDataUrl = null, sizeClass = "") {
   const cls = sizeClass ? `avatar ${sizeClass}` : "avatar";
   if (avatarDataUrl) {
@@ -168,25 +635,64 @@ export class CampfireApp {
     applyThemeToDocument(this.themeState.preset, this.themeState);
 
     this.api = new CampfireApiClient();
+    this.api.onTokensRefreshed = ({ accessToken }) => {
+      if (accessToken) {
+        this.state.accessToken = accessToken;
+        if (this.ws && typeof this.ws.reauth === "function") {
+          this.ws.reauth(accessToken);
+        }
+      }
+    };
     this.ws = new CampfireWsClient({
       getToken: () => this.api.getAccessToken(),
       onEvent: (frame) => this.handleWsEvent(frame),
       onStatus: (status) => {
         this.state.wsStatus = status;
-        this.render();
+        this.render(RENDER_REGIONS.PROFILE_FOOTER);
+      },
+      onClose: (event) => {
+        if (event?.code === 4403) {
+          this.handleGuestEvicted(event?.reason || "forbidden");
+        }
+      },
+      onUnauthorized: async () => {
+        if (!this.api.getRefreshToken?.()) return null;
+        try {
+          const refreshed = await this.api.refreshAccessToken();
+          return refreshed?.access_token ?? this.api.getAccessToken?.() ?? null;
+        } catch {
+          return null;
+        }
       },
     });
+    this._homeSession = null;
+    this._e2ee = createEmptyE2eeState();
+    this._homeE2ee = null;
+    this._pqWorkerProvider = null;
+    this._pqInitPromise = null;
+    this._sessionEpoch = 0;
+    this._channelRefreshSeq = new Map();
+    this._hydrateInflight = new Map();
+    this._hydrateLastTs = new Map();
+    this._destroyed = false;
     this.livekit = new LiveKitAdapter({
       onState: (lkState) => {
         this.state.call = lkState;
-        this.render();
+        this.render(RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
       },
     });
     this.cache = null;
+    this._toyTimerInterval = null;
+    this._p2pSessions = new Map();
+    this._rtcPeerConnectionImpl = null;
+    this._pendingFileInputDm = null;
 
     this.state = {
       view: "auth", // "auth" | "workspace"
       authMode: "login", // "login" | "register"
+      authUsername: "",
+      mfaRequired: false,
+      accessToken: null,
       notice: null, // { kind: "warning"|"danger"|"success", text }
       wsStatus: "closed",
       user: null,
@@ -196,22 +702,247 @@ export class CampfireApp {
       channels: [...DEMO_CHANNELS],
       activeChannelId: DEMO_CHANNELS[0].id,
       friends: [...DEMO_FRIENDS],
-      dms: [...DEMO_DMS],
+      dms: DEMO_DMS.map((d) => ({ ...d, participants: [...d.participants] })),
       commandsByChannel: {},
       messagesByChannel: createInitialMessages(),
+      toysByChannel: {},
+      toysOpen: false,
+      activeToyTab: "dice_tray", // "dice_tray" | "turn_tracker" | "timer"
+      diceDraft: { count: "2", sides: "6", modifier: "0" },
+      turnDraft: { label: "", score: "10" },
+      timerDraftSeconds: "300",
+      groupDraftMemberIds: [],
+      customRooms: [],
+      jukeboxTracksByChannel: {},
       composerText: "",
       commandMatches: [],
       call: this.livekit.getState(),
+      incomingDmCall: null,
+      activeDmCall: null,
+      dmCallsByDmId: {},
+      p2pTransfers: [],
       sidebarOpen: false,
       railOpen: false,
-      modal: null, // null | "themes" | "verify" | "profile"
+      aiAgentsEnabled: false,
+      aiMemoryModalAgent: null,
+      aiMemoryStatus: {},
+      aiMemoryLoading: {},
+      aiMemoryEvents: [],
+      homeDomain: "",
+      federationEnabled: false,
+      dmFederationPolicy: "peered_only",
+      federationPeers: [],
+      guestMode: false,
+      guestPeer: null,
+      guestEnteredChannelIds: [],
+      guestMinEpochByChannel: {},
+      channelMembersByChannel: {},
+      friendHandleInput: "",
+      modal: null, // null | "themes" | "verify" | "profile" | "new_group" | "group_members" | "ai_agents" | "campsite"
       verifyFingerprint: "",
+      verifyError: "",
       themeImportError: "",
       demoMode: false,
+      campsiteSource: "neighborhood", // "neighborhood" | "nexus"
+      campsiteView: "map", // "map" | "list"
+      campsiteRelayUrl: "",
+      campsiteQuery: "",
+      campsiteTag: "",
+      campsiteTheme: "",
+      campsiteMinOpenSeats: "",
+      campsiteCards: [],
+      campsiteEdges: [],
+      campsiteSelectedDomain: "",
+      campsiteLoading: false,
+      campsiteError: "",
+      campsiteTotal: 0,
+    };
+    this._campsiteCanvas = null;
+    this._lastCampsiteNodes = [];
+
+    while (this.root.firstChild) this.root.removeChild(this.root.firstChild);
+    const bannersHost = el("div", { className: "shell-banners-host" });
+    const viewHost = el("div", { className: "shell-view-host" });
+    const modalHost = el("div", { className: "shell-modal-host" });
+    this.root.appendChild(bannersHost);
+    this.root.appendChild(viewHost);
+    this.root.appendChild(modalHost);
+    this._shell = {
+      bannersHost,
+      viewHost,
+      modalHost,
+      mountedView: null,
+      authView: null,
+      authRefs: null,
+      authMode: null,
+      authPqAvailable: isPqAvailable(),
+      authMfaRequired: false,
+      workspace: null,
+      modalName: null,
+      campsiteRefs: null,
+      toyTimerRefs: null,
+      virtualList: null,
     };
 
     this.registerServiceWorker();
-    this.render();
+    if (
+      !isPqAvailable() &&
+      typeof globalThis.Worker === "function" &&
+      typeof globalThis.WebAssembly === "object"
+    ) {
+      this._pqInitPromise = this.initBrowserPqWorker();
+    }
+    this.render(RENDER_REGIONS.ALL);
+  }
+
+  async initBrowserPqWorker(options = {}) {
+    if (this._destroyed) return false;
+    if (isPqAvailable()) return true;
+    try {
+      const provider = await createWorkerPqProvider(options);
+      if (this._destroyed) {
+        if (provider && typeof provider.terminate === "function") {
+          try {
+            provider.terminate();
+          } catch {
+            // Ignore worker termination errors.
+          }
+        }
+        return false;
+      }
+      this._pqWorkerProvider = provider;
+      registerPqProvider(provider);
+      const mask =
+        this.state.view === "auth"
+          ? RENDER_REGIONS.BANNERS | RENDER_REGIONS.ALL
+          : RENDER_REGIONS.BANNERS;
+      this.render(mask);
+      if (this.state.modal === "campsite" && !this.state.demoMode) {
+        void this.refreshCampsiteDirectory();
+      }
+      return true;
+    } catch (err) {
+      if (!this._destroyed) {
+        this.setNotice(
+          "danger",
+          err?.message
+            ? `Failed to initialize PQ crypto worker: ${err.message}`
+            : "Failed to initialize post-quantum crypto worker (fail-closed).",
+        );
+      }
+      return false;
+    }
+  }
+
+  _zeroE2eeState(target = this._e2ee) {
+    if (!target) return;
+    zeroBytes(target.ikSigPriv);
+    zeroBytes(target.dkKemPriv);
+    zeroBytes(target.vaultDkKemPriv);
+    zeroBytes(target.vaultKey);
+    if (target.cekKeyring instanceof Map) {
+      for (const epochMap of target.cekKeyring.values()) {
+        if (epochMap instanceof Map) {
+          for (const cek of epochMap.values()) {
+            zeroBytes(cek);
+          }
+          epochMap.clear();
+        }
+      }
+      target.cekKeyring.clear();
+    }
+    target.peerKeysByDeviceId?.clear?.();
+    target.peerKeysByUserId?.clear?.();
+    target.tofuFingerprints?.clear?.();
+    target.deviceId = null;
+    target.vaultDeviceId = null;
+    target.ikSigPub = null;
+    target.ikSigPriv = null;
+    target.dkKemPub = null;
+    target.dkKemPriv = null;
+    target.vaultDkKemPriv = null;
+    target.vaultKey = null;
+  }
+
+  _bumpSessionEpoch() {
+    this._sessionEpoch += 1;
+    this._channelRefreshSeq.clear();
+    this._hydrateInflight.clear();
+    this._hydrateLastTs.clear();
+    return this._sessionEpoch;
+  }
+
+  _setCek(channelId, epoch, cek32) {
+    const chId = String(channelId || "");
+    const ep = Number(epoch);
+    if (!chId || !Number.isInteger(ep) || ep < 1) return;
+    if (!(cek32 instanceof Uint8Array) || cek32.byteLength !== 32) {
+      throw new Error("CEK must be 32 bytes");
+    }
+    let epochMap = this._e2ee.cekKeyring.get(chId);
+    if (!epochMap) {
+      epochMap = new Map();
+      this._e2ee.cekKeyring.set(chId, epochMap);
+    }
+    const existing = epochMap.get(ep);
+    if (existing) zeroBytes(existing);
+    epochMap.set(ep, new Uint8Array(cek32));
+  }
+
+  _getCek(channelId, epoch) {
+    const chId = String(channelId || "");
+    const ep = Number(epoch);
+    if (!chId || !Number.isInteger(ep) || ep < 1) return null;
+    return this._e2ee.cekKeyring.get(chId)?.get(ep) ?? null;
+  }
+
+  _getLatestCek(channelId) {
+    const chId = String(channelId || "");
+    const epochMap = this._e2ee.cekKeyring.get(chId);
+    if (!epochMap || epochMap.size === 0) return null;
+    let bestEpoch = -1;
+    let bestCek = null;
+    for (const [ep, cek] of epochMap.entries()) {
+      if (ep > bestEpoch) {
+        bestEpoch = ep;
+        bestCek = cek;
+      }
+    }
+    return bestCek ? { epoch: bestEpoch, cek: bestCek } : null;
+  }
+
+  destroy() {
+    this._destroyed = true;
+    this._bumpSessionEpoch();
+    this._stopToyTimerTick();
+    this._cancelAllP2pTransfers();
+    this._clearDmCallState();
+    clearMarkdownCache();
+    this._zeroE2eeState(this._e2ee);
+    if (this._homeE2ee) {
+      this._zeroE2eeState(this._homeE2ee);
+      this._homeE2ee = null;
+    }
+    if (this._pqWorkerProvider && typeof this._pqWorkerProvider.terminate === "function") {
+      try {
+        this._pqWorkerProvider.terminate();
+      } catch {
+        // Ignore worker termination errors.
+      }
+      this._pqWorkerProvider = null;
+    }
+    if (this._shell?.virtualList) {
+      this._shell.virtualList.destroy();
+      this._shell.virtualList = null;
+    }
+    this._campsiteCanvas = null;
+    this._lastCampsiteNodes = [];
+    if (this._shell) {
+      this._shell.workspace = null;
+      this._shell.campsiteRefs = null;
+      this._shell.toyTimerRefs = null;
+      this._shell.modalName = null;
+    }
   }
 
   registerServiceWorker() {
@@ -226,28 +957,2700 @@ export class CampfireApp {
 
   setNotice(kind, text) {
     this.state.notice = text ? { kind, text } : null;
-    this.render();
+    this.render(RENDER_REGIONS.BANNERS);
   }
 
-  async initEncryptedCache() {
-    const keyBytes = await generateAesKeyBytes();
-    this.cache = new EncryptedCache({ keyBytes });
+  async initEncryptedCache(options = {}) {
+    const keyBytes = options.keyBytes ?? (await generateAesKeyBytes());
+    this.cache = new EncryptedCache({ keyBytes, adapter: options.adapter ?? null });
+    await this.cache.purgeUnreadable();
   }
 
-  handleWsEvent(frame) {
-    if (frame.type === "presence_update" && frame.user_id) {
-      this.state.friends = this.state.friends.map((f) =>
-        f.id === frame.user_id ? { ...f, presence: frame.status } : f,
-      );
-      this.render();
-    } else if (frame.type === "cek_rotation_required") {
-      this.setNotice("warning", `Key rotation required for channel ${frame.channel_id ?? "unknown"} (epoch + 1).`);
+  _stopToyTimerTick() {
+    if (this._toyTimerInterval) {
+      clearInterval(this._toyTimerInterval);
+      this._toyTimerInterval = null;
     }
   }
 
-  async enterWorkspace({ user, demoMode = false }) {
+  _syncToyTimerTick() {
+    const chId = this.state.activeChannelId;
+    const toys = chId ? this.state.toysByChannel[chId] : null;
+    const isRunning = Boolean(this.state.toysOpen && toys?.timer?.status === "running");
+    if (isRunning && !this._toyTimerInterval && typeof setInterval === "function") {
+      this._toyTimerInterval = setInterval(() => {
+        const active = this.state.toysByChannel[this.state.activeChannelId];
+        if (!active || active.timer.status !== "running" || !this.state.toysOpen) {
+          this._stopToyTimerTick();
+          return;
+        }
+        if (computeTimerRemainingMs(active.timer, Date.now()) <= 0) {
+          active.timer = { ...active.timer, remainingMs: 0, status: "done", endsAtMs: null };
+          this._stopToyTimerTick();
+          this.render(RENDER_REGIONS.TOYS);
+          return;
+        }
+        this.render(RENDER_REGIONS.TOYS_TIMER);
+      }, 1000);
+    } else if (!isRunning) {
+      this._stopToyTimerTick();
+    }
+  }
+
+  getChannelToys(channelId = this.state.activeChannelId) {
+    if (!channelId) return createInitialToysState();
+    if (!this.state.toysByChannel[channelId]) {
+      this.state.toysByChannel[channelId] = createInitialToysState();
+    }
+    return this.state.toysByChannel[channelId];
+  }
+
+  applyChannelToyEvent(channelId, rawEvent, { appendMessage = false, author = null, isBot = false } = {}) {
+    const current = this.getChannelToys(channelId);
+    const res = applyToyEvent(current, rawEvent, Date.now());
+    if (!res.ok) {
+      this.setNotice("warning", res.error || "Rejected invalid toy_event payload.");
+      return res;
+    }
+    this.state.toysByChannel[channelId] = res.state;
+    if (appendMessage && channelId) {
+      const list = this.state.messagesByChannel[channelId] ?? [];
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, "0");
+      const mm = String(now.getMinutes()).padStart(2, "0");
+      list.push({
+        id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        author: author || this.state.user?.username || "you",
+        isBot,
+        time: `${hh}:${mm}`,
+        kind: "toy_event",
+        text: "",
+        toyEvent: res.event,
+        reactions: [],
+      });
+      this.state.messagesByChannel[channelId] = list;
+    }
+    this._syncToyTimerTick();
+    this.render(appendMessage ? (RENDER_REGIONS.TOYS | RENDER_REGIONS.MESSAGES) : RENDER_REGIONS.TOYS);
+    return res;
+  }
+
+  _upsertDmThread(raw) {
+    const normalized = normalizeDmThread(raw, this.state.user?.id);
+    if (!normalized) return;
+    const idx = this.state.dms.findIndex(
+      (d) => d.id === normalized.id || d.channelId === normalized.channelId,
+    );
+    if (idx >= 0) {
+      this.state.dms = this.state.dms.map((d, i) => (i === idx ? normalized : d));
+    } else {
+      this.state.dms = [...this.state.dms, normalized];
+    }
+  }
+
+  handleWsEvent(frame) {
+    if (!frame || typeof frame !== "object") return;
+    const payload = extractWsPayload(frame);
+    if (frame.type === "presence_update" && payload.user_id) {
+      this.state.friends = this.state.friends.map((f) =>
+        f.id === payload.user_id ? { ...f, presence: payload.status } : f,
+      );
+      this.render(RENDER_REGIONS.RIGHT_RAIL);
+    } else if (frame.type === "cek_rotation_required") {
+      const reason = typeof payload.reason === "string" && payload.reason.trim() ? payload.reason.trim() : "";
+      const reasonSuffix = reason ? ` — ${reason.replaceAll("_", " ")}` : "";
+      this.setNotice(
+        "warning",
+        `Key rotation required for channel ${payload.channel_id ?? "unknown"} (epoch + 1${reasonSuffix}).`,
+      );
+    } else if (frame.type === "cek_envelope_available") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      if (chId) {
+        const incomingEpoch = Number(payload.epoch);
+        if (Number.isFinite(incomingEpoch) && incomingEpoch > 0) {
+          this.state.channels = this.state.channels.map((c) =>
+            c.id === chId && incomingEpoch > (c.epoch ?? 0) ? { ...c, epoch: incomingEpoch } : c,
+          );
+          this.state.dms = this.state.dms.map((d) =>
+            d.channelId === chId && incomingEpoch > (d.epoch ?? 0) ? { ...d, epoch: incomingEpoch } : d,
+          );
+        }
+        const shouldRefresh =
+          chId === this.state.activeChannelId ||
+          this.state.guestEnteredChannelIds.includes(chId) ||
+          this.state.dms.some((d) => d.channelId === chId);
+        if (shouldRefresh) {
+          void this._refreshChannelEnvelopesAndMessages(chId);
+        }
+      }
+    } else if (frame.type === "guest_entered") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      const userId = payload.user_id ? String(payload.user_id) : "";
+      const homeDomain = sanitizePeerDomain(payload.home_domain || extractHandleDomain(payload.handle)) || "remote";
+      const displayName = sanitizeRemoteDisplay(payload.display_name || payload.handle || "guest", 64) || "guest";
+      const handle = formatCanonicalHandle(payload.handle || displayName, homeDomain);
+      if (chId && userId) {
+        const list = Array.isArray(this.state.channelMembersByChannel[chId])
+          ? this.state.channelMembersByChannel[chId]
+          : [];
+        const entry = {
+          id: userId,
+          username: displayName,
+          display_name: displayName,
+          handle,
+          home_domain: homeDomain,
+          is_remote: true,
+          is_guest: true,
+          min_epoch: Number(payload.min_epoch ?? 0),
+        };
+        const idx = list.findIndex((m) => String(m.id) === userId);
+        const nextList = idx >= 0 ? list.map((m, i) => (i === idx ? entry : m)) : [...list, entry];
+        this.state.channelMembersByChannel = {
+          ...this.state.channelMembersByChannel,
+          [chId]: nextList,
+        };
+      }
+      this.state.notice = { kind: "success", text: `${displayName} ${formatVisitorBadge(homeDomain)} joined.` };
+      this.render(RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.BANNERS);
+    } else if (frame.type === "guest_left") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      const userId = payload.user_id ? String(payload.user_id) : "";
+      const homeDomain = sanitizePeerDomain(payload.home_domain || extractHandleDomain(payload.handle)) || "remote";
+      const displayName = sanitizeRemoteDisplay(payload.display_name || payload.handle || "guest", 64) || "guest";
+      if (chId && userId && Array.isArray(this.state.channelMembersByChannel[chId])) {
+        this.state.channelMembersByChannel = {
+          ...this.state.channelMembersByChannel,
+          [chId]: this.state.channelMembersByChannel[chId].filter((m) => String(m.id) !== userId),
+        };
+      }
+      this.state.notice = { kind: "warning", text: `${displayName} ${formatVisitorBadge(homeDomain)} left.` };
+      this.render(RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.BANNERS);
+    } else if (frame.type === "peer_suspended") {
+      const suspendedDomain = sanitizePeerDomain(payload.peer_domain);
+      if (this.state.guestMode) {
+        const guestHome = sanitizePeerDomain(this.state.guestPeer?.homeDomain);
+        if (!suspendedDomain || suspendedDomain === guestHome) {
+          void this.returnHome({
+            noticeKind: "danger",
+            noticeText: "Access for your home community was suspended by this server. Returned home.",
+          });
+          return;
+        }
+      }
+      if (suspendedDomain) {
+        this.state.federationPeers = this.state.federationPeers.map((p) =>
+          p.domain === suspendedDomain ? { ...p, status: "suspended" } : p,
+        );
+        const updatedMembers = {};
+        for (const [chId, list] of Object.entries(this.state.channelMembersByChannel)) {
+          updatedMembers[chId] = (Array.isArray(list) ? list : []).filter(
+            (m) => sanitizePeerDomain(m.home_domain) !== suspendedDomain,
+          );
+        }
+        this.state.channelMembersByChannel = updatedMembers;
+      }
+      this.state.notice = {
+        kind: "danger",
+        text: `Peer ${suspendedDomain || "unknown"} was suspended — visiting guests evicted and key rotation required.`,
+      };
+      this.render(RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.BANNERS);
+    } else if (frame.type === "dm_thread_created" || frame.type === "dm_members_updated") {
+      this._upsertDmThread(payload);
+      this.render(
+        RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          (this.state.modal === "group_members" ? RENDER_REGIONS.MODAL : 0),
+      );
+    } else if (frame.type === "dm_removed") {
+      const removedIds = new Set();
+      if (payload.dm_id) removedIds.add(payload.dm_id);
+      if (payload.channel_id) removedIds.add(payload.channel_id);
+      if (removedIds.size > 0) {
+        const matched = this.state.dms.filter(
+          (d) => removedIds.has(d.id) || removedIds.has(d.channelId),
+        );
+        for (const d of matched) {
+          if (d.id) removedIds.add(d.id);
+          if (d.channelId) removedIds.add(d.channelId);
+        }
+        this.state.dms = this.state.dms.filter(
+          (d) => !removedIds.has(d.id) && !removedIds.has(d.channelId),
+        );
+        for (const id of removedIds) {
+          delete this.state.messagesByChannel[id];
+          delete this.state.toysByChannel[id];
+          this._shell?.virtualList?.clearChannel(id);
+        }
+        this._cancelAllP2pTransfers({ dmIds: removedIds });
+        const callRemoved = this._clearDmCallState({ dmIds: removedIds });
+        if (callRemoved && this.state.call?.connected && removedIds.has(this.state.call.channelId)) {
+          void this.livekit.leave().catch(() => {});
+        }
+        clearMarkdownCache();
+        const activeChanged = removedIds.has(this.state.activeChannelId);
+        if (activeChanged) {
+          this.state.activeChannelId = this.state.channels[0]?.id ?? this.state.dms[0]?.channelId ?? null;
+        }
+        this._syncToyTimerTick();
+        this.render(
+          RENDER_REGIONS.BANNERS |
+            RENDER_REGIONS.CALL_BAR |
+            RENDER_REGIONS.SIDEBAR |
+            RENDER_REGIONS.HEADER |
+            RENDER_REGIONS.MESSAGES |
+            RENDER_REGIONS.TOYS |
+            (activeChanged ? RENDER_REGIONS.COMPOSER : 0) |
+            RENDER_REGIONS.RIGHT_RAIL |
+            (this.state.modal === "group_members" ? RENDER_REGIONS.MODAL : 0),
+        );
+      }
+    } else if (frame.type === "dm_call_ring") {
+      this._handleDmCallRingEvent(payload);
+    } else if (frame.type === "dm_call_accept") {
+      this._handleDmCallAcceptEvent(payload);
+    } else if (frame.type === "dm_call_decline") {
+      this._handleDmCallDeclineEvent(payload);
+    } else if (frame.type === "dm_call_end" || frame.type === "dm_call_timeout") {
+      this._handleDmCallEndEvent(payload, { isTimeout: frame.type === "dm_call_timeout" });
+    } else if (frame.type === "dm_p2p_signal") {
+      void this._handleIncomingP2pSignal(payload);
+    } else if (frame.type === "jukebox_updated") {
+      const chId = payload.channel_id || "__global__";
+      const existing = this.state.jukeboxTracksByChannel[chId] ?? [];
+      if (payload.action === "deleted" && payload.track_id) {
+        this.state.jukeboxTracksByChannel[chId] = existing.filter((t) => t.id !== payload.track_id);
+      }
+    } else if (frame.type === "custom_room_updated") {
+      if (payload.action === "deleted" && payload.scene_id) {
+        this.state.customRooms = this.state.customRooms.filter((r) => r.scene_id !== payload.scene_id);
+      }
+    } else if (frame.type === "channel_updated") {
+      const chObj =
+        payload.channel && typeof payload.channel === "object"
+          ? payload.channel
+          : payload;
+      const chId = chObj.id ?? chObj.channel_id;
+      if (chId) {
+        const incomingAi = Array.isArray(chObj.ai_agents)
+          ? chObj.ai_agents.map(normalizeAiAgentBadge).filter(Boolean)
+          : null;
+        this.state.channels = this.state.channels.map((c) => {
+          if (c.id !== chId) return c;
+          const botNames = Array.isArray(chObj.bot_names) ? chObj.bot_names : (c.botNames ?? []);
+          const botCount = Number(chObj.bot_count ?? botNames.length ?? c.botCount ?? 0);
+          const hasBots = Boolean(chObj.has_bots ?? botCount > 0);
+          return {
+            ...c,
+            hasBots,
+            botCount,
+            botNames,
+            aiAgents: incomingAi !== null ? incomingAi : this._getChannelAiAgents(c),
+          };
+        });
+        this.render(
+          chId === this.state.activeChannelId
+            ? RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MESSAGES
+            : RENDER_REGIONS.SIDEBAR,
+        );
+      }
+    } else if (frame.type === "message_created") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      if (chId && !this.state.demoMode) {
+        void this._handleIncomingWsMessageCreated(chId, payload);
+      }
+    } else if (frame.type === "message_updated") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      if (chId && !this.state.demoMode) {
+        void this._handleIncomingWsMessageUpdated(chId, payload);
+      }
+    } else if (frame.type === "message_deleted") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      const msgId = payload.id || payload.message_id ? String(payload.id || payload.message_id) : "";
+      if (chId && msgId) {
+        const list = this.state.messagesByChannel[chId] ?? [];
+        const idx = list.findIndex((m) => m && String(m.id) === msgId);
+        if (idx >= 0) {
+          const next = list.map((m, i) =>
+            i === idx
+              ? {
+                  ...m,
+                  deleted: true,
+                  deleted_at: payload.deleted_at || new Date().toISOString(),
+                  text: "[Message deleted]",
+                  embed: null,
+                  poll: null,
+                  toyEvent: null,
+                }
+              : m,
+          );
+          this.state.messagesByChannel = { ...this.state.messagesByChannel, [chId]: next };
+          if (chId === this.state.activeChannelId) {
+            this.render(RENDER_REGIONS.MESSAGES);
+          }
+        }
+      }
+    } else if (frame.type === "server_settings_updated") {
+      if (typeof payload.ai_agents_enabled === "boolean") {
+        this.state.aiAgentsEnabled = payload.ai_agents_enabled;
+        if (this.state.modal === "ai_agents") this.render(RENDER_REGIONS.MODAL);
+      }
+    } else if (
+      frame.type === "ai_memory_request" ||
+      frame.type === "ai_memory_forget" ||
+      frame.type === "ai_memory_purge"
+    ) {
+      const selfId = this.state.user?.id ?? null;
+      const isSelfEvent = Boolean(selfId && payload.user_id && String(payload.user_id) === String(selfId));
+      const botId = payload.bot_user_id ? String(payload.bot_user_id) : "";
+      const action =
+        frame.type === "ai_memory_request"
+          ? "view"
+          : frame.type === "ai_memory_forget"
+            ? "forget"
+            : "ban_purge";
+      // Record metadata only — never leak other users' IDs, memory data, or secrets.
+      this.state.aiMemoryEvents = [
+        ...this.state.aiMemoryEvents.slice(-(MAX_AI_MEMORY_EVENTS - 1)),
+        {
+          type: frame.type,
+          action,
+          bot_user_id: botId || null,
+          isSelf: isSelfEvent,
+          receivedAt: new Date().toISOString(),
+        },
+      ];
+      if (isSelfEvent && botId) {
+        const msg =
+          action === "view"
+            ? "Memory view request queued for AI agent."
+            : action === "forget"
+              ? "Memory forget request queued for AI agent."
+              : "Memory purge requested for AI agent.";
+        this.state.aiMemoryStatus = {
+          ...this.state.aiMemoryStatus,
+          [botId]: {
+            ...(this.state.aiMemoryStatus[botId] ?? {}),
+            kind: action === "view" ? "warning" : "success",
+            action,
+            status: "pending",
+            text: msg,
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      }
+      if (this.state.modal === "ai_agents") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  _getChannelAiAgents(ch) {
+    if (!ch || ch.kind !== "text") return [];
+    const list = Array.isArray(ch.aiAgents)
+      ? ch.aiAgents
+      : Array.isArray(ch.ai_agents)
+        ? ch.ai_agents
+        : [];
+    return list.map(normalizeAiAgentBadge).filter(Boolean);
+  }
+
+  _resolveAiAgentForMessage(message, ch) {
+    if (!message || typeof message !== "object") return null;
+    const agents = this._getChannelAiAgents(ch);
+    if (!agents.length) return null;
+    const senderId = message.sender_user_id ?? message.senderId ?? null;
+    if (!senderId) return null;
+    return agents.find((a) => a.bot_user_id === String(senderId)) ?? null;
+  }
+
+  openAiAgentsModal(agent = null) {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "AI agent controls are disabled in guest mode.");
+      return;
+    }
+    this.state.aiMemoryModalAgent = agent ? normalizeAiAgentBadge(agent) : null;
+    this.state.modal = "ai_agents";
+    this.render(RENDER_REGIONS.MODAL);
+  }
+
+  async requestViewAiMemories(botId, { refresh = false } = {}) {
+    const id = String(botId || "").trim();
+    if (!id) return null;
+    this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: true };
+    this.render(RENDER_REGIONS.MODAL);
+    try {
+      const res = await this.api.viewMyAiMemories(id, { refresh });
+      const status = res?.status === "fulfilled" ? "fulfilled" : "pending";
+      const responseJson =
+        res && typeof res.response_json === "object" && res.response_json !== null
+          ? res.response_json
+          : null;
+      const text =
+        status === "fulfilled"
+          ? responseJson
+            ? "Agent returned your stored memory snapshot."
+            : "No stored memories reported by this agent."
+          : "View request queued — waiting for AI agent to respond.";
+      this.state.aiMemoryStatus = {
+        ...this.state.aiMemoryStatus,
+        [id]: {
+          kind: status === "fulfilled" ? "success" : "warning",
+          action: "view",
+          status,
+          responseJson,
+          text,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      return res;
+    } catch (err) {
+      this.state.aiMemoryStatus = {
+        ...this.state.aiMemoryStatus,
+        [id]: {
+          kind: "danger",
+          action: "view",
+          status: "error",
+          responseJson: null,
+          text: err?.message || "Failed to request AI agent memories.",
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      return null;
+    } finally {
+      this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: false };
+      this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async requestForgetAiMemories(botId) {
+    const id = String(botId || "").trim();
+    if (!id) return null;
+    this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: true };
+    this.render(RENDER_REGIONS.MODAL);
+    try {
+      const res = await this.api.forgetMyAiMemories(id);
+      const status = res?.status === "fulfilled" ? "fulfilled" : "pending";
+      const text =
+        status === "fulfilled"
+          ? "AI agent confirmed deletion of your stored memories."
+          : "Forget request queued — AI agent instructed to delete your memories.";
+      this.state.aiMemoryStatus = {
+        ...this.state.aiMemoryStatus,
+        [id]: {
+          kind: "success",
+          action: "forget",
+          status,
+          responseJson: null,
+          text,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      return res;
+    } catch (err) {
+      this.state.aiMemoryStatus = {
+        ...this.state.aiMemoryStatus,
+        [id]: {
+          kind: "danger",
+          action: "forget",
+          status: "error",
+          responseJson: null,
+          text: err?.message || "Failed to request AI agent memory deletion.",
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      return null;
+    } finally {
+      this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: false };
+      this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async createGroupDmFromDraft() {
+    const uniqueIds = Array.from(new Set(this.state.groupDraftMemberIds));
+    if (uniqueIds.length < MIN_GROUP_DM_PICK || uniqueIds.length > MAX_GROUP_DM_PICK) {
+      this.setNotice("warning", `Select between ${MIN_GROUP_DM_PICK} and ${MAX_GROUP_DM_PICK} friends for a group DM.`);
+      return;
+    }
+    if (this.state.demoMode) {
+      const selfId = this.state.user?.id || "demo-user";
+      const selfName = this.state.user?.username || "wanderer";
+      const picked = this.state.friends.filter((f) => uniqueIds.includes(f.id));
+      if (picked.some((f) => f.isRemote || f.is_remote || isRemoteHandle(f.handle, this.state.homeDomain))) {
+        this.setNotice("warning", FEDERATION_ERROR_MESSAGES.federated_group_dms_not_supported);
+        return;
+      }
+      const id = `dm-group-${Date.now()}`;
+      const newDm = normalizeDmThread(
+        {
+          dm_id: id,
+          channel_id: id,
+          is_group: true,
+          owner_id: selfId,
+          participants: [
+            { id: selfId, username: selfName, presence: "online" },
+            ...picked.map((f) => ({ id: f.id, username: f.username, handle: f.handle, presence: f.presence })),
+          ],
+          unread_count: 0,
+        },
+        selfId,
+      );
+      this.state.dms = [...this.state.dms, newDm];
+      this.state.activeChannelId = newDm.channelId;
+      this.state.groupDraftMemberIds = [];
+      this.state.modal = null;
+      this.state.notice = { kind: "success", text: `Created group DM (${newDm.memberCount} members).` };
+      this.render(
+        RENDER_REGIONS.BANNERS |
+          RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          RENDER_REGIONS.MESSAGES |
+          RENDER_REGIONS.TOYS |
+          RENDER_REGIONS.RIGHT_RAIL |
+          RENDER_REGIONS.COMPOSER |
+          RENDER_REGIONS.MODAL,
+      );
+      return;
+    }
+    try {
+      const created = await this.api.createGroupDm(uniqueIds, null);
+      const normalized = normalizeDmThread(created, this.state.user?.id);
+      if (normalized) {
+        this._upsertDmThread(created);
+        this.state.activeChannelId = normalized.channelId;
+      }
+      this.state.groupDraftMemberIds = [];
+      this.state.modal = null;
+      this.state.notice = { kind: "success", text: "Group DM created." };
+      this.render(
+        RENDER_REGIONS.BANNERS |
+          RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          RENDER_REGIONS.MESSAGES |
+          RENDER_REGIONS.TOYS |
+          RENDER_REGIONS.RIGHT_RAIL |
+          RENDER_REGIONS.COMPOSER |
+          RENDER_REGIONS.MODAL,
+      );
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to create group DM."));
+    }
+  }
+
+  async sendFriendRequest(rawHandle) {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "Friends are disabled while visiting a federated server.");
+      return null;
+    }
+    const handle = String(rawHandle ?? "").replace(CONTROL_CHARS_RE, "").trim().toLowerCase();
+    if (!handle) return null;
+    if (this.state.demoMode) {
+      const canonical = formatCanonicalHandle(handle, this.state.homeDomain || "campfire.local");
+      const domain = extractHandleDomain(canonical);
+      const isRemote = isRemoteHandle(canonical, this.state.homeDomain || "campfire.local");
+      const displayUser = canonical.split("@")[0];
+      const friend = {
+        id: `u-req-${Date.now()}`,
+        username: displayUser,
+        handle: canonical,
+        home_domain: domain || this.state.homeDomain || "campfire.local",
+        is_remote: isRemote,
+        isRemote,
+        status: "pending_out",
+        presence: "offline",
+        isBot: false,
+      };
+      this.state.friends = [...this.state.friends, friend];
+      this.state.friendHandleInput = "";
+      this.state.notice = { kind: "success", text: `Friend request sent to ${canonical}.` };
+      this.render(RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.BANNERS);
+      return friend;
+    }
+    try {
+      const res = await this.api.sendFriendRequest(handle);
+      const canonical = formatCanonicalHandle(
+        res?.peer_handle || handle,
+        res?.peer_domain || this.state.homeDomain,
+      );
+      const domain = sanitizePeerDomain(res?.peer_domain || extractHandleDomain(canonical));
+      const isRemote = isRemoteHandle(canonical, this.state.homeDomain);
+      const entry = {
+        id: res?.peer_user_id || res?.id || canonical,
+        username: sanitizeRemoteDisplay(res?.display_name || res?.username || canonical.split("@")[0], 64),
+        handle: canonical,
+        home_domain: domain,
+        is_remote: isRemote,
+        isRemote,
+        status: res?.status || "pending_out",
+        presence: res?.presence || "offline",
+        isBot: Boolean(res?.is_bot),
+      };
+      const exists = this.state.friends.some((f) => f.id === entry.id || f.handle === entry.handle);
+      this.state.friends = exists
+        ? this.state.friends.map((f) => (f.id === entry.id || f.handle === entry.handle ? entry : f))
+        : [...this.state.friends, entry];
+      this.state.friendHandleInput = "";
+      this.state.notice = { kind: "success", text: `Friend request sent to ${canonical}.` };
+      this.render(RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.BANNERS);
+      return res;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to send friend request."));
+      return null;
+    }
+  }
+
+  async startDmWithFriend(friend) {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "Direct messages are disabled while visiting a federated server.");
+      return null;
+    }
+    if (!friend) return null;
+    if (this.state.demoMode) {
+      const existing = this.state.dms.find((d) => !d.is_group && d.handle === friend.handle);
+      if (existing) {
+        this.state.activeChannelId = existing.channelId;
+        this.render(
+          RENDER_REGIONS.SIDEBAR |
+            RENDER_REGIONS.HEADER |
+            RENDER_REGIONS.MESSAGES |
+            RENDER_REGIONS.TOYS |
+            RENDER_REGIONS.RIGHT_RAIL |
+            RENDER_REGIONS.COMPOSER,
+        );
+        return existing;
+      }
+      const dm = normalizeDmThread(
+        {
+          dm_id: `dm-${Date.now()}`,
+          channel_id: `ch-dm-${Date.now()}`,
+          is_group: false,
+          peer: friend.username,
+          handle: friend.handle,
+          presence: friend.presence,
+          participants: [
+            {
+              id: friend.id,
+              username: friend.username,
+              handle: friend.handle,
+              presence: friend.presence,
+            },
+          ],
+        },
+        this.state.user?.id,
+      );
+      this.state.dms = [...this.state.dms, dm];
+      this.state.activeChannelId = dm.channelId;
+      this.render(
+        RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          RENDER_REGIONS.MESSAGES |
+          RENDER_REGIONS.TOYS |
+          RENDER_REGIONS.RIGHT_RAIL |
+          RENDER_REGIONS.COMPOSER,
+      );
+      return dm;
+    }
+    try {
+      const created = await this.api.createDm(
+        friend.handle ? { peerHandle: friend.handle } : { peerUserId: friend.id },
+      );
+      const normalized = normalizeDmThread(created, this.state.user?.id);
+      if (normalized) {
+        this._upsertDmThread(created);
+        this.state.activeChannelId = normalized.channelId;
+      }
+      this.render(
+        RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          RENDER_REGIONS.MESSAGES |
+          RENDER_REGIONS.TOYS |
+          RENDER_REGIONS.RIGHT_RAIL |
+          RENDER_REGIONS.COMPOSER,
+      );
+      return created;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to open direct message."));
+      return null;
+    }
+  }
+
+  async selectChannel(channelId) {
+    if (!channelId) return;
+    const prevChannelId = this.state.activeChannelId;
+    if (
+      this.state.guestMode &&
+      prevChannelId &&
+      prevChannelId !== channelId &&
+      this.state.guestEnteredChannelIds.includes(prevChannelId)
+    ) {
+      await this.api.guestLeaveChannel(prevChannelId).catch(() => {});
+      this.state.guestEnteredChannelIds = this.state.guestEnteredChannelIds.filter(
+        (id) => id !== prevChannelId,
+      );
+      const nextMinEpochs = { ...this.state.guestMinEpochByChannel };
+      delete nextMinEpochs[prevChannelId];
+      this.state.guestMinEpochByChannel = nextMinEpochs;
+    }
+    this.state.activeChannelId = channelId;
+    this.state.sidebarOpen = false;
+    const ch = this.state.channels.find((c) => c.id === channelId);
+    if (ch) ch.unread = 0;
+    const dm = this.state.dms.find((d) => d.channelId === channelId);
+    if (dm) dm.unread = 0;
+    if (this.state.guestMode && ch) {
+      await this.enterGuestChannel(channelId);
+    } else if (
+      !this.state.demoMode &&
+      !this.state.guestMode &&
+      (this.state.accessToken || this.api.getAccessToken?.())
+    ) {
+      void this._refreshChannelEnvelopesAndMessages(channelId);
+    }
+    this._syncToyTimerTick();
+    this.render(
+      RENDER_REGIONS.SIDEBAR |
+        RENDER_REGIONS.HEADER |
+        RENDER_REGIONS.MESSAGES |
+        RENDER_REGIONS.TOYS |
+        RENDER_REGIONS.RIGHT_RAIL |
+        RENDER_REGIONS.COMPOSER,
+    );
+  }
+
+  _resolveAuthorInfo(rawMessage) {
+    const authorId = rawMessage?.author_id ? String(rawMessage.author_id) : "";
+    const senderDeviceId = rawMessage?.sender_device_id ? String(rawMessage.sender_device_id) : "";
+    const userObj = authorId ? this.state.usersById?.[authorId] : null;
+    const keyEntry = senderDeviceId ? this._e2ee.peerKeysByDeviceId.get(senderDeviceId) : null;
+    const fallbackName = rawMessage?.author_username || rawMessage?.author || "member";
+    return {
+      authorId,
+      author: sanitizeRemoteDisplay(
+        userObj?.username || userObj?.display_name || keyEntry?.username || fallbackName,
+        64,
+      ),
+      isBot: Boolean(userObj?.is_bot ?? keyEntry?.isBot ?? rawMessage?.is_bot),
+      home_domain: sanitizePeerDomain(
+        userObj?.home_domain || keyEntry?.homeDomain || rawMessage?.home_domain || rawMessage?.author_home_domain,
+      ),
+      is_remote: Boolean(userObj?.is_remote ?? rawMessage?.is_remote),
+      is_guest: Boolean(keyEntry?.isGuest ?? rawMessage?.is_guest),
+    };
+  }
+
+  async _hydrateChannelKeysAndCek(channelId, { force = false } = {}) {
+    if (!channelId || !this.api || typeof this.api.listAllChannelKeys !== "function") return;
+    if (!this._e2ee.deviceId || !this._e2ee.dkKemPriv) return;
+    const chId = String(channelId);
+    const existingInflight = this._hydrateInflight.get(chId);
+    if (existingInflight) return existingInflight;
+    const lastTs = this._hydrateLastTs.get(chId) ?? 0;
+    if (!force && lastTs > 0 && Date.now() - lastTs < HYDRATE_COOLDOWN_MS) {
+      return;
+    }
+
+    const sessionEpoch = this._sessionEpoch;
+    const promise = (async () => {
+      const rawKeys = await this.api.listAllChannelKeys(chId);
+      if (sessionEpoch !== this._sessionEpoch) return;
+      const nextByDevice = new Map();
+      const nextByUser = new Map();
+      let tofuMismatchDetected = false;
+
+      for (const item of Array.isArray(rawKeys) ? rawKeys : []) {
+        if (!item || !item.device_id || !item.ik_sig_pub || !item.dk_kem_pub || !item.device_self_sig) {
+          continue;
+        }
+        const devId = String(item.device_id);
+        const userId = String(item.user_id || "");
+        let ikSigPub;
+        let dkKemPub;
+        let selfSig;
+        try {
+          ikSigPub = fromBase64(item.ik_sig_pub);
+          dkKemPub = fromBase64(item.dk_kem_pub);
+          selfSig = fromBase64(item.device_self_sig);
+        } catch {
+          continue;
+        }
+        const sigOk = await verifyDeviceSelfSig(devId, ikSigPub, dkKemPub, selfSig);
+        if (sessionEpoch !== this._sessionEpoch) return;
+        if (!sigOk) continue;
+
+        const fp = await sha384Hex(ikSigPub);
+        if (sessionEpoch !== this._sessionEpoch) return;
+        const pinned = this._e2ee.tofuFingerprints.get(devId);
+        if (pinned && pinned !== fp) {
+          tofuMismatchDetected = true;
+          continue;
+        }
+        if (!pinned) {
+          this._e2ee.tofuFingerprints.set(devId, fp);
+        }
+
+        const entry = {
+          userId,
+          username: sanitizeRemoteDisplay(item.username || "member", 64),
+          deviceId: devId,
+          ikSigPub,
+          dkKemPub,
+          homeDomain: sanitizePeerDomain(item.home_domain || ""),
+          isBot: Boolean(item.is_bot),
+          isGuest: Boolean(item.is_guest),
+          fingerprint: fp,
+        };
+        nextByDevice.set(devId, entry);
+        if (userId) {
+          const list = nextByUser.get(userId) ?? [];
+          list.push(entry);
+          nextByUser.set(userId, list);
+        }
+      }
+
+      // Ensure our own active device stays resolvable locally even before server list refresh.
+      if (this._e2ee.deviceId && this._e2ee.ikSigPub && this._e2ee.dkKemPub && !nextByDevice.has(this._e2ee.deviceId)) {
+        const ownFp = await sha384Hex(this._e2ee.ikSigPub);
+        if (sessionEpoch !== this._sessionEpoch) return;
+        const selfEntry = {
+          userId: String(this.state.user?.id || ""),
+          username: sanitizeRemoteDisplay(this.state.user?.username || "you", 64),
+          deviceId: this._e2ee.deviceId,
+          ikSigPub: this._e2ee.ikSigPub,
+          dkKemPub: this._e2ee.dkKemPub,
+          homeDomain: sanitizePeerDomain(this.state.homeDomain || ""),
+          isBot: false,
+          isGuest: Boolean(this.state.guestMode),
+          fingerprint: ownFp,
+        };
+        nextByDevice.set(this._e2ee.deviceId, selfEntry);
+        if (selfEntry.userId) {
+          const list = nextByUser.get(selfEntry.userId) ?? [];
+          list.push(selfEntry);
+          nextByUser.set(selfEntry.userId, list);
+        }
+      }
+
+      if (sessionEpoch !== this._sessionEpoch) return;
+      this._e2ee.peerKeysByDeviceId = nextByDevice;
+      this._e2ee.peerKeysByUserId = nextByUser;
+      if (tofuMismatchDetected) {
+        this.setNotice(
+          "warning",
+          "Warning: One or more peer device identity keys changed (TOFU fingerprint mismatch) and were rejected.",
+        );
+      }
+
+      if (typeof this.api.getMyEnvelopes !== "function") return;
+      const deviceTargets = [
+        {
+          deviceId: this._e2ee.deviceId,
+          privKey: this._e2ee.dkKemPriv,
+          pubKey: this._e2ee.dkKemPub,
+        },
+      ];
+      if (
+        this._e2ee.vaultDeviceId &&
+        this._e2ee.vaultDeviceId !== this._e2ee.deviceId &&
+        this._e2ee.vaultDkKemPriv
+      ) {
+        deviceTargets.push({
+          deviceId: this._e2ee.vaultDeviceId,
+          privKey: this._e2ee.vaultDkKemPriv,
+          pubKey: null,
+        });
+      }
+
+      for (const target of deviceTargets) {
+        const envs = await this.api
+          .getMyEnvelopes(chId, { deviceId: target.deviceId })
+          .catch(() => []);
+        if (sessionEpoch !== this._sessionEpoch) return;
+        if (!Array.isArray(envs)) continue;
+        for (const env of envs) {
+          if (!env || !env.sender_device_id || !env.epoch) continue;
+          const senderEntry = this._e2ee.peerKeysByDeviceId.get(String(env.sender_device_id));
+          if (!senderEntry?.ikSigPub) continue;
+          let cek = null;
+          try {
+            cek = await unwrapCekEnvelope({
+              envelope: env,
+              channelId: chId,
+              recipientDeviceId: target.deviceId,
+              recipientDkKemPriv: target.privKey,
+              recipientDkKemPub: target.pubKey,
+              senderIkSigPub: senderEntry.ikSigPub,
+            });
+            if (sessionEpoch !== this._sessionEpoch) {
+              zeroBytes(cek);
+              return;
+            }
+            if (cek instanceof Uint8Array && cek.byteLength === 32) {
+              this._setCek(chId, Number(env.epoch), cek);
+            }
+          } catch {
+            // Fail closed on invalid envelope signature, KEM failure, or invalid CEK length.
+          } finally {
+            zeroBytes(cek);
+          }
+        }
+      }
+    })();
+
+    this._hydrateInflight.set(chId, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this._hydrateInflight.get(chId) === promise) {
+        this._hydrateInflight.delete(chId);
+      }
+      if (sessionEpoch === this._sessionEpoch) {
+        this._hydrateLastTs.set(chId, Date.now());
+      }
+    }
+  }
+
+  async wrapAndUploadCekForChannel(
+    channelId,
+    epoch,
+    cek,
+    { excludedUserId = null, excludedDeviceId = null } = {},
+  ) {
+    if (!channelId || !this._e2ee.deviceId || !this._e2ee.ikSigPriv) {
+      throw new Error("Active post-quantum device identity is required to wrap CEK envelopes.");
+    }
+    const keys = await this.api.listAllChannelKeys(channelId);
+    const exclUser = excludedUserId ? String(excludedUserId) : null;
+    const exclDevice = excludedDeviceId ? String(excludedDeviceId) : null;
+    const wrapped = [];
+    let tofuMismatchDetected = false;
+
+    for (const item of Array.isArray(keys) ? keys : []) {
+      if (!item?.device_id || !item.ik_sig_pub || !item.dk_kem_pub || !item.device_self_sig) {
+        continue;
+      }
+      if (item.revoked_at || item.is_revoked) continue;
+      const devId = String(item.device_id);
+      const userId = String(item.user_id || "");
+      if (exclUser && userId === exclUser) continue;
+      if (exclDevice && devId === exclDevice) continue;
+      let ikSigPub;
+      let dkKemPub;
+      let selfSig;
+      try {
+        ikSigPub = fromBase64(item.ik_sig_pub);
+        dkKemPub = fromBase64(item.dk_kem_pub);
+        selfSig = fromBase64(item.device_self_sig);
+      } catch {
+        continue;
+      }
+      const ok = await verifyDeviceSelfSig(devId, ikSigPub, dkKemPub, selfSig);
+      if (!ok) continue;
+
+      const fp = await sha384Hex(ikSigPub);
+      const pinned = this._e2ee.tofuFingerprints.get(devId);
+      if (pinned && pinned !== fp) {
+        tofuMismatchDetected = true;
+        continue;
+      }
+      if (!pinned) {
+        this._e2ee.tofuFingerprints.set(devId, fp);
+      }
+
+      const env = await wrapCekEnvelope({
+        channelId,
+        epoch,
+        cek,
+        senderDeviceId: this._e2ee.deviceId,
+        senderIkSigPriv: this._e2ee.ikSigPriv,
+        recipientDeviceId: devId,
+        recipientDkKemPub: dkKemPub,
+      });
+      wrapped.push(env);
+    }
+
+    if (tofuMismatchDetected) {
+      this.setNotice(
+        "warning",
+        "Warning: One or more recipient device identity keys changed (TOFU fingerprint mismatch) and were excluded from CEK wrapping.",
+      );
+    }
+
+    const batchSize = 200;
+    let totalStored = 0;
+    try {
+      for (let i = 0; i < wrapped.length; i += batchSize) {
+        const batch = wrapped.slice(i, i + batchSize);
+        const res = await this.api.uploadEnvelopes(channelId, {
+          epoch,
+          sender_device_id: this._e2ee.deviceId,
+          envelopes: batch,
+        });
+        totalStored += Number(res?.stored_count ?? batch.length);
+      }
+    } catch (err) {
+      if (err?.status === 409) {
+        this.setNotice(
+          "warning",
+          "Channel key epoch conflict (409) — refresh channel keys before retrying CEK envelope upload.",
+        );
+      } else if (err?.status === 429) {
+        this.setNotice(
+          "warning",
+          "Rate limited (429) while uploading CEK envelopes — please wait briefly and retry.",
+        );
+      } else {
+        this.setNotice("danger", err?.message || "Failed to upload CEK envelopes.");
+      }
+      throw err;
+    }
+    return { totalWrapped: wrapped.length, totalStored };
+  }
+
+  async _decryptRawMessage(channelId, rawMessage) {
+    const info = this._resolveAuthorInfo(rawMessage);
+    const baseMsg = {
+      id: rawMessage.id,
+      channel_id: channelId,
+      author_id: info.authorId,
+      sender_device_id: rawMessage.sender_device_id ? String(rawMessage.sender_device_id) : "",
+      epoch: Number(rawMessage.epoch ?? 0),
+      author: info.author,
+      home_domain: info.home_domain,
+      is_remote: info.is_remote,
+      is_guest: info.is_guest,
+      isBot: info.isBot,
+      time: formatMessageTime(rawMessage.created_at),
+      edited_at: rawMessage.edited_at ?? null,
+      deleted_at: rawMessage.deleted_at ?? null,
+      reactions: Array.isArray(rawMessage.reactions) ? rawMessage.reactions : [],
+      attachments: Array.isArray(rawMessage.attachments)
+        ? rawMessage.attachments.map(normalizeAttachmentSummary).filter(Boolean)
+        : [],
+    };
+    if (rawMessage.deleted_at) {
+      return {
+        ...baseMsg,
+        deleted: true,
+        verified: false,
+        text: "[Message deleted]",
+      };
+    }
+    const cek = this._getCek(channelId, Number(rawMessage.epoch));
+    const senderEntry = baseMsg.sender_device_id
+      ? this._e2ee.peerKeysByDeviceId.get(baseMsg.sender_device_id)
+      : null;
+    if (!cek || !senderEntry?.ikSigPub) {
+      return {
+        ...baseMsg,
+        ok: false,
+        verified: false,
+        decryptError: "missing_key",
+        text: "[Encrypted message — PQ key envelope pending]",
+      };
+    }
+    if (!senderEntry.userId || !info.authorId || senderEntry.userId !== info.authorId) {
+      return {
+        ...baseMsg,
+        ok: false,
+        verified: false,
+        decryptError: "sender_identity_mismatch",
+        text: "[Sender identity mismatch — message rejected]",
+      };
+    }
+
+    let res;
+    try {
+      res = await decryptAndVerifyMessage({
+        rawMessage,
+        channelId,
+        cek,
+        senderIkSigPub: senderEntry.ikSigPub,
+      });
+    } catch {
+      return {
+        ...baseMsg,
+        ok: false,
+        verified: false,
+        decryptError: "decrypt_failed",
+        text: "[Encrypted message — decryption failed]",
+      };
+    }
+
+    if (res?.deleted) {
+      return {
+        ...baseMsg,
+        ok: true,
+        deleted: true,
+        verified: Boolean(res.verified),
+        text: "[Message deleted]",
+      };
+    }
+    if (!res?.ok) {
+      const errCode = res?.error || "decrypt_failed";
+      const isSigFail =
+        errCode.includes("sig") || errCode === "invalid_signature" || errCode === "signature_invalid";
+      return {
+        ...baseMsg,
+        ok: false,
+        verified: false,
+        decryptError: errCode,
+        text: isSigFail
+          ? "[Signature verification failed — message rejected]"
+          : "[Encrypted message — decryption failed]",
+      };
+    }
+
+    const payloadObj = res.payload && typeof res.payload === "object" ? res.payload : {};
+    const kind = res.kind || payloadObj.kind || "text";
+    const msg = {
+      ...baseMsg,
+      ok: true,
+      verified: Boolean(res.verified),
+      kind,
+      text: typeof res.text === "string" ? res.text : (payloadObj.body ?? payloadObj.text ?? ""),
+    };
+    if (res.edited && !msg.edited_at) {
+      msg.edited_at = rawMessage.edited_at || "edited";
+    }
+    if (kind === "toy_event" && payloadObj.toy_event) {
+      msg.toyEvent = payloadObj.toy_event;
+    } else if (kind === "toy_event" && payloadObj.event) {
+      msg.toyEvent = payloadObj.event;
+    }
+    if (payloadObj.embed && typeof payloadObj.embed === "object") {
+      msg.embed = payloadObj.embed;
+    }
+    if (payloadObj.poll && typeof payloadObj.poll === "object") {
+      msg.poll = payloadObj.poll;
+    }
+    return msg;
+  }
+
+  _mergeChannelMessages(existingList, incomingList) {
+    const existing = Array.isArray(existingList) ? existingList : [];
+    const incoming = Array.isArray(incomingList) ? incomingList : [];
+    if (existing.length === 0) return incoming;
+    const byId = new Map();
+    for (const m of existing) {
+      if (m && m.id !== undefined && m.id !== null) {
+        byId.set(String(m.id), m);
+      }
+    }
+    const merged = [];
+    const seen = new Set();
+    for (const inc of incoming) {
+      if (!inc || inc.id === undefined || inc.id === null) continue;
+      const id = String(inc.id);
+      seen.add(id);
+      const prev = byId.get(id);
+      if (!prev) {
+        merged.push(inc);
+        continue;
+      }
+      if (prev.deleted || prev.deleted_at) {
+        merged.push(inc.deleted || inc.deleted_at ? inc : prev);
+        continue;
+      }
+      if (inc.deleted || inc.deleted_at) {
+        merged.push(inc);
+        continue;
+      }
+      const prevEdit = prev.edited_at ? Date.parse(String(prev.edited_at)) : NaN;
+      const incEdit = inc.edited_at ? Date.parse(String(inc.edited_at)) : NaN;
+      if (Number.isFinite(prevEdit) && (!Number.isFinite(incEdit) || prevEdit > incEdit)) {
+        merged.push(prev);
+        continue;
+      }
+      if (prev.edited_at && !inc.edited_at) {
+        merged.push(prev);
+        continue;
+      }
+      if (prev.verified && !inc.verified && inc.decryptError) {
+        merged.push(prev);
+        continue;
+      }
+      merged.push(inc);
+    }
+    for (const prev of existing) {
+      if (!prev || prev.id === undefined || prev.id === null) continue;
+      const id = String(prev.id);
+      if (!seen.has(id)) {
+        merged.push(prev);
+      }
+    }
+    return merged;
+  }
+
+  async _handleIncomingWsMessageCreated(channelId, payload) {
+    if (!payload?.id) return;
+    if (!this._e2ee.ikSigPriv) return;
+    const sessionEpoch = this._sessionEpoch;
+    let decrypted = await this._decryptRawMessage(channelId, payload);
+    if (sessionEpoch !== this._sessionEpoch) return;
+    if (decrypted.decryptError === "missing_key") {
+      await this._hydrateChannelKeysAndCek(channelId, { force: false }).catch(() => {});
+      if (sessionEpoch !== this._sessionEpoch) return;
+      decrypted = await this._decryptRawMessage(channelId, payload);
+      if (sessionEpoch !== this._sessionEpoch) return;
+    }
+    const existing = this.state.messagesByChannel[channelId] ?? [];
+    if (existing.some((m) => m && String(m.id) === String(decrypted.id))) {
+      return;
+    }
+    this.state.messagesByChannel = {
+      ...this.state.messagesByChannel,
+      [channelId]: [...existing, decrypted],
+    };
+    if (channelId === this.state.activeChannelId) {
+      this.render(RENDER_REGIONS.MESSAGES);
+    } else {
+      this.state.channels = this.state.channels.map((c) =>
+        c.id === channelId ? { ...c, unread: (c.unread || 0) + 1 } : c,
+      );
+      this.render(RENDER_REGIONS.SIDEBAR);
+    }
+  }
+
+  async _handleIncomingWsMessageUpdated(channelId, payload) {
+    if (!payload?.id || !this._e2ee.ikSigPriv) return;
+    const sessionEpoch = this._sessionEpoch;
+    const raw = { ...payload, edited_at: payload.edited_at || new Date().toISOString() };
+    let decrypted = await this._decryptRawMessage(channelId, raw);
+    if (sessionEpoch !== this._sessionEpoch) return;
+    if (decrypted.decryptError === "missing_key") {
+      await this._hydrateChannelKeysAndCek(channelId, { force: false }).catch(() => {});
+      if (sessionEpoch !== this._sessionEpoch) return;
+      decrypted = await this._decryptRawMessage(channelId, raw);
+      if (sessionEpoch !== this._sessionEpoch) return;
+    }
+    const existing = this.state.messagesByChannel[channelId] ?? [];
+    const idx = existing.findIndex((m) => m && String(m.id) === String(decrypted.id));
+    if (idx >= 0) {
+      const prev = existing[idx];
+      if (!decrypted.ok || !prev.author_id || prev.author_id !== decrypted.author_id) {
+        this.setNotice(
+          "warning",
+          "Rejected tampered or unverified message edit; preserved original message text.",
+        );
+        return;
+      }
+      const next = existing.map((m, i) =>
+        i === idx
+          ? {
+              ...prev,
+              ...decrypted,
+              time: prev.time || decrypted.time,
+              edited_at: raw.edited_at,
+            }
+          : m,
+      );
+      this.state.messagesByChannel = { ...this.state.messagesByChannel, [channelId]: next };
+      if (channelId === this.state.activeChannelId) {
+        this.render(RENDER_REGIONS.MESSAGES);
+      }
+    }
+  }
+
+  async _refreshChannelEnvelopesAndMessages(channelId, { forceHydrate = true } = {}) {
+    if (!channelId || !this.api || typeof this.api.getMyEnvelopes !== "function") return;
+    const chId = String(channelId);
+    const sessionEpoch = this._sessionEpoch;
+    const seq = (this._channelRefreshSeq.get(chId) ?? 0) + 1;
+    this._channelRefreshSeq.set(chId, seq);
+    const isStale = () =>
+      sessionEpoch !== this._sessionEpoch || this._channelRefreshSeq.get(chId) !== seq;
+
+    try {
+      if (!this.state.demoMode && this._e2ee.ikSigPriv) {
+        await this._hydrateChannelKeysAndCek(chId, { force: forceHydrate }).catch(() => {});
+        if (isStale()) return;
+        const messagesRes = await this.api.listMessages(chId).catch(() => null);
+        if (isStale()) return;
+        const rawList = Array.isArray(messagesRes)
+          ? messagesRes
+          : Array.isArray(messagesRes?.messages)
+            ? messagesRes.messages
+            : null;
+        if (rawList) {
+          // Server returns newest-first; reverse to chronological order.
+          const ordered = [...rawList].reverse();
+          const decryptedList = [];
+          for (const rawMsg of ordered) {
+            decryptedList.push(await this._decryptRawMessage(chId, rawMsg));
+            if (isStale()) return;
+          }
+          const merged = this._mergeChannelMessages(
+            this.state.messagesByChannel[chId],
+            decryptedList,
+          );
+          this.state.messagesByChannel = {
+            ...this.state.messagesByChannel,
+            [chId]: merged,
+          };
+          this.render(RENDER_REGIONS.MESSAGES);
+        }
+        return;
+      }
+      await this.api.getMyEnvelopes(chId).catch(() => null);
+      if (isStale()) return;
+      const messagesRes = await this.api.listMessages(chId).catch(() => null);
+      if (isStale()) return;
+      if (Array.isArray(messagesRes)) {
+        const mapped = messagesRes.map((m) => ({
+          id: m.id,
+          author: sanitizeRemoteDisplay(m.author_username || m.author || "member", 64),
+          home_domain: sanitizePeerDomain(m.home_domain || m.author_home_domain),
+          is_remote: Boolean(m.is_remote),
+          is_guest: Boolean(m.is_guest),
+          isBot: Boolean(m.is_bot),
+          time: m.created_at ? String(m.created_at).slice(11, 16) : "",
+          text:
+            this.state.demoMode && typeof m.text === "string"
+              ? m.text
+              : "[Encrypted message — PQ key envelope pending]",
+          reactions: [],
+        }));
+        const merged = this._mergeChannelMessages(this.state.messagesByChannel[chId], mapped);
+        this.state.messagesByChannel = {
+          ...this.state.messagesByChannel,
+          [chId]: merged,
+        };
+        this.render(RENDER_REGIONS.MESSAGES);
+      }
+    } catch {
+      // Ignore transient refresh failures.
+    }
+  }
+
+  async enterGuestChannel(channelId) {
+    if (!this.state.guestMode || !channelId) return null;
+    try {
+      const enterRes = await this.api.guestEnterChannel(channelId);
+      const enteredSet = new Set(this.state.guestEnteredChannelIds);
+      enteredSet.add(channelId);
+      this.state.guestEnteredChannelIds = Array.from(enteredSet);
+      this.state.guestMinEpochByChannel = {
+        ...this.state.guestMinEpochByChannel,
+        [channelId]: Number(enterRes?.min_epoch ?? enterRes?.current_key_epoch ?? 1),
+      };
+      // Only fetch envelopes/messages AFTER guest/enter succeeds (zero-history floor).
+      await this._refreshChannelEnvelopesAndMessages(channelId);
+      if (enterRes?.cek_rotation_required) {
+        this.setNotice(
+          "warning",
+          `Waiting for room members to rotate channel key to epoch ${Number(enterRes.current_key_epoch ?? 0) + 1} for zero-history access.`,
+        );
+      }
+      this.render(RENDER_REGIONS.MESSAGES | RENDER_REGIONS.RIGHT_RAIL);
+      return enterRes;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Unable to enter federated channel."));
+      return null;
+    }
+  }
+
+  async openCampsiteModal() {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "Return home to explore The Campsite discovery directory.");
+      return;
+    }
+    this.state.modal = "campsite";
+    this.render(RENDER_REGIONS.MODAL);
+    if (this.state.campsiteCards.length === 0 && !this.state.campsiteLoading && !this.state.demoMode) {
+      await this.refreshCampsiteDirectory();
+    }
+  }
+
+  async refreshCampsiteDirectory({ verifierFn = null } = {}) {
+    this.state.campsiteLoading = true;
+    this.state.campsiteError = "";
+    this.render(
+      this.state.modal === "campsite" && this._shell?.campsiteRefs
+        ? RENDER_REGIONS.CAMPSITE_BODY
+        : RENDER_REGIONS.MODAL,
+    );
+    try {
+      const source = this.state.campsiteSource;
+      const rawEntries = [];
+      let total = 0;
+
+      if (source === "nexus") {
+        const relayUrl = String(this.state.campsiteRelayUrl || "").trim();
+        if (!relayUrl) {
+          throw new ApiError("Enter an https:// Nexus relay URL first.", {
+            code: "invalid_peer_url",
+          });
+        }
+        const payload = await this.api.fetchNexusDirectory(relayUrl, {
+          q: this.state.campsiteQuery,
+          tag: this.state.campsiteTag,
+          theme: this.state.campsiteTheme,
+          minOpenSeats: this.state.campsiteMinOpenSeats,
+        });
+        const list = Array.isArray(payload?.cards) ? payload.cards : [];
+        for (const item of list) {
+          rawEntries.push({ envelope: item, hopDistance: 2, isLocal: false });
+        }
+        total = Number.isFinite(Number(payload?.total)) ? Number(payload.total) : list.length;
+      } else {
+        const payload = await this.api.getFederationDirectory();
+        if (payload?.local_card) {
+          rawEntries.push({ envelope: payload.local_card, hopDistance: 0, isLocal: true });
+        }
+        const list = Array.isArray(payload?.cards) ? payload.cards : [];
+        for (const item of list) {
+          rawEntries.push({
+            envelope: item,
+            hopDistance: Number(item?.hop_distance) === 2 ? 2 : 1,
+            isLocal: false,
+          });
+        }
+        total = rawEntries.length;
+      }
+
+      const effectiveVerifier =
+        typeof verifierFn === "function"
+          ? verifierFn
+          : isPqAvailable()
+            ? (pubKeyBytes, messageBytes, sigBytes) =>
+                pqSigVerify(messageBytes, sigBytes, pubKeyBytes)
+            : null;
+
+      const verifiedCards = [];
+      const seenDomains = new Set();
+      let rejectedCount = 0;
+      for (const raw of rawEntries) {
+        const res = await validateAndVerifyServerCardEnvelope(raw.envelope, {
+          verifierFn: effectiveVerifier,
+        });
+        if (!res.ok) {
+          rejectedCount += 1;
+          continue;
+        }
+        // Fail closed: never accept or display unverified third-party Nexus cards.
+        if (source === "nexus" && !raw.isLocal && !res.signatureVerified) {
+          rejectedCount += 1;
+          continue;
+        }
+        if (seenDomains.has(res.domain)) continue;
+        seenDomains.add(res.domain);
+        const unverifiedGossip =
+          source === "neighborhood" && !raw.isLocal && !res.signatureVerified;
+        verifiedCards.push({
+          card: res.card,
+          signature: res.signature,
+          domain: res.domain,
+          hop_distance: raw.hopDistance,
+          isLocal: raw.isLocal,
+          signatureVerified: res.signatureVerified,
+          source,
+          unverifiedGossip,
+        });
+      }
+
+      this.state.campsiteCards = verifiedCards;
+      this.state.campsiteEdges = buildMutualEdges(verifiedCards);
+      this.state.campsiteTotal = total || verifiedCards.length;
+      if (
+        !this.state.campsiteSelectedDomain ||
+        !seenDomains.has(this.state.campsiteSelectedDomain)
+      ) {
+        this.state.campsiteSelectedDomain = verifiedCards[0]?.domain || "";
+      }
+      if (verifiedCards.length === 0 && rejectedCount > 0) {
+        this.state.campsiteError =
+          source === "nexus" && !effectiveVerifier
+            ? `Post-quantum verifier unavailable: rejected ${rejectedCount} unverified Nexus server card(s).`
+            : `${rejectedCount} server card(s) failed verification and were hidden.`;
+      }
+    } catch (err) {
+      this.state.campsiteCards = [];
+      this.state.campsiteEdges = [];
+      this.state.campsiteSelectedDomain = "";
+      this.state.campsiteTotal = 0;
+      this.state.campsiteError =
+        err?.message || "Failed to load Campfire discovery directory.";
+    } finally {
+      this.state.campsiteLoading = false;
+      this.render(
+        this.state.modal === "campsite" && this._shell?.campsiteRefs
+          ? RENDER_REGIONS.CAMPSITE_BODY
+          : RENDER_REGIONS.MODAL,
+      );
+    }
+  }
+
+  async visitCampsiteCard(entry) {
+    if (!entry?.card) return false;
+    const card = entry.card;
+    const domain = String(card.domain || "").trim().toLowerCase();
+    const existing = this.state.federationPeers.find(
+      (p) =>
+        p?.status === "peered" &&
+        String(p.rawDomain || p.domain || "").trim().toLowerCase() === domain,
+    );
+    if (!existing) {
+      this.setNotice(
+        "warning",
+        "This server is not an active peered portal. Copy its URL to connect directly.",
+      );
+      return false;
+    }
+    const ok = await this.visitPortal(existing);
+    if (ok && this.state.modal === "campsite") {
+      this.state.modal = null;
+      this.render(RENDER_REGIONS.MODAL);
+    }
+    return ok;
+  }
+
+  _drawCampsiteCanvas() {
+    if (this.state.modal !== "campsite" || this.state.campsiteView !== "map") {
+      this._lastCampsiteNodes = [];
+      return;
+    }
+    const canvas = this._campsiteCanvas;
+    if (!canvas) return;
+    const filtered = filterDirectoryCards(this.state.campsiteCards, {
+      query: this.state.campsiteQuery,
+      tag: this.state.campsiteTag,
+      theme: this.state.campsiteTheme,
+      minOpenSeats: this.state.campsiteMinOpenSeats,
+    });
+    const rendered = renderConstellationCanvas(
+      canvas,
+      filtered,
+      this.state.campsiteEdges,
+      this.state.campsiteSelectedDomain,
+    );
+    this._lastCampsiteNodes = rendered.nodes || [];
+  }
+
+  _mountCampsiteModal(close) {
+    const applyFilters = () => {
+      this.render(RENDER_REGIONS.CAMPSITE_BODY);
+    };
+    const handleFilterKey = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        applyFilters();
+      }
+    };
+    const relayInput = el("input", {
+      type: "url",
+      placeholder: "https://nexus.campfire.example",
+      value: this.state.campsiteRelayUrl,
+      "aria-label": "Nexus relay URL",
+      onInput: (e) => {
+        this.state.campsiteRelayUrl = e.target.value;
+      },
+      onKeyDown: (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void this.refreshCampsiteDirectory();
+        }
+      },
+    });
+    const queryInput = el("input", {
+      type: "search",
+      placeholder: "Search communities or rooms...",
+      value: this.state.campsiteQuery,
+      "aria-label": "Search communities",
+      onInput: (e) => {
+        this.state.campsiteQuery = e.target.value;
+      },
+      onChange: applyFilters,
+      onKeyDown: handleFilterKey,
+    });
+    const tagInput = el("input", {
+      type: "text",
+      placeholder: "tag (e.g. cozy)",
+      value: this.state.campsiteTag,
+      "aria-label": "Filter by tag",
+      onInput: (e) => {
+        this.state.campsiteTag = e.target.value;
+      },
+      onChange: applyFilters,
+      onKeyDown: handleFilterKey,
+    });
+    const themeInput = el("input", {
+      type: "text",
+      placeholder: "theme (e.g. forest)",
+      value: this.state.campsiteTheme,
+      "aria-label": "Filter by theme",
+      onInput: (e) => {
+        this.state.campsiteTheme = e.target.value;
+      },
+      onChange: applyFilters,
+      onKeyDown: handleFilterKey,
+    });
+    const seatsInput = el("input", {
+      type: "number",
+      min: "0",
+      max: "16",
+      placeholder: "min seats",
+      value: this.state.campsiteMinOpenSeats,
+      "aria-label": "Minimum open seats",
+      onInput: (e) => {
+        this.state.campsiteMinOpenSeats = e.target.value;
+      },
+      onChange: applyFilters,
+      onKeyDown: handleFilterKey,
+    });
+
+    const srcNeighborhoodBtn = el(
+      "button",
+      {
+        type: "button",
+        className: this.state.campsiteSource === "neighborhood" ? "primary" : "",
+        onClick: () => {
+          this.state.campsiteSource = "neighborhood";
+          void this.refreshCampsiteDirectory();
+        },
+      },
+      ["Neighborhood (1–2 hops)"],
+    );
+    const srcNexusBtn = el(
+      "button",
+      {
+        type: "button",
+        className: this.state.campsiteSource === "nexus" ? "primary" : "",
+        onClick: () => {
+          this.state.campsiteSource = "nexus";
+          this.render(RENDER_REGIONS.CAMPSITE_BODY);
+        },
+      },
+      ["Nexus / Campsite Relay"],
+    );
+    const viewMapBtn = el(
+      "button",
+      {
+        type: "button",
+        className: this.state.campsiteView === "map" ? "primary" : "",
+        onClick: () => {
+          this.state.campsiteView = "map";
+          this.render(RENDER_REGIONS.CAMPSITE_BODY);
+        },
+      },
+      ["2D Constellation Map"],
+    );
+    const viewListBtn = el(
+      "button",
+      {
+        type: "button",
+        className: this.state.campsiteView !== "map" ? "primary" : "",
+        onClick: () => {
+          this.state.campsiteView = "list";
+          this.render(RENDER_REGIONS.CAMPSITE_BODY);
+        },
+      },
+      ["Searchable List"],
+    );
+
+    const nexusRow = el("div", { className: "campsite-relay-row hidden" }, [
+      relayInput,
+      el(
+        "button",
+        {
+          type: "button",
+          className: "primary",
+          onClick: () => {
+            void this.refreshCampsiteDirectory();
+          },
+        },
+        ["Load"],
+      ),
+    ]);
+    const neighborhoodStatsSpan = el("span", { className: "muted" }, [""]);
+    const neighborhoodRow = el("div", { className: "row-inline" }, [
+      el(
+        "button",
+        {
+          type: "button",
+          onClick: () => {
+            void this.refreshCampsiteDirectory();
+          },
+        },
+        ["Refresh Neighborhood"],
+      ),
+      neighborhoodStatsSpan,
+    ]);
+
+    const errorHost = el("div", { className: "campsite-error-host" });
+    const resultsHost = el("div", { className: "campsite-results-host" });
+    const previewHost = el("div", { className: "campsite-preview-host" });
+
+    this._shell.campsiteRefs = {
+      srcNeighborhoodBtn,
+      srcNexusBtn,
+      viewMapBtn,
+      viewListBtn,
+      nexusRow,
+      neighborhoodRow,
+      neighborhoodStatsSpan,
+      relayInput,
+      queryInput,
+      tagInput,
+      themeInput,
+      seatsInput,
+      errorHost,
+      resultsHost,
+      previewHost,
+      canvasActive: false,
+      close,
+    };
+
+    this._patchCampsiteBody();
+
+    return [
+      el("div", { className: "campsite-toolbar" }, [
+        el("div", { className: "row-inline" }, [srcNeighborhoodBtn, srcNexusBtn]),
+        el("div", { className: "row-inline" }, [viewMapBtn, viewListBtn]),
+      ]),
+      nexusRow,
+      neighborhoodRow,
+      el("div", { className: "campsite-filters" }, [
+        queryInput,
+        tagInput,
+        themeInput,
+        seatsInput,
+        el("button", { type: "button", onClick: applyFilters }, ["Filter"]),
+      ]),
+      errorHost,
+      resultsHost,
+      previewHost,
+    ];
+  }
+
+  _patchCampsiteBody() {
+    const refs = this._shell?.campsiteRefs;
+    if (!refs) return;
+    const filtered = filterDirectoryCards(this.state.campsiteCards, {
+      query: this.state.campsiteQuery,
+      tag: this.state.campsiteTag,
+      theme: this.state.campsiteTheme,
+      minOpenSeats: this.state.campsiteMinOpenSeats,
+    });
+    const selectedEntry =
+      filtered.find((e) => e.domain === this.state.campsiteSelectedDomain) || filtered[0] || null;
+    if (selectedEntry && selectedEntry.domain !== this.state.campsiteSelectedDomain) {
+      this.state.campsiteSelectedDomain = selectedEntry.domain;
+    }
+
+    const isMap = this.state.campsiteView === "map";
+    const isNexus = this.state.campsiteSource === "nexus";
+
+    refs.srcNeighborhoodBtn.className = !isNexus ? "primary" : "";
+    refs.srcNexusBtn.className = isNexus ? "primary" : "";
+    refs.viewMapBtn.className = isMap ? "primary" : "";
+    refs.viewListBtn.className = !isMap ? "primary" : "";
+    refs.nexusRow.className = isNexus ? "campsite-relay-row" : "campsite-relay-row hidden";
+    refs.neighborhoodRow.className = !isNexus ? "row-inline" : "row-inline hidden";
+    refs.neighborhoodStatsSpan.textContent = `${filtered.length} shown · ${this.state.campsiteEdges.length} mutual portals`;
+
+    syncInputValue(refs.relayInput, this.state.campsiteRelayUrl);
+    syncInputValue(refs.queryInput, this.state.campsiteQuery);
+    syncInputValue(refs.tagInput, this.state.campsiteTag);
+    syncInputValue(refs.themeInput, this.state.campsiteTheme);
+    syncInputValue(refs.seatsInput, this.state.campsiteMinOpenSeats);
+
+    replaceChildrenSafe(
+      refs.errorHost,
+      this.state.campsiteError
+        ? [el("div", { className: "banner danger" }, [this.state.campsiteError])]
+        : [],
+    );
+
+    if (this.state.campsiteLoading) {
+      this._campsiteCanvas = null;
+      refs.canvasActive = false;
+      replaceChildrenSafe(refs.resultsHost, [
+        el("div", { className: "campsite-empty muted" }, ["Loading verified server cards..."]),
+      ]);
+    } else if (filtered.length === 0) {
+      this._campsiteCanvas = null;
+      refs.canvasActive = false;
+      replaceChildrenSafe(refs.resultsHost, [
+        el("div", { className: "campsite-empty muted" }, [
+          this.state.campsiteCards.length === 0
+            ? "No listed communities loaded yet. Click Load to query the selected source."
+            : "No communities match the active filters.",
+        ]),
+      ]);
+    } else if (isMap) {
+      if (!refs.canvasActive || !this._campsiteCanvas) {
+        const canvas = el("canvas", {
+          className: "campsite-canvas",
+          width: "640",
+          height: "300",
+          role: "img",
+          "aria-label": "2D Campsite Constellation Map",
+          onClick: (e) => {
+            const rect = canvas.getBoundingClientRect?.();
+            if (!rect || rect.width <= 0 || rect.height <= 0) return;
+            const x = ((e.clientX - rect.left) / rect.width) * Number(canvas.width || 640);
+            const y = ((e.clientY - rect.top) / rect.height) * Number(canvas.height || 300);
+            let hit = null;
+            let bestDist = Infinity;
+            for (const node of this._lastCampsiteNodes || []) {
+              const dx = x - node.x;
+              const dy = y - node.y;
+              const d = Math.hypot(dx, dy);
+              if (d <= node.radius + 10 && d < bestDist) {
+                bestDist = d;
+                hit = node;
+              }
+            }
+            if (hit) {
+              this.state.campsiteSelectedDomain = hit.domain;
+              this.render(RENDER_REGIONS.CAMPSITE_BODY);
+            }
+          },
+        });
+        this._campsiteCanvas = canvas;
+        refs.canvasActive = true;
+        replaceChildrenSafe(refs.resultsHost, [
+          el("div", { className: "campsite-map-wrap" }, [canvas]),
+        ]);
+      }
+    } else {
+      this._campsiteCanvas = null;
+      refs.canvasActive = false;
+      replaceChildrenSafe(refs.resultsHost, [
+        el(
+          "div",
+          { className: "campsite-list" },
+          filtered.map((entry) => {
+            const c = entry.card;
+            const stats = summarizeCardRooms(c);
+            const safeDomain = sanitizePeerDomain(c.domain) || "unknown";
+            const safeName = sanitizeRemoteDisplay(c.community_name || safeDomain, 120);
+            const safeDesc = sanitizeRemoteDisplay(c.description || "", 200);
+            const active = selectedEntry && entry.domain === selectedEntry.domain;
+            const hopLabel = entry.isLocal ? "Home" : `Hop ${entry.hop_distance || 1}`;
+            const isUnverifiedGossip = Boolean(
+              entry.unverifiedGossip ||
+                (!entry.isLocal && entry.source === "neighborhood" && !entry.signatureVerified),
+            );
+            return el(
+              "button",
+              {
+                type: "button",
+                className: active ? "campsite-list-item active" : "campsite-list-item",
+                onClick: () => {
+                  this.state.campsiteSelectedDomain = entry.domain;
+                  this.render(RENDER_REGIONS.CAMPSITE_BODY);
+                },
+              },
+              [
+                el("div", { className: "campsite-list-head" }, [
+                  el("span", { className: "campsite-list-name" }, [safeName]),
+                  el("span", { className: "badge" }, [hopLabel]),
+                  !entry.signatureVerified
+                    ? el(
+                        "span",
+                        {
+                          className: "badge warning",
+                          title:
+                            "Browser JS does not run native ML-DSA-65 verification unless a PQ verifier hook is configured.",
+                        },
+                        ["Unverified in browser"],
+                      )
+                    : el("span", { className: "badge live" }, ["Signature verified"]),
+                  isUnverifiedGossip
+                    ? el(
+                        "span",
+                        {
+                          className: "badge warning",
+                          title:
+                            "Non-local neighborhood gossip card was not PQ-signature verified in this browser.",
+                        },
+                        ["Unverified gossip"],
+                      )
+                    : null,
+                  el("span", { className: stats.openSeats > 0 ? "badge live" : "badge" }, [
+                    `${stats.totalOccupants}/${stats.totalCapacity} seated`,
+                  ]),
+                ]),
+                el("div", { className: "muted campsite-list-domain" }, [safeDomain]),
+                safeDesc ? el("div", { className: "campsite-list-desc" }, [safeDesc]) : null,
+              ],
+            );
+          }),
+        ),
+      ]);
+    }
+
+    let previewPanel = null;
+    if (selectedEntry) {
+      const c = selectedEntry.card;
+      const safeDomain = sanitizePeerDomain(c.domain) || "unknown";
+      const safeName = sanitizeRemoteDisplay(c.community_name || safeDomain, 120);
+      const safeDesc = sanitizeRemoteDisplay(c.description || "No description provided.", 500);
+      const safeTags = Array.isArray(c.tags)
+        ? c.tags.slice(0, 12).map((t) => sanitizeRemoteDisplay(t, 24)).filter(Boolean)
+        : [];
+      const safeRooms = Array.isArray(c.listed_rooms) ? c.listed_rooms.slice(0, 32) : [];
+      const rawLink = typeof c.public_link === "string" ? sanitizeUrl(c.public_link) : null;
+      const safePublicLink = rawLink && rawLink.startsWith("https://") ? rawLink : null;
+      const rawApiBase = typeof c.api_base_url === "string" ? sanitizeUrl(c.api_base_url) : null;
+      const safeCopyUrl =
+        safePublicLink ||
+        (rawApiBase && (rawApiBase.startsWith("https://") || rawApiBase.startsWith("http://"))
+          ? rawApiBase
+          : `https://${safeDomain}`);
+      const hopLabel = selectedEntry.isLocal ? "Home Server" : `Hop ${selectedEntry.hop_distance || 1}`;
+      const isSelectedUnverifiedGossip = Boolean(
+        selectedEntry.unverifiedGossip ||
+          (!selectedEntry.isLocal &&
+            selectedEntry.source === "neighborhood" &&
+            !selectedEntry.signatureVerified),
+      );
+      const isPeeredLocal = this.state.federationPeers.some(
+        (p) =>
+          p.status === "peered" &&
+          String(p.rawDomain || p.domain || "").trim().toLowerCase() === selectedEntry.domain,
+      );
+
+      previewPanel = el("div", { className: "campsite-preview" }, [
+        el("div", { className: "campsite-preview-head" }, [
+          el("div", {}, [
+            el("h3", { className: "campsite-preview-title" }, [safeName]),
+            el("div", { className: "muted" }, [safeDomain]),
+          ]),
+          el("div", { className: "row-inline" }, [
+            el("span", { className: "badge" }, [hopLabel]),
+            el("span", { className: "badge" }, [c.require_invite ? "Invite Only" : "Open"]),
+            !selectedEntry.signatureVerified
+              ? el(
+                  "span",
+                  {
+                    className: "badge warning",
+                    title:
+                      "Browser JS does not run native ML-DSA-65 verification unless a PQ verifier hook is configured.",
+                  },
+                  ["Unverified in browser"],
+                )
+              : el("span", { className: "badge live" }, ["Signature verified"]),
+            isSelectedUnverifiedGossip
+              ? el(
+                  "span",
+                  {
+                    className: "badge warning",
+                    title:
+                      "Non-local neighborhood gossip card was not PQ-signature verified in this browser.",
+                  },
+                  ["Unverified gossip"],
+                )
+              : null,
+            isPeeredLocal ? el("span", { className: "badge live" }, ["Peered"]) : null,
+          ]),
+        ]),
+        el("div", { className: "campsite-preview-desc" }, [safeDesc]),
+        safeTags.length > 0
+          ? el(
+              "div",
+              { className: "row-inline" },
+              safeTags.map((t) => el("span", { className: "badge" }, [`#${t}`])),
+            )
+          : null,
+        safePublicLink
+          ? el("div", {}, [
+              el(
+                "a",
+                { href: safePublicLink, target: "_blank", rel: "noopener noreferrer" },
+                [safePublicLink],
+              ),
+            ])
+          : null,
+        el("div", { className: "section-label" }, [
+          `Listed Public Rooms (${safeRooms.length})`,
+        ]),
+        safeRooms.length > 0
+          ? el(
+              "div",
+              { className: "campsite-rooms" },
+              safeRooms.map((r) => {
+                const occ = Math.max(0, Number(r?.occupant_count) || 0);
+                const maxOcc = Math.max(0, Number(r?.max_occupants) || 0);
+                const roomName = sanitizeRemoteDisplay(r?.name || "room", 100);
+                const roomType = sanitizeRemoteDisplay(r?.type || "campfire", 24);
+                const roomTheme = r?.theme_tag ? sanitizeRemoteDisplay(r.theme_tag, 40) : "";
+                return el("div", { className: "campsite-room-row" }, [
+                  el("span", { className: "campsite-room-name" }, [
+                    `# ${roomName}`,
+                  ]),
+                  el("span", { className: "row-inline" }, [
+                    roomTheme ? el("span", { className: "badge" }, [roomTheme]) : null,
+                    el("span", { className: "badge" }, [roomType]),
+                    el("span", { className: occ > 0 ? "badge live" : "badge" }, [
+                      `${occ}/${maxOcc}`,
+                    ]),
+                  ]),
+                ]);
+              }),
+            )
+          : el("div", { className: "muted" }, ["No public rooms listed."]),
+        el("div", { className: "row-inline" }, [
+          !selectedEntry.isLocal && isPeeredLocal
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "primary",
+                  onClick: () => {
+                    void this.visitCampsiteCard(selectedEntry);
+                  },
+                },
+                ["Visit via Portal"],
+              )
+            : !selectedEntry.isLocal
+              ? el("div", { className: "row-inline" }, [
+                  el("span", { className: "badge warning" }, ["Not peered"]),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      onClick: async () => {
+                        const clip = globalThis.navigator?.clipboard;
+                        if (clip && typeof clip.writeText === "function") {
+                          try {
+                            await clip.writeText(safeCopyUrl);
+                            this.setNotice("info", `Copied URL: ${safeCopyUrl}`);
+                            return;
+                          } catch {
+                            // Fall through to manual copy notice.
+                          }
+                        }
+                        this.setNotice("info", `Server URL: ${safeCopyUrl}`);
+                      },
+                    },
+                    ["Copy URL"],
+                  ),
+                ])
+              : null,
+          el("button", { type: "button", onClick: refs.close }, ["Close"]),
+        ]),
+      ]);
+    }
+    replaceChildrenSafe(refs.previewHost, previewPanel ? [previewPanel] : []);
+    this._drawCampsiteCanvas();
+  }
+
+  renderCampsiteModal(close) {
+    return this._mountCampsiteModal(close);
+  }
+
+  async visitPortal(peerInput) {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "Return home before visiting another federated server.");
+      return false;
+    }
+    const peer = normalizeFederationPeer(peerInput);
+    if (!peer || peer.status !== "peered") {
+      this.setNotice("danger", "Selected server is not an active peered portal.");
+      return false;
+    }
+    const homeApi = this.api;
+    const homeWs = this.ws;
+    const portalStartEpoch = this._sessionEpoch;
+    const candidateBase = peer.base_url || `https://${peer.rawDomain}`;
+    try {
+      const safeCandidateBase = enforceSecurePeerUrl(candidateBase, {
+        label: "Peer discovery URL",
+      });
+      const allowedHosts = new Set();
+      try {
+        allowedHosts.add(new URL(`https://${peer.rawDomain}`).hostname.toLowerCase());
+      } catch {
+        allowedHosts.add(peer.rawDomain.toLowerCase());
+      }
+      if (peer.base_url) {
+        try {
+          allowedHosts.add(new URL(peer.base_url).hostname.toLowerCase());
+        } catch {
+          // Ignore unparseable pinned base_url; candidate validation above handles it.
+        }
+      }
+
+      // 1. Discover /.well-known/campfire-server without sending home auth/cookies.
+      const wellKnown = await homeApi.discoverWellKnown(safeCandidateBase);
+      if (wellKnown?.federation_enabled === false) {
+        throw new ApiError("federation_disabled", { code: "federation_disabled" });
+      }
+      const pinnedFp = String(peer.fingerprint_sha384 ?? "").trim().toLowerCase();
+      const wkFp = String(wellKnown?.server_sig_fingerprint_sha384 ?? "").trim().toLowerCase();
+      if (!pinnedFp || !wkFp) {
+        throw new ApiError("Peer server PQ key fingerprint missing — connection refused.", {
+          code: "peer_fingerprint_missing",
+        });
+      }
+      if (!constantTimeEqual(wkFp, pinnedFp)) {
+        throw new ApiError("Peer server PQ key fingerprint mismatch — connection refused.", {
+          code: "peer_fingerprint_mismatch",
+        });
+      }
+      const peerBaseUrl = enforceSecurePeerUrl(wellKnown?.api_base_url || safeCandidateBase, {
+        label: "Peer api_base_url",
+      });
+      const peerApiHost = new URL(peerBaseUrl).hostname.toLowerCase();
+      if (!allowedHosts.has(peerApiHost)) {
+        throw new ApiError(
+          "Peer api_base_url hostname does not match peer domain — connection refused.",
+          { code: "peer_origin_mismatch" },
+        );
+      }
+
+      // 2. Verify /api/v1/info on the isolated peer client (domain + pinned PQ fingerprint).
+      const peerApi = homeApi.createPeerClient(peerBaseUrl);
+      const peerInfo = await peerApi.getServerInfo();
+      const infoDomain = sanitizePeerDomain(peerInfo?.home_domain);
+      if (!infoDomain || infoDomain !== peer.rawDomain) {
+        throw new ApiError(
+          "Peer server home_domain mismatch on /api/v1/info — connection refused.",
+          { code: "peer_domain_mismatch" },
+        );
+      }
+      const infoFp = String(peerInfo?.server_sig_fingerprint_sha384 ?? "").trim().toLowerCase();
+      if (!infoFp) {
+        throw new ApiError("Peer server /api/v1/info PQ key fingerprint missing — connection refused.", {
+          code: "peer_fingerprint_missing",
+        });
+      }
+      if (!constantTimeEqual(infoFp, pinnedFp)) {
+        throw new ApiError("Peer server /api/v1/info PQ key fingerprint mismatch — connection refused.", {
+          code: "peer_fingerprint_mismatch",
+        });
+      }
+
+      // 3. Mint short-lived PQ Guest Passport on HOME server.
+      const minted = await homeApi.mintGuestPassport({
+        targetDomain: peer.rawDomain,
+        ttlSeconds: 300,
+      });
+
+      // 4. Exchange passport on PEER server using isolated client (zero home token leak).
+      const exchanged = await peerApi.exchangeGuestPassport(minted.passport);
+      peerApi.setTokens({ accessToken: exchanged.access_token, refreshToken: null });
+
+      // 5. Snapshot home state for clean Return Home restoration.
+      this._homeSession = {
+        api: homeApi,
+        ws: homeWs,
+        user: this.state.user,
+        homeDomain: this.state.homeDomain,
+        channels: this.state.channels,
+        activeChannelId: this.state.activeChannelId,
+        friends: this.state.friends,
+        dms: this.state.dms,
+        federationPeers: this.state.federationPeers,
+        messagesByChannel: this.state.messagesByChannel,
+        toysByChannel: this.state.toysByChannel,
+        channelMembersByChannel: this.state.channelMembersByChannel,
+        aiAgentsEnabled: this.state.aiAgentsEnabled,
+        federationEnabled: this.state.federationEnabled,
+        dmFederationPolicy: this.state.dmFederationPolicy,
+        avatarDataUrl: this.state.avatarDataUrl,
+        demoMode: this.state.demoMode,
+      };
+
+      // 6. Disconnect home WS while visiting peer; isolate home E2EE state; switch to guest session.
+      if (portalStartEpoch !== this._sessionEpoch) {
+        peerApi.clearTokens();
+        this._homeSession = null;
+        return false;
+      }
+      this._bumpSessionEpoch();
+      this._cancelAllP2pTransfers();
+      if (this.state.activeDmCall && typeof homeApi.endDmCall === "function") {
+        void homeApi.endDmCall(this.state.activeDmCall.dm_id, this.state.activeDmCall.call_id).catch(() => {});
+      }
+      this._clearDmCallState();
+      await this.livekit.leave().catch(() => {});
+      this._homeE2ee = this._e2ee;
+      this._e2ee = createEmptyE2eeState();
+      this._shell?.virtualList?.resetAll();
+      clearMarkdownCache();
+      homeWs.disconnect();
+      this.api = peerApi;
+      this.ws = new CampfireWsClient({
+        url: buildPeerWsUrl(peerBaseUrl),
+        getToken: () => peerApi.getAccessToken(),
+        onEvent: (frame) => this.handleWsEvent(frame),
+        onStatus: (status) => {
+          this.state.wsStatus = status;
+          this.render(RENDER_REGIONS.PROFILE_FOOTER);
+        },
+        onClose: (event) => {
+          if (event?.code === 4403) {
+            this.handleGuestEvicted(event?.reason || "forbidden");
+          }
+        },
+      });
+
+      const guestHomeDomain = sanitizePeerDomain(
+        exchanged?.user?.home_domain || this.state.homeDomain || extractHandleDomain(this.state.user?.handle),
+      ) || "home";
+      const accessible = Array.isArray(exchanged?.accessible_channels) ? exchanged.accessible_channels : [];
+
+      this.state.guestMode = true;
+      this.state.guestPeer = {
+        domain: peer.domain,
+        communityName: peer.community_name,
+        baseUrl: peerBaseUrl,
+        homeDomain: guestHomeDomain,
+        peerDomain: peer.domain,
+        allow_stream_broadcast: Boolean(exchanged?.allow_stream_broadcast),
+      };
+      this.state.guestEnteredChannelIds = [];
+      this.state.guestMinEpochByChannel = {};
+      this.state.user = exchanged.user;
+      this.state.homeDomain = peer.domain;
+      this.state.friends = [];
+      this.state.dms = [];
+      this.state.federationPeers = [];
+      this.state.messagesByChannel = {};
+      this.state.toysByChannel = {};
+      this.state.channelMembersByChannel = {};
+      this.state.modal = null;
+      this.state.toysOpen = false;
+      this._stopToyTimerTick();
+      this.state.channels = accessible.map((c) => ({
+        id: c.id,
+        name: sanitizeRemoteDisplay(c.name, 64) || "channel",
+        kind: c.type || c.channel_type || "text",
+        hasBots: false,
+        botCount: 0,
+        botNames: [],
+        aiAgents: [],
+        unread: 0,
+        epoch: Number(c.current_key_epoch ?? 1),
+      }));
+      this.state.activeChannelId = this.state.channels[0]?.id ?? null;
+
+      // Connect guest WS BEFORE entering channel so cek_envelope_available is not missed.
+      this.ws.connect();
+      if (this.state.activeChannelId) {
+        await this.enterGuestChannel(this.state.activeChannelId);
+      }
+      this.state.notice = {
+        kind: "success",
+        text: `Visiting ${peer.community_name} (${peer.domain}) as ${formatVisitorBadge(guestHomeDomain)}.`,
+      };
+      this.render(RENDER_REGIONS.ALL);
+      return true;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to visit federated portal."));
+      return false;
+    }
+  }
+
+  async returnHome({ noticeText = "Returned home.", noticeKind = "success" } = {}) {
+    if (!this.state.guestMode) return;
+    this._bumpSessionEpoch();
+    const peerApi = this.api;
+    const peerWs = this.ws;
+    const enteredIds = [...this.state.guestEnteredChannelIds];
+
+    for (const chId of enteredIds) {
+      await peerApi.guestLeaveChannel(chId).catch(() => {});
+    }
+    peerWs.disconnect();
+    await this.livekit.leave().catch(() => {});
+    peerApi.clearTokens();
+
+    const saved = this._homeSession;
+    this._homeSession = null;
+
+    this._zeroE2eeState(this._e2ee);
+    this._e2ee = this._homeE2ee ?? createEmptyE2eeState();
+    this._homeE2ee = null;
+
+    this._shell?.virtualList?.resetAll();
+    clearMarkdownCache();
+    this.state.guestMode = false;
+    this.state.guestPeer = null;
+    this.state.guestEnteredChannelIds = [];
+    this.state.guestMinEpochByChannel = {};
+    this.state.modal = null;
+    this.state.toysOpen = false;
+    this._stopToyTimerTick();
+
+    if (saved) {
+      this.api = saved.api;
+      this.ws = saved.ws;
+      this.state.user = saved.user;
+      this.state.homeDomain = saved.homeDomain;
+      this.state.channels = saved.channels;
+      this.state.activeChannelId = saved.activeChannelId;
+      this.state.friends = saved.friends;
+      this.state.dms = saved.dms;
+      this.state.federationPeers = saved.federationPeers;
+      this.state.messagesByChannel = saved.messagesByChannel;
+      this.state.toysByChannel = saved.toysByChannel;
+      this.state.channelMembersByChannel = saved.channelMembersByChannel;
+      this.state.aiAgentsEnabled = saved.aiAgentsEnabled;
+      this.state.federationEnabled = saved.federationEnabled;
+      this.state.dmFederationPolicy = saved.dmFederationPolicy;
+      this.state.avatarDataUrl = saved.avatarDataUrl;
+      this.state.demoMode = saved.demoMode;
+      if (!saved.demoMode && this.api.getAccessToken()) {
+        this.ws.connect();
+      }
+    }
+    this.state.notice = noticeText ? { kind: noticeKind, text: noticeText } : null;
+    this.render(RENDER_REGIONS.ALL);
+  }
+
+  handleGuestEvicted(reason = "forbidden") {
+    if (this.state.guestMode) {
+      const msg =
+        reason === "peer_suspended"
+          ? "Peer connection was suspended by the host server. Returned home."
+          : reason === "banned"
+            ? "Your guest access was banned by the host server. Returned home."
+            : "Guest session ended (4403 forbidden). Returned home.";
+      void this.returnHome({ noticeKind: "danger", noticeText: msg });
+      return;
+    }
+    this.setNotice("danger", `Connection closed by server (4403: ${sanitizeRemoteDisplay(reason, 64) || "forbidden"}).`);
+  }
+
+  async addMemberToGroupDm(dm, userId) {
+    if (!dm?.is_group || !userId) return;
+    if (this.state.demoMode) {
+      const friend = this.state.friends.find((f) => f.id === userId);
+      if (!friend) return;
+      if (dm.participants.some((p) => p.id === userId)) return;
+      if (dm.participants.length >= 16) {
+        this.setNotice("warning", "Group DM is full (max 16 members).");
+        return;
+      }
+      const nextParticipants = [
+        ...dm.participants,
+        { id: friend.id, username: friend.username, handle: friend.handle, presence: friend.presence },
+      ];
+      this._upsertDmThread({ ...dm, dm_id: dm.id, channel_id: dm.channelId, participants: nextParticipants });
+      this.state.notice = { kind: "success", text: `Added ${friend.username} to group DM.` };
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MODAL);
+      return;
+    }
+    try {
+      const updated = await this.api.addGroupDmMember(dm.id, userId);
+      this._upsertDmThread(updated);
+      this.state.notice = { kind: "success", text: "Added member (CEK rotation triggered)." };
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MODAL);
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to add member.");
+    }
+  }
+
+  async removeMemberOrLeaveGroupDm(dm, targetUserId = this.state.user?.id) {
+    if (!dm?.is_group || !targetUserId) return;
+    const isSelf = targetUserId === this.state.user?.id;
+    const wipeLocalDm = () => {
+      const removedIds = new Set([dm.id, dm.channelId].filter(Boolean));
+      const matched = this.state.dms.filter(
+        (d) => removedIds.has(d.id) || removedIds.has(d.channelId),
+      );
+      for (const d of matched) {
+        if (d.id) removedIds.add(d.id);
+        if (d.channelId) removedIds.add(d.channelId);
+      }
+      this.state.dms = this.state.dms.filter(
+        (d) => !removedIds.has(d.id) && !removedIds.has(d.channelId),
+      );
+      for (const id of removedIds) {
+        delete this.state.messagesByChannel[id];
+        delete this.state.toysByChannel[id];
+        this._shell?.virtualList?.clearChannel(id);
+      }
+      clearMarkdownCache();
+      const activeChanged = removedIds.has(this.state.activeChannelId);
+      if (activeChanged) {
+        this.state.activeChannelId = this.state.channels[0]?.id ?? this.state.dms[0]?.channelId ?? null;
+        this._syncToyTimerTick();
+      }
+      this.state.modal = null;
+      this.state.notice = { kind: "success", text: "Left group DM." };
+      this.render(
+        RENDER_REGIONS.BANNERS |
+          RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          RENDER_REGIONS.MESSAGES |
+          RENDER_REGIONS.TOYS |
+          (activeChanged ? RENDER_REGIONS.COMPOSER : 0) |
+          RENDER_REGIONS.RIGHT_RAIL |
+          RENDER_REGIONS.MODAL,
+      );
+    };
+    if (this.state.demoMode) {
+      if (isSelf) {
+        wipeLocalDm();
+        return;
+      }
+      const nextParticipants = dm.participants.filter((p) => p.id !== targetUserId);
+      this._upsertDmThread({ ...dm, dm_id: dm.id, channel_id: dm.channelId, participants: nextParticipants });
+      this.state.notice = { kind: "success", text: "Removed member from group DM." };
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MODAL);
+      return;
+    }
+    try {
+      await this.api.removeGroupDmMember(dm.id, targetUserId);
+      if (isSelf) {
+        wipeLocalDm();
+      } else {
+        this.state.notice = { kind: "success", text: "Removed member (CEK rotation triggered)." };
+        this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MODAL);
+      }
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to update group DM members.");
+    }
+  }
+
+  async loginWithPassword({ username, password, totpCode = null, backupCode = null } = {}) {
+    const cleanUser = String(username ?? "").trim().toLowerCase();
+    const passStr = String(password ?? "");
+    if (!cleanUser || !passStr) {
+      this.setNotice("warning", "Username and passphrase are required.");
+      return { ok: false, error: "missing_credentials" };
+    }
+    if (!isPqAvailable()) {
+      this.setNotice(
+        "danger",
+        "Cannot establish E2EE session: ML-KEM-768 / ML-DSA-65 browser WASM provider is required. Use Preview UI to inspect the client safely.",
+      );
+      return { ok: false, error: "pq_unavailable" };
+    }
+
+    const loginEpoch = this._bumpSessionEpoch();
+    let derived = null;
+    let kemKp = null;
+    let sigKp = null;
+    try {
+      const challenge = await this.api.loginChallenge(cleanUser);
+      if (loginEpoch !== this._sessionEpoch) return { ok: false, error: "session_changed" };
+      const saltBytes = fromBase64(challenge.auth_salt);
+      derived = await derivePasswordKeys(passStr, saltBytes, challenge.kdf_params_json);
+      if (loginEpoch !== this._sessionEpoch) return { ok: false, error: "session_changed" };
+      zeroBytes(derived.master);
+      derived.master = null;
+
+      const deviceId = generateClientUuid();
+      kemKp = await pqKemKeypair();
+      sigKp = await pqSigKeypair();
+      const selfSig = await signDeviceSelfSig(
+        deviceId,
+        sigKp.publicKey,
+        kemKp.publicKey,
+        sigKp.secretKey,
+      );
+      const labelCt = await encryptDeviceLabel("Campfire Web", deviceId, derived.vaultKey);
+      if (loginEpoch !== this._sessionEpoch) return { ok: false, error: "session_changed" };
+
+      const loginPayload = {
+        username: cleanUser,
+        auth_secret_b64: toBase64(derived.authSecret),
+        device_id: deviceId,
+        ik_sig_pub: toBase64(sigKp.publicKey),
+        dk_kem_pub: toBase64(kemKp.publicKey),
+        device_self_sig: toBase64(selfSig),
+        device_label_ciphertext: labelCt,
+      };
+      if (totpCode && String(totpCode).trim()) {
+        loginPayload.totp_code = String(totpCode).trim();
+      }
+      if (backupCode && String(backupCode).trim()) {
+        loginPayload.backup_code = String(backupCode).trim();
+      }
+
+      let session;
+      try {
+        session = await this.api.login(loginPayload);
+      } finally {
+        zeroBytes(derived.authSecret);
+        derived.authSecret = null;
+      }
+      if (loginEpoch !== this._sessionEpoch) return { ok: false, error: "session_changed" };
+
+      this.state.mfaRequired = false;
+      this.state.authUsername = "";
+      if (this._shell?.authRefs?.passInput) this._shell.authRefs.passInput.value = "";
+      if (this._shell?.authRefs?.mfaInput) this._shell.authRefs.mfaInput.value = "";
+      this.api.setTokens({
+        accessToken: session.access_token,
+        refreshToken: session.refresh_token ?? null,
+      });
+
+      this._zeroE2eeState(this._e2ee);
+      this._e2ee.deviceId = String(session.device_id || deviceId);
+      this._e2ee.ikSigPub = new Uint8Array(sigKp.publicKey);
+      this._e2ee.ikSigPriv = new Uint8Array(sigKp.secretKey);
+      this._e2ee.dkKemPub = new Uint8Array(kemKp.publicKey);
+      this._e2ee.dkKemPriv = new Uint8Array(kemKp.secretKey);
+      this._e2ee.vaultKey = new Uint8Array(derived.vaultKey);
+
+      // Seed own device identity fingerprint for TOFU pinning.
+      const ownFp = await sha384Hex(this._e2ee.ikSigPub);
+      if (loginEpoch !== this._sessionEpoch) {
+        this._zeroE2eeState(this._e2ee);
+        return { ok: false, error: "session_changed" };
+      }
+      this._e2ee.tofuFingerprints.set(this._e2ee.deviceId, ownFp);
+
+      const wrappedVaultB64 = session?.key_backup?.password_wrapped_vault;
+      if (wrappedVaultB64) {
+        try {
+          const vault = await unwrapVault(wrappedVaultB64, this._e2ee.vaultKey, VAULT_AAD_PASSWORD);
+          if (loginEpoch !== this._sessionEpoch) {
+            this._zeroE2eeState(this._e2ee);
+            return { ok: false, error: "session_changed" };
+          }
+          if (vault && typeof vault === "object") {
+            const vDevId = vault.device_id ? String(vault.device_id) : null;
+            if (vDevId && vDevId === this._e2ee.deviceId) {
+              let rawIkPriv = null;
+              let rawDkPriv = null;
+              let rawIkPub = null;
+              let rawDkPub = null;
+              try {
+                if (vault.ik_sig_priv_b64) rawIkPriv = fromBase64(vault.ik_sig_priv_b64);
+                if (vault.dk_kem_priv_b64) rawDkPriv = fromBase64(vault.dk_kem_priv_b64);
+                if (vault.ik_sig_pub_b64) rawIkPub = fromBase64(vault.ik_sig_pub_b64);
+                if (vault.dk_kem_pub_b64) rawDkPub = fromBase64(vault.dk_kem_pub_b64);
+                const ikPrivValid =
+                  rawIkPriv instanceof Uint8Array && rawIkPriv.byteLength === HYBRID_SIG_PRIV_LEN;
+                const dkPrivValid =
+                  rawDkPriv instanceof Uint8Array && rawDkPriv.byteLength === HYBRID_KEM_PRIV_LEN;
+                const ikPubValid =
+                  !rawIkPub || rawIkPub.byteLength === HYBRID_SIG_PUB_LEN;
+                const dkPubValid =
+                  !rawDkPub || rawDkPub.byteLength === HYBRID_KEM_PUB_LEN;
+                if (ikPrivValid && dkPrivValid && ikPubValid && dkPubValid) {
+                  const nextIkPub = rawIkPub || this._e2ee.ikSigPub;
+                  const nextDkPub = rawDkPub || this._e2ee.dkKemPub;
+                  const nextFp = await sha384Hex(nextIkPub);
+                  if (loginEpoch !== this._sessionEpoch) {
+                    zeroBytes(rawIkPriv);
+                    zeroBytes(rawDkPriv);
+                    this._zeroE2eeState(this._e2ee);
+                    return { ok: false, error: "session_changed" };
+                  }
+                  zeroBytes(this._e2ee.ikSigPriv);
+                  zeroBytes(this._e2ee.dkKemPriv);
+                  this._e2ee.ikSigPriv = rawIkPriv;
+                  this._e2ee.dkKemPriv = rawDkPriv;
+                  this._e2ee.ikSigPub = nextIkPub;
+                  this._e2ee.dkKemPub = nextDkPub;
+                  this._e2ee.tofuFingerprints.set(this._e2ee.deviceId, nextFp);
+                  rawIkPriv = null;
+                  rawDkPriv = null;
+                } else if (rawIkPriv || rawDkPriv || rawIkPub || rawDkPub) {
+                  this.setNotice(
+                    "warning",
+                    "Key vault backup contained invalid PQ key lengths and was ignored.",
+                  );
+                }
+              } finally {
+                if (rawIkPriv) zeroBytes(rawIkPriv);
+                if (rawDkPriv) zeroBytes(rawDkPriv);
+              }
+            } else if (vDevId) {
+              this._e2ee.vaultDeviceId = vDevId;
+              if (vault.ik_sig_pub_b64) {
+                try {
+                  const vIkPub = fromBase64(vault.ik_sig_pub_b64);
+                  if (vIkPub.byteLength === HYBRID_SIG_PUB_LEN) {
+                    const vFp = await sha384Hex(vIkPub);
+                    if (loginEpoch !== this._sessionEpoch) {
+                      this._zeroE2eeState(this._e2ee);
+                      return { ok: false, error: "session_changed" };
+                    }
+                    this._e2ee.tofuFingerprints.set(vDevId, vFp);
+                  }
+                } catch {
+                  // Ignore malformed vault public key.
+                }
+              }
+              if (vault.dk_kem_priv_b64) {
+                const rawVDkPriv = fromBase64(vault.dk_kem_priv_b64);
+                if (rawVDkPriv.byteLength === HYBRID_KEM_PRIV_LEN) {
+                  zeroBytes(this._e2ee.vaultDkKemPriv);
+                  this._e2ee.vaultDkKemPriv = rawVDkPriv;
+                } else {
+                  zeroBytes(rawVDkPriv);
+                  this.setNotice(
+                    "warning",
+                    "Vault KEM private key failed length validation and was ignored.",
+                  );
+                }
+              }
+            }
+            if (vault.cek_keyring && typeof vault.cek_keyring === "object") {
+              for (const [chId, epochsObj] of Object.entries(vault.cek_keyring)) {
+                if (!epochsObj || typeof epochsObj !== "object") continue;
+                for (const [epStr, cekB64] of Object.entries(epochsObj)) {
+                  const epNum = Number(epStr);
+                  if (!Number.isInteger(epNum) || epNum < 1 || typeof cekB64 !== "string") continue;
+                  let rawCek = null;
+                  try {
+                    rawCek = fromBase64(cekB64);
+                    this._setCek(chId, epNum, rawCek);
+                  } catch {
+                    // Ignore malformed keyring entry.
+                  } finally {
+                    zeroBytes(rawCek);
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          this.setNotice(
+            "warning",
+            "Signed in, but could not decrypt password-wrapped key vault backup.",
+          );
+        } finally {
+          zeroBytes(this._e2ee.vaultKey);
+        }
+      } else {
+        zeroBytes(this._e2ee.vaultKey);
+      }
+
+      await this.enterWorkspace({
+        user: session.user,
+        demoMode: false,
+        accessToken: session.access_token,
+      });
+      return { ok: true, session };
+    } catch (err) {
+      if (err?.status === 401 && (err?.mfaRequired || err?.detail?.mfa_required === true)) {
+        this.state.authUsername = cleanUser;
+        this.state.mfaRequired = true;
+        if (this._shell?.authRefs?.mfaInput) {
+          this._shell.authRefs.mfaInput.value = "";
+        }
+        this.setNotice(
+          "warning",
+          "MFA code required — enter your 6-digit authenticator or backup code.",
+        );
+        this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.ALL);
+        return { ok: false, mfaRequired: true };
+      }
+      this.setNotice("danger", err?.message || "Sign in failed.");
+      return { ok: false, error: err?.code || "login_failed", message: err?.message };
+    } finally {
+      if (derived) {
+        zeroBytes(derived.master);
+        zeroBytes(derived.authSecret);
+        zeroBytes(derived.vaultKey);
+      }
+      if (sigKp?.secretKey) zeroBytes(sigKp.secretKey);
+      if (kemKp?.secretKey) zeroBytes(kemKp.secretKey);
+    }
+  }
+
+  async enterWorkspace({ user, demoMode = false, accessToken = null }) {
     this.state.user = user;
     this.state.demoMode = demoMode;
+    this.state.accessToken = accessToken || this.api.getAccessToken?.() || null;
     this.state.view = "workspace";
     if (!this.cache) {
       await this.initEncryptedCache();
@@ -257,10 +3660,46 @@ export class CampfireApp {
         this.state.channels = DEMO_CHANNELS.map((c) => ({ ...c, botNames: [...c.botNames] }));
         this.state.activeChannelId = this.state.channels[0].id;
         this.state.friends = DEMO_FRIENDS.map((f) => ({ ...f }));
-        this.state.dms = DEMO_DMS.map((d) => ({ ...d }));
+        this.state.dms = DEMO_DMS.map((d) => ({ ...d, participants: [...d.participants] }));
         this.state.messagesByChannel = createInitialMessages();
       }
     } else {
+      // Clear demo/preview seed state so live sessions never display fake friends, DMs, channels, or messages.
+      this.state.channels = [];
+      this.state.activeChannelId = null;
+      this.state.friends = [];
+      this.state.dms = [];
+      this.state.messagesByChannel = {};
+      try {
+        const info = await this.api.getServerInfo();
+        this.state.aiAgentsEnabled = Boolean(info?.ai_agents_enabled);
+        this.state.homeDomain = sanitizePeerDomain(info?.home_domain || user?.home_domain);
+        this.state.federationEnabled = Boolean(info?.federation_enabled);
+        this.state.dmFederationPolicy =
+          typeof info?.dm_federation_policy === "string" ? info.dm_federation_policy : "peered_only";
+      } catch {
+        // Fail closed when server info cannot be loaded.
+        this.state.aiAgentsEnabled = false;
+        this.state.federationEnabled = false;
+      }
+      if (typeof this.api.listUsers === "function") {
+        try {
+          const usersRes = await this.api.listUsers({ paginated: true, limit: 200 });
+          const usersList = Array.isArray(usersRes)
+            ? usersRes
+            : Array.isArray(usersRes?.items)
+              ? usersRes.items
+              : [];
+          const nextMap = { ...this.state.usersById };
+          for (const u of usersList) {
+            if (u?.id) nextMap[String(u.id)] = u;
+          }
+          if (user?.id) nextMap[String(user.id)] = user;
+          this.state.usersById = nextMap;
+        } catch {
+          // Non-fatal if user directory cannot be loaded.
+        }
+      }
       try {
         const channels = await this.api.listChannels();
         if (Array.isArray(channels) && channels.length) {
@@ -268,6 +3707,9 @@ export class CampfireApp {
             const botNames = Array.isArray(c.bot_names) ? c.bot_names : [];
             const botCount = Number(c.bot_count ?? botNames.length ?? 0);
             const hasBots = Boolean(c.has_bots ?? botCount > 0);
+            const aiAgents = Array.isArray(c.ai_agents)
+              ? c.ai_agents.map(normalizeAiAgentBadge).filter(Boolean)
+              : [];
             return {
               id: c.id,
               name: c.name,
@@ -275,6 +3717,7 @@ export class CampfireApp {
               hasBots,
               botCount,
               botNames,
+              aiAgents,
               unread: Number(c.unread_count || 0),
               epoch: Number(c.current_key_epoch || 1),
             };
@@ -282,29 +3725,101 @@ export class CampfireApp {
           this.state.activeChannelId = this.state.channels[0].id;
         }
       } catch {
-        // Keep fallback UI state and inform user.
+        // Non-fatal if channel list is unavailable.
+      }
+      if (typeof this.api.listFriends === "function") {
+        try {
+          const friends = await this.api.listFriends();
+          if (Array.isArray(friends)) {
+            this.state.friends = friends.map((res) => {
+              const canonical = formatCanonicalHandle(
+                res?.peer_handle || res?.handle || res?.username || "",
+                res?.peer_domain || this.state.homeDomain,
+              );
+              const domain = sanitizePeerDomain(res?.peer_domain || extractHandleDomain(canonical));
+              const isRemote = isRemoteHandle(canonical, this.state.homeDomain);
+              return {
+                id: res?.peer_user_id || res?.id || canonical,
+                username: sanitizeRemoteDisplay(
+                  res?.display_name || res?.username || canonical.split("@")[0],
+                  64,
+                ),
+                handle: canonical,
+                home_domain: domain,
+                is_remote: isRemote,
+                isRemote,
+                status: res?.status || "accepted",
+                presence: res?.presence || "offline",
+                isBot: Boolean(res?.is_bot),
+              };
+            });
+          }
+        } catch {
+          // Non-fatal if friends list is unavailable.
+        }
+      }
+      try {
+        const dms = await this.api.listDms();
+        if (Array.isArray(dms)) {
+          this.state.dms = dms
+            .map((d) => normalizeDmThread(d, user?.id))
+            .filter(Boolean);
+        }
+      } catch {
+        // Non-fatal if DMs list is unavailable.
+      }
+      if (this.state.federationEnabled) {
+        try {
+          const peers = await this.api.listFederationPeers();
+          if (Array.isArray(peers)) {
+            this.state.federationPeers = peers.map(normalizeFederationPeer).filter(Boolean);
+          }
+        } catch {
+          // Non-fatal if peer list is unavailable.
+        }
       }
       this.ws.connect();
+      if (this._e2ee.ikSigPriv && this.state.activeChannelId) {
+        await this._refreshChannelEnvelopesAndMessages(this.state.activeChannelId);
+      }
     }
-    this.render();
+    this.render(RENDER_REGIONS.ALL);
   }
 
   async logout() {
+    this._bumpSessionEpoch();
+    const activeCall = this.state.activeDmCall;
     try {
       if (!this.state.demoMode && this.api.getAccessToken()) {
+        if (activeCall?.dm_id && typeof this.api.endDmCall === "function") {
+          await this.api.endDmCall(activeCall.dm_id, activeCall.call_id).catch(() => {});
+        }
         await this.api.logout();
       }
     } catch {
       // Proceed with local wipe regardless of server reachability.
     }
+    this._cancelAllP2pTransfers();
+    this._clearDmCallState();
+    this._stopToyTimerTick();
+    this._shell?.virtualList?.resetAll();
+    clearMarkdownCache();
     this.ws.disconnect();
     await this.livekit.leave();
     this.api.clearTokens();
+    this._zeroE2eeState(this._e2ee);
+    if (this._homeE2ee) {
+      this._zeroE2eeState(this._homeE2ee);
+      this._homeE2ee = null;
+    }
     if (this.cache) {
       await this.cache.wipe();
       this.cache = null;
     }
     this.state.user = null;
+    this.state.accessToken = null;
+    this.state.mfaRequired = false;
+    this.state.authUsername = "";
     this.state.avatarDataUrl = null;
     this.state.avatarsByUserId = {};
     this.state.usersById = {};
@@ -314,28 +3829,142 @@ export class CampfireApp {
     this.state.dms = [];
     this.state.commandsByChannel = {};
     this.state.messagesByChannel = {};
+    this.state.toysByChannel = {};
+    this.state.toysOpen = false;
+    this.state.activeToyTab = "dice_tray";
+    this.state.diceDraft = { count: "2", sides: "6", modifier: "0" };
+    this.state.turnDraft = { label: "", score: "10" };
+    this.state.timerDraftSeconds = "300";
+    this.state.groupDraftMemberIds = [];
+    this.state.customRooms = [];
+    this.state.jukeboxTracksByChannel = {};
     this.state.composerText = "";
     this.state.commandMatches = [];
     this.state.verifyFingerprint = "";
+    this.state.verifyError = "";
     this.state.themeImportError = "";
     this.state.sidebarOpen = false;
     this.state.railOpen = false;
+    this.state.aiAgentsEnabled = false;
+    this.state.aiMemoryModalAgent = null;
+    this.state.aiMemoryStatus = {};
+    this.state.aiMemoryLoading = {};
+    this.state.aiMemoryEvents = [];
+    this.state.homeDomain = "";
+    this.state.federationEnabled = false;
+    this.state.dmFederationPolicy = "peered_only";
+    this.state.federationPeers = [];
+    this.state.guestMode = false;
+    this.state.guestPeer = null;
+    this.state.guestEnteredChannelIds = [];
+    this.state.guestMinEpochByChannel = {};
+    this.state.channelMembersByChannel = {};
+    this.state.friendHandleInput = "";
+    this._homeSession = null;
+    this.state.wsStatus = "closed";
+    this.state.campsiteSource = "neighborhood";
+    this.state.campsiteView = "map";
+    this.state.campsiteRelayUrl = "";
+    this.state.campsiteQuery = "";
+    this.state.campsiteTag = "";
+    this.state.campsiteTheme = "";
+    this.state.campsiteMinOpenSeats = "";
+    this.state.campsiteCards = [];
+    this.state.campsiteEdges = [];
+    this.state.campsiteSelectedDomain = "";
+    this.state.campsiteLoading = false;
+    this.state.campsiteError = "";
+    this.state.campsiteTotal = 0;
+    this._campsiteCanvas = null;
+    this._lastCampsiteNodes = [];
     this.state.call = this.livekit.getState();
+    this.state.incomingDmCall = null;
+    this.state.activeDmCall = null;
+    this.state.dmCallsByDmId = {};
+    this.state.p2pTransfers = [];
     this.state.view = "auth";
     this.state.modal = null;
     this.state.demoMode = false;
-    this.setNotice("success", "Signed out and wiped encrypted local cache.");
+    this.state.notice = { kind: "success", text: "Signed out and wiped encrypted local cache." };
+    this.render(RENDER_REGIONS.ALL);
   }
 
-  async openVerifyModal() {
-    const pq = getPqStatus();
-    const fp = await computeSafetyFingerprint(
-      `campfire-local:${this.state.user?.username ?? "guest"}:${pq.suite}`,
-      `campfire-peer:${this.state.activeChannelId}`,
-    );
-    this.state.verifyFingerprint = fp;
-    this.state.modal = "verify";
-    this.render();
+  async openVerifyModal(peerUserId = null) {
+    this.state.verifyFingerprint = "";
+    this.state.verifyError = "";
+
+    const failClosed = (message) => {
+      this.state.verifyFingerprint = "";
+      this.state.verifyError = message;
+      this.state.modal = "verify";
+      this.state.notice = { kind: "warning", text: message };
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.MODAL);
+    };
+
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    let targetPeerId = peerUserId ? String(peerUserId).trim() : "";
+    if (!targetPeerId) {
+      const activeDm = this.state.dms.find((d) => d.channelId === this.state.activeChannelId);
+      if (activeDm && Array.isArray(activeDm.participants)) {
+        const peer = activeDm.participants.find((p) => p?.id && String(p.id) !== selfId);
+        if (peer?.id) targetPeerId = String(peer.id);
+      }
+    }
+    if (!targetPeerId) {
+      const members = this.state.channelMembersByChannel?.[this.state.activeChannelId];
+      if (Array.isArray(members)) {
+        const peer = members.find((m) => {
+          const mid = m?.user_id ?? m?.id;
+          return mid && String(mid) !== selfId;
+        });
+        if (peer) targetPeerId = String(peer.user_id ?? peer.id);
+      }
+    }
+
+    if (this.state.demoMode || !selfId || !targetPeerId || targetPeerId === selfId) {
+      failClosed(
+        "Safety fingerprint unavailable: select a peer DM or load real post-quantum identity keys first.",
+      );
+      return;
+    }
+
+    const extractActiveIkSigPubBytes = (keysList) => {
+      if (!Array.isArray(keysList)) return null;
+      const active = keysList.find(
+        (k) => k && !k.revoked_at && typeof k.ik_sig_pub === "string" && k.ik_sig_pub.trim().length > 0,
+      );
+      if (!active) return null;
+      try {
+        const bytes = fromBase64(active.ik_sig_pub.trim());
+        return bytes.byteLength === HYBRID_SIG_PUB_LEN ? bytes : null;
+      } catch {
+        return null;
+      }
+    };
+
+    try {
+      const [localKeys, peerKeys] = await Promise.all([
+        this.api.listUserKeys(selfId),
+        this.api.listUserKeys(targetPeerId),
+      ]);
+      const localPubBytes = extractActiveIkSigPubBytes(localKeys);
+      const peerPubBytes = extractActiveIkSigPubBytes(peerKeys);
+      if (!localPubBytes || !peerPubBytes) {
+        failClosed(
+          "Safety fingerprint unavailable: active ik_sig_pub key missing for you or your peer.",
+        );
+        return;
+      }
+      const fp = await computeSafetyFingerprint(localPubBytes, peerPubBytes);
+      this.state.verifyFingerprint = fp;
+      this.state.verifyError = "";
+      this.state.modal = "verify";
+      this.render(RENDER_REGIONS.MODAL);
+    } catch (err) {
+      failClosed(
+        `Safety fingerprint unavailable: failed to load peer identity keys (${err?.message || "network error"}).`,
+      );
+    }
   }
 
   updateCommandAutocomplete(text) {
@@ -355,6 +3984,7 @@ export class CampfireApp {
     if (raw === "/verify") {
       this.state.composerText = "";
       this.state.commandMatches = [];
+      this.render(RENDER_REGIONS.COMPOSER);
       await this.openVerifyModal();
       return;
     }
@@ -362,7 +3992,7 @@ export class CampfireApp {
       this.state.composerText = "";
       this.state.commandMatches = [];
       this.state.modal = "themes";
-      this.render();
+      this.render(RENDER_REGIONS.COMPOSER | RENDER_REGIONS.MODAL);
       return;
     }
     if (raw === "/status") {
@@ -374,9 +4004,14 @@ export class CampfireApp {
         true,
         `PQ Provider: **${pq.available ? "ACTIVE" : "UNAVAILABLE (fail-closed)"}** | WSS: \`${this.state.wsStatus}\``,
       );
+      this.render(RENDER_REGIONS.COMPOSER);
       return;
     }
     if (raw.startsWith("/poll ")) {
+      if (this.state.guestMode) {
+        this.setNotice("warning", "Poll creation is disabled while visiting as a guest.");
+        return;
+      }
       const parts = raw.slice(6).split("|").map((s) => s.trim()).filter(Boolean);
       if (parts.length >= 3) {
         const [question, ...labels] = parts;
@@ -390,6 +4025,7 @@ export class CampfireApp {
             votedOptionId: null,
           },
         });
+        this.render(RENDER_REGIONS.COMPOSER);
         return;
       }
     }
@@ -401,6 +4037,7 @@ export class CampfireApp {
         true,
         "Commands: `/help`, `/poll Question | A | B`, `/verify`, `/theme`, `/status`, `/me <action>`",
       );
+      this.render(RENDER_REGIONS.COMPOSER);
       return;
     }
 
@@ -414,6 +4051,77 @@ export class CampfireApp {
     }
 
     const displayText = raw.startsWith("/me ") ? `*${this.state.user?.username || "you"} ${raw.slice(4)}*` : raw;
+
+    if (!this.state.demoMode && isPqAvailable() && (!this._e2ee.ikSigPriv || !this._e2ee.deviceId)) {
+      this.setNotice(
+        "danger",
+        "Refusing to send message: active post-quantum device identity is not initialized (fail-closed).",
+      );
+      return;
+    }
+
+    if (!this.state.demoMode && this._e2ee.ikSigPriv && this._e2ee.deviceId) {
+      const chId = this.state.activeChannelId;
+      const latest = this._getLatestCek(chId);
+      if (!latest) {
+        this.setNotice(
+          "warning",
+          "No channel encryption key (CEK) available yet — waiting for PQ key envelope.",
+        );
+        return;
+      }
+      try {
+        const messageId = generateClientUuid();
+        const envelope = await encryptChannelMessage({
+          channelId: chId,
+          messageId,
+          authorId: this.state.user?.id,
+          senderDeviceId: this._e2ee.deviceId,
+          epoch: latest.epoch,
+          replyToId: null,
+          payloadObj: { v: 1, kind: "text", body: displayText },
+          cek: latest.cek,
+          ikSigPriv: this._e2ee.ikSigPriv,
+          messageType: "default",
+          attachmentIds: [],
+        });
+        const sent = await this.api.sendMessage(chId, envelope);
+        const list = this.state.messagesByChannel[chId] ?? [];
+        const sentId = String(sent?.id || messageId);
+        if (!list.some((m) => m && String(m.id) === sentId)) {
+          const now = new Date();
+          const hh = String(now.getHours()).padStart(2, "0");
+          const mm = String(now.getMinutes()).padStart(2, "0");
+          this.state.messagesByChannel = {
+            ...this.state.messagesByChannel,
+            [chId]: [
+              ...list,
+              {
+                id: sentId,
+                channel_id: chId,
+                author_id: String(this.state.user?.id || ""),
+                sender_device_id: this._e2ee.deviceId,
+                epoch: latest.epoch,
+                author: this.state.user?.username || "you",
+                isBot: false,
+                time: formatMessageTime(sent?.created_at) || `${hh}:${mm}`,
+                text: displayText,
+                verified: true,
+                reactions: [],
+              },
+            ],
+          };
+          this.render(RENDER_REGIONS.MESSAGES);
+        }
+        this.state.composerText = "";
+        this.state.commandMatches = [];
+        this.render(RENDER_REGIONS.COMPOSER);
+      } catch (err) {
+        this.setNotice("danger", err?.message || "Failed to send encrypted message.");
+      }
+      return;
+    }
+
     this.appendLocalMessage(this.state.user?.username || "you", false, displayText);
     if (this.cache) {
       await this.cache.setJson(`msg:${this.state.activeChannelId}:latest`, {
@@ -423,7 +4131,89 @@ export class CampfireApp {
     }
     this.state.composerText = "";
     this.state.commandMatches = [];
-    this.render();
+    this.render(RENDER_REGIONS.COMPOSER);
+  }
+
+  async editLiveMessage(channelId, messageId, newBody) {
+    const chId = String(channelId || "");
+    const msgId = String(messageId || "");
+    const body = String(newBody ?? "").trim();
+    if (!chId || !msgId) return null;
+    if (!body) {
+      this.setNotice("warning", "Edited message cannot be empty.");
+      return null;
+    }
+    if (!this._e2ee.ikSigPriv || !this._e2ee.deviceId) {
+      this.setNotice("danger", "Cannot edit message: PQ device identity unavailable.");
+      return null;
+    }
+    const existingList = this.state.messagesByChannel[chId] ?? [];
+    const existing = existingList.find((m) => m && String(m.id) === msgId);
+    const epoch = Number(existing?.epoch ?? this._getLatestCek(chId)?.epoch ?? 0);
+    const cek = this._getCek(chId, epoch);
+    if (!cek) {
+      this.setNotice("warning", "Cannot edit message: CEK for original epoch is unavailable.");
+      return null;
+    }
+    try {
+      const payload = await encryptMessageEdit({
+        channelId: chId,
+        messageId: msgId,
+        authorId: this.state.user?.id,
+        senderDeviceId: this._e2ee.deviceId,
+        epoch,
+        payloadObj: { v: 1, kind: "text", body },
+        cek,
+        ikSigPriv: this._e2ee.ikSigPriv,
+      });
+      const updated = await this.api.editMessage(chId, msgId, payload);
+      const editedAt = updated?.edited_at || new Date().toISOString();
+      if (existing) {
+        this.state.messagesByChannel = {
+          ...this.state.messagesByChannel,
+          [chId]: existingList.map((m) =>
+            m && String(m.id) === msgId ? { ...m, text: body, edited_at: editedAt, verified: true } : m,
+          ),
+        };
+        if (chId === this.state.activeChannelId) {
+          this.render(RENDER_REGIONS.MESSAGES);
+        }
+      }
+      return updated;
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to edit encrypted message.");
+      return null;
+    }
+  }
+
+  async deleteLiveMessage(channelId, messageId) {
+    const chId = String(channelId || "");
+    const msgId = String(messageId || "");
+    if (!chId || !msgId) return false;
+    await this.api.deleteMessage(chId, msgId);
+    const existingList = this.state.messagesByChannel[chId] ?? [];
+    if (existingList.some((m) => m && String(m.id) === msgId)) {
+      this.state.messagesByChannel = {
+        ...this.state.messagesByChannel,
+        [chId]: existingList.map((m) =>
+          m && String(m.id) === msgId
+            ? {
+                ...m,
+                deleted: true,
+                deleted_at: new Date().toISOString(),
+                text: "[Message deleted]",
+                embed: null,
+                poll: null,
+                toyEvent: null,
+              }
+            : m,
+        ),
+      };
+      if (chId === this.state.activeChannelId) {
+        this.render(RENDER_REGIONS.MESSAGES);
+      }
+    }
+    return true;
   }
 
   appendLocalMessage(author, isBot, text, extra = {}) {
@@ -442,10 +4232,14 @@ export class CampfireApp {
       ...extra,
     });
     this.state.messagesByChannel[chId] = list;
-    this.render();
+    this.render(RENDER_REGIONS.MESSAGES);
   }
 
   async handleAvatarFile(file) {
+    if (this.state.guestMode) {
+      this.setNotice("warning", "Avatar upload is disabled while visiting a federated server.");
+      return;
+    }
     try {
       const result = await cropAvatarToCircularData(file);
       const dataUrl = `data:${result.mime};base64,${result.base64}`;
@@ -453,7 +4247,16 @@ export class CampfireApp {
       if (!this.state.demoMode && this.api.getAccessToken()) {
         await this.api.uploadMyAvatar(result.base64);
       }
-      this.setNotice("success", `Avatar cropped to ${result.width}×${result.height} ${result.mime} (${Math.round(result.sizeBytes / 1024)} KiB, EXIF stripped).`);
+      this.state.notice = {
+        kind: "success",
+        text: `Avatar cropped to ${result.width}×${result.height} ${result.mime} (${Math.round(result.sizeBytes / 1024)} KiB, EXIF stripped).`,
+      };
+      this.render(
+        RENDER_REGIONS.BANNERS |
+          RENDER_REGIONS.PROFILE_FOOTER |
+          RENDER_REGIONS.MESSAGES |
+          (this.state.modal === "profile" ? RENDER_REGIONS.MODAL : 0),
+      );
     } catch (err) {
       this.setNotice("danger", err?.message || "Avatar processing failed.");
     }
@@ -467,15 +4270,962 @@ export class CampfireApp {
       );
       return;
     }
-    const res = await this.livekit.join({
-      channelId: this.state.activeChannelId,
-      livekitUrl: "",
-      token: "",
-      roomName: this.state.activeChannelId,
-      mode,
+    try {
+      const res = await this.livekit.join({
+        channelId: this.state.activeChannelId,
+        livekitUrl: "",
+        token: "",
+        roomName: this.state.activeChannelId,
+        mode,
+      });
+      if (!res.ok) {
+        this.setNotice("warning", formatFederationError(res.message || res));
+      }
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to join call."));
+    }
+  }
+
+  // --- Phase 9.8: DM Calling (1:1 Local, Group DM & Federated 1:1) ---
+  _findDmByAnyId(id) {
+    if (!id) return null;
+    const key = String(id);
+    return this.state.dms.find((d) => String(d.id) === key || String(d.channelId) === key) ?? null;
+  }
+
+  _isDmMuted(dmId) {
+    const dm = this._findDmByAnyId(dmId);
+    return Boolean(dm && (dm.muted || dm.is_muted));
+  }
+
+  _getLatestDmCekAndEpoch(dmOrChannelId) {
+    const dm = this._findDmByAnyId(dmOrChannelId);
+    const candidates = new Set([String(dmOrChannelId)]);
+    if (dm?.id) candidates.add(String(dm.id));
+    if (dm?.channelId) candidates.add(String(dm.channelId));
+    for (const id of candidates) {
+      const epochMap = this._e2ee.cekKeyring.get(id);
+      if (epochMap instanceof Map && epochMap.size > 0) {
+        let bestEpoch = 0;
+        let bestCek = null;
+        for (const [ep, cek] of epochMap.entries()) {
+          if (ep > bestEpoch && cek instanceof Uint8Array && cek.byteLength === 32) {
+            bestEpoch = ep;
+            bestCek = cek;
+          }
+        }
+        if (bestCek) {
+          return { channelId: id, epoch: bestEpoch, cek: bestCek };
+        }
+      }
+    }
+    return null;
+  }
+
+  _clearDmCallState({ dmIds = null } = {}) {
+    let removed = false;
+    if (!dmIds) {
+      if (this.state.incomingDmCall || this.state.activeDmCall || Object.keys(this.state.dmCallsByDmId).length) {
+        removed = true;
+      }
+      this.state.incomingDmCall = null;
+      this.state.activeDmCall = null;
+      this.state.dmCallsByDmId = {};
+      return removed;
+    }
+    const idSet = dmIds instanceof Set ? dmIds : new Set([String(dmIds)]);
+    const nextMap = { ...this.state.dmCallsByDmId };
+    for (const k of Object.keys(nextMap)) {
+      if (idSet.has(k)) {
+        delete nextMap[k];
+        removed = true;
+      }
+    }
+    this.state.dmCallsByDmId = nextMap;
+    if (this.state.incomingDmCall && idSet.has(String(this.state.incomingDmCall.dm_id))) {
+      this.state.incomingDmCall = null;
+      removed = true;
+    }
+    if (this.state.activeDmCall && idSet.has(String(this.state.activeDmCall.dm_id))) {
+      this.state.activeDmCall = null;
+      removed = true;
+    }
+    return removed;
+  }
+
+  _handleDmCallRingEvent(payload) {
+    if (!payload?.dm_id || !payload?.call_id) return;
+    const dmId = String(payload.dm_id);
+    this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [dmId]: payload };
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    const isInitiator = Boolean(selfId && String(payload.initiator_id) === selfId);
+    if (isInitiator) {
+      this.state.activeDmCall = { ...payload, localMode: payload.call_type || "audio" };
+      this.render(RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+      return;
+    }
+    // Respect muted DMs: suppress incoming ring banner while tracking call state.
+    if (this._isDmMuted(dmId)) {
+      return;
+    }
+    this.state.incomingDmCall = { ...payload };
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.HEADER | RENDER_REGIONS.CALL_BAR);
+  }
+
+  _handleDmCallAcceptEvent(payload) {
+    if (!payload?.dm_id || !payload?.call_id) return;
+    const dmId = String(payload.dm_id);
+    this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [dmId]: payload };
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    const acceptedList = Array.isArray(payload.accepted_user_ids)
+      ? payload.accepted_user_ids.map(String)
+      : [];
+    if (
+      this.state.incomingDmCall &&
+      String(this.state.incomingDmCall.call_id) === String(payload.call_id) &&
+      selfId &&
+      acceptedList.includes(selfId)
+    ) {
+      this.state.incomingDmCall = null;
+    }
+    if (
+      this.state.activeDmCall &&
+      String(this.state.activeDmCall.call_id) === String(payload.call_id)
+    ) {
+      this.state.activeDmCall = { ...this.state.activeDmCall, ...payload, status: "active" };
+    }
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+  }
+
+  _handleDmCallDeclineEvent(payload) {
+    if (!payload?.dm_id) return;
+    const dmId = String(payload.dm_id);
+    if (payload.ended !== false) {
+      const next = { ...this.state.dmCallsByDmId };
+      delete next[dmId];
+      this.state.dmCallsByDmId = next;
+      if (this.state.incomingDmCall && String(this.state.incomingDmCall.dm_id) === dmId) {
+        this.state.incomingDmCall = null;
+      }
+      if (this.state.activeDmCall && String(this.state.activeDmCall.dm_id) === dmId) {
+        this.state.activeDmCall = null;
+        if (this.state.call?.connected && String(this.state.call.channelId) === dmId) {
+          void this.livekit.leave().catch(() => {});
+        }
+      }
+    } else {
+      this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [dmId]: payload };
+    }
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+  }
+
+  _handleDmCallEndEvent(payload, { isTimeout = false } = {}) {
+    if (!payload?.dm_id) return;
+    const dmId = String(payload.dm_id);
+    if (payload.ended !== false || isTimeout) {
+      const next = { ...this.state.dmCallsByDmId };
+      delete next[dmId];
+      this.state.dmCallsByDmId = next;
+      if (this.state.incomingDmCall && String(this.state.incomingDmCall.dm_id) === dmId) {
+        this.state.incomingDmCall = null;
+      }
+      if (this.state.activeDmCall && String(this.state.activeDmCall.dm_id) === dmId) {
+        this.state.activeDmCall = null;
+        if (this.state.call?.connected && String(this.state.call.channelId) === dmId) {
+          void this.livekit.leave().catch(() => {});
+        }
+      }
+      if (isTimeout) {
+        this.state.notice = { kind: "warning", text: "DM call timed out (no answer)." };
+      }
+    } else {
+      this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [dmId]: payload };
+    }
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+  }
+
+  async _joinDmCallMedia(call, mode = "audio", federatedJoin = null) {
+    if (!call?.dm_id) return { ok: false, reason: "invalid_call" };
+    if (!isPqAvailable()) {
+      this.setNotice(
+        "warning",
+        "PQ provider unavailable — cannot derive SFrame MEK for an E2EE DM call (fail-closed).",
+      );
+      return { ok: false, reason: "pq_unavailable" };
+    }
+    const dmId = String(call.dm_id);
+    const keyInfo = this._getLatestDmCekAndEpoch(dmId);
+    if (!keyInfo) {
+      this.setNotice("warning", "DM encryption key (CEK) not loaded yet — cannot start E2EE call.");
+      return { ok: false, reason: "missing_cek" };
+    }
+    let mek = null;
+    try {
+      mek = await deriveMek(keyInfo.cek, keyInfo.channelId, keyInfo.epoch);
+      let joinRes;
+      if (federatedJoin?.passport && federatedJoin?.host_api_base_url) {
+        const hostBaseUrl = validateFederatedCallHostUrl(
+          federatedJoin.host_api_base_url,
+          federatedJoin.host_domain,
+        );
+        const exchanged = await this.api.exchangeGuestPassport(federatedJoin.passport, hostBaseUrl);
+        if (!exchanged?.access_token) {
+          throw new Error("Remote call passport exchange did not return a guest access token.");
+        }
+        joinRes = await this.api.joinChannelAtHost(
+          hostBaseUrl,
+          federatedJoin.dm_id || dmId,
+          exchanged.access_token,
+          {},
+        );
+      } else {
+        joinRes = await this.api.joinRoom(dmId);
+      }
+      const lkRes = await this.livekit.join({
+        channelId: dmId,
+        livekitUrl: joinRes?.livekit_url || "",
+        token: joinRes?.token || "",
+        roomName: joinRes?.room_name || dmId,
+        mode: mode === "video" ? "video" : "audio",
+        sframeKeyBytes: mek,
+      });
+      if (!lkRes?.ok) {
+        this.setNotice("warning", formatFederationError(lkRes?.message || lkRes, "Unable to join DM call media."));
+      }
+      return lkRes;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to join DM call media."));
+      return { ok: false, reason: "join_failed" };
+    } finally {
+      if (mek) zeroBytes(mek);
+    }
+  }
+
+  async startDmCall(dm, callType = "audio") {
+    if (!dm?.id || this.state.demoMode || this.state.guestMode) return null;
+    const mode = callType === "video" ? "video" : "audio";
+    try {
+      const call = await this.api.ringDmCall(dm.id, mode);
+      if (call?.dm_id) {
+        this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [String(call.dm_id)]: call };
+        this.state.activeDmCall = { ...call, localMode: mode };
+        this.render(RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+        await this._joinDmCallMedia(call, mode, null);
+      }
+      return call;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to start DM call."));
+      return null;
+    }
+  }
+
+  async acceptDmCall(call = this.state.incomingDmCall, chosenMode = null) {
+    if (!call?.dm_id || !call?.call_id) return null;
+    const mode = chosenMode === "video" ? "video" : chosenMode === "audio" ? "audio" : (call.call_type === "video" ? "video" : "audio");
+    try {
+      const res = await this.api.acceptDmCall(call.dm_id, call.call_id);
+      const nextCall = res?.call ?? { ...call, status: "active" };
+      const fedJoin = res?.federated_join ?? null;
+      this.state.incomingDmCall = null;
+      this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [String(nextCall.dm_id)]: nextCall };
+      this.state.activeDmCall = { ...nextCall, localMode: mode, isFederatedJoin: Boolean(fedJoin) };
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+      await this._joinDmCallMedia(nextCall, mode, fedJoin);
+      return res;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to accept DM call."));
+      return null;
+    }
+  }
+
+  async declineDmCall(call = this.state.incomingDmCall, reason = "declined") {
+    if (!call?.dm_id || !call?.call_id) return null;
+    try {
+      const res = await this.api.declineDmCall(call.dm_id, call.call_id, reason);
+      const dmId = String(call.dm_id);
+      this.state.incomingDmCall = null;
+      if (res?.ended !== false) {
+        this._clearDmCallState({ dmIds: new Set([dmId]) });
+      }
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+      return res;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to decline DM call."));
+      return null;
+    }
+  }
+
+  async endDmCall(call = this.state.activeDmCall) {
+    const target = call ?? this.state.activeDmCall;
+    await this.livekit.leave().catch(() => {});
+    if (target?.dm_id) {
+      const dmId = String(target.dm_id);
+      try {
+        if (!this.state.demoMode && this.api.getAccessToken()) {
+          await this.api.endDmCall(dmId, target.call_id ?? null);
+        }
+      } catch {
+        // Always clean up local call UI even if remote end fails.
+      }
+      this._clearDmCallState({ dmIds: new Set([dmId]) });
+    } else {
+      this._clearDmCallState();
+    }
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+  }
+
+  // --- Phase 9.8: E2EE WebRTC P2P File Transfers (`campfire-p2p-file-v1`) ---
+  _revokeTransferUrl(url) {
+    if (url && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors.
+      }
+    }
+  }
+
+  _upsertP2pTransfer(entry) {
+    const idx = this.state.p2pTransfers.findIndex((t) => t.transferId === entry.transferId);
+    if (idx >= 0) {
+      const prev = this.state.p2pTransfers[idx];
+      if (prev.downloadUrl && prev.downloadUrl !== entry.downloadUrl) {
+        this._revokeTransferUrl(prev.downloadUrl);
+      }
+      this.state.p2pTransfers = this.state.p2pTransfers.map((t, i) => (i === idx ? { ...t, ...entry } : t));
+    } else {
+      this.state.p2pTransfers = [...this.state.p2pTransfers, entry];
+    }
+    this.render(RENDER_REGIONS.CALL_BAR);
+  }
+
+  _updateP2pTransfer(transferId, patch) {
+    const id = String(transferId).toLowerCase();
+    const idx = this.state.p2pTransfers.findIndex((t) => t.transferId === id);
+    if (idx < 0) return;
+    const prev = this.state.p2pTransfers[idx];
+    if (patch.downloadUrl && prev.downloadUrl && prev.downloadUrl !== patch.downloadUrl) {
+      this._revokeTransferUrl(prev.downloadUrl);
+    }
+    this.state.p2pTransfers = this.state.p2pTransfers.map((t, i) => (i === idx ? { ...t, ...patch } : t));
+    this.render(RENDER_REGIONS.CALL_BAR);
+  }
+
+  _cancelAllP2pTransfers({ dmIds = null } = {}) {
+    const idSet = dmIds ? (dmIds instanceof Set ? dmIds : new Set([String(dmIds)])) : null;
+    for (const [txId, ctx] of [...this._p2pSessions.entries()]) {
+      if (idSet && !idSet.has(String(ctx.dmId)) && !idSet.has(String(ctx.channelId || ""))) {
+        continue;
+      }
+      try {
+        ctx.session?.cancel?.();
+      } catch {
+        // Ignore cancel errors.
+      }
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      if (ctx.objectUrl) this._revokeTransferUrl(ctx.objectUrl);
+      this._p2pSessions.delete(txId);
+    }
+    if (idSet) {
+      this.state.p2pTransfers = this.state.p2pTransfers.filter((t) => {
+        const drop = idSet.has(String(t.dmId)) || idSet.has(String(t.channelId || ""));
+        if (drop && t.downloadUrl) this._revokeTransferUrl(t.downloadUrl);
+        return !drop;
+      });
+    } else {
+      for (const t of this.state.p2pTransfers) {
+        if (t.downloadUrl) this._revokeTransferUrl(t.downloadUrl);
+      }
+      this.state.p2pTransfers = [];
+    }
+  }
+
+  _findPeerUserIdForDm(dm) {
+    if (!dm || dm.is_group) return null;
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    const participants = Array.isArray(dm.participants) ? dm.participants : [];
+    const peer = participants.find((p) => p?.id && (!selfId || String(p.id) !== selfId));
+    return peer?.id ? String(peer.id) : null;
+  }
+
+  async _fetchIceServersSafe() {
+    if (!this.api || typeof this.api.getIceServers !== "function") return [];
+    try {
+      const res = await this.api.getIceServers();
+      return Array.isArray(res?.ice_servers) ? res.ice_servers : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async _sendEncryptedP2pSignal({
+    dmId,
+    channelId,
+    transferId,
+    targetUserId,
+    targetDeviceId = null,
+    signalType,
+    epoch,
+    payloadObj,
+  }) {
+    if (!this._e2ee.ikSigPriv || !this._e2ee.deviceId) {
+      throw new Error("Local PQ identity key is required to send P2P signals.");
+    }
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    if (!selfId) throw new Error("Authenticated user identity is required for P2P signaling.");
+    const cek = this._getCek(channelId || dmId, epoch) ?? this._getCek(dmId, epoch);
+    if (!cek) {
+      throw new Error("Missing DM CEK for P2P signaling.");
+    }
+    const plaintext = utf8Encode(JSON.stringify(payloadObj ?? {}));
+    let enc;
+    try {
+      enc = await encryptP2pSignal({
+        cek,
+        dmId,
+        transferId,
+        senderUserId: selfId,
+        epoch,
+        plaintext,
+        senderIkSigPriv: this._e2ee.ikSigPriv,
+      });
+    } finally {
+      zeroBytes(plaintext);
+    }
+    const body = {
+      transfer_id: transferId,
+      target_user_id: targetUserId,
+      signal_type: signalType,
+      epoch,
+      sender_device_id: this._e2ee.deviceId,
+      nonce: toBase64(enc.nonce),
+      ciphertext: toBase64(enc.ciphertext),
+      sender_sig: toBase64(enc.senderSig),
+    };
+    if (targetDeviceId) body.target_device_id = targetDeviceId;
+    return this.api.sendP2pSignal(dmId, body);
+  }
+
+  async initiateP2pFileTransfer(dm, fileOrMeta) {
+    if (!dm?.id || dm.is_group) {
+      this.setNotice("warning", "Direct P2P file transfers are only supported in 1:1 DMs.");
+      return null;
+    }
+    const peerUserId = this._findPeerUserIdForDm(dm);
+    if (!peerUserId) {
+      this.setNotice("warning", "Could not resolve friend peer for direct P2P transfer.");
+      return null;
+    }
+    const keyInfo = this._getLatestDmCekAndEpoch(dm.id);
+    if (!keyInfo || !this._e2ee.ikSigPriv || !this._e2ee.deviceId) {
+      this.setNotice("warning", "PQ keys / DM CEK not ready for direct P2P transfer.");
+      return null;
+    }
+    let bytes;
+    let filename;
+    let mime;
+    if (fileOrMeta?.bytes instanceof Uint8Array) {
+      bytes = fileOrMeta.bytes.slice();
+      filename = sanitizeFilename(fileOrMeta.name);
+      mime = String(fileOrMeta.type || "application/octet-stream");
+    } else if (typeof fileOrMeta?.arrayBuffer === "function") {
+      bytes = new Uint8Array(await fileOrMeta.arrayBuffer());
+      filename = sanitizeFilename(fileOrMeta.name);
+      mime = String(fileOrMeta.type || "application/octet-stream");
+    } else {
+      throw new Error("Invalid file input for P2P transfer.");
+    }
+    const transferId = generateClientUuid().toLowerCase();
+    const fileKey = await generateAesKeyBytes();
+    const expectedSha = await sha384Hex(bytes);
+    const iceServers = await this._fetchIceServersSafe();
+    const ctx = {
+      transferId,
+      dmId: String(dm.id),
+      channelId: keyInfo.channelId,
+      epoch: keyInfo.epoch,
+      peerUserId,
+      peerDeviceId: null,
+      fileKey,
+      sourceBytes: bytes,
+      sizeBytes: bytes.byteLength,
+      filename,
+      mime,
+      chunkSize: P2P_DEFAULT_CHUNK_SIZE,
+      expectedSha384: expectedSha,
+      iceServers,
+      session: null,
+      objectUrl: null,
+    };
+    ctx.session = new WebRtcP2pSession({
+      role: "sender",
+      transferId,
+      fileKey,
+      sizeBytes: bytes.byteLength,
+      chunkSize: P2P_DEFAULT_CHUNK_SIZE,
+      iceServers,
+      RTCPeerConnectionImpl: this._rtcPeerConnectionImpl,
+      onIceCandidate: (candidate) => {
+        void this._sendEncryptedP2pSignal({
+          dmId: ctx.dmId,
+          channelId: ctx.channelId,
+          transferId,
+          targetUserId: ctx.peerUserId,
+          targetDeviceId: ctx.peerDeviceId,
+          signalType: "ice_candidate",
+          epoch: ctx.epoch,
+          payloadObj: { candidate },
+        }).catch(() => {});
+      },
+      onProgress: ({ bytesTransferred, totalBytes }) => {
+        const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesTransferred / totalBytes) * 100)) : 100;
+        this._updateP2pTransfer(transferId, { bytesTransferred, progress: pct });
+      },
+      onComplete: ({ sha384 }) => {
+        if (ctx.fileKey) zeroBytes(ctx.fileKey);
+        if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+        ctx.sourceBytes = null;
+        this._updateP2pTransfer(transferId, { status: "completed", progress: 100, sha384 });
+      },
+      onError: (err) => {
+        if (ctx.fileKey) zeroBytes(ctx.fileKey);
+        if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+        ctx.sourceBytes = null;
+        this._updateP2pTransfer(transferId, {
+          status: "error",
+          error: err?.message || "Direct P2P transfer failed.",
+        });
+      },
     });
-    if (!res.ok) {
-      this.setNotice("warning", res.message);
+    this._p2pSessions.set(transferId, ctx);
+    this._upsertP2pTransfer({
+      transferId,
+      dmId: ctx.dmId,
+      channelId: ctx.channelId,
+      direction: "outgoing",
+      filename,
+      sizeBytes: bytes.byteLength,
+      mime,
+      status: "offered",
+      bytesTransferred: 0,
+      progress: 0,
+      privacyNotice: P2P_IP_DISCLOSURE_NOTICE,
+      downloadUrl: null,
+      error: null,
+    });
+    try {
+      await this._sendEncryptedP2pSignal({
+        dmId: ctx.dmId,
+        channelId: ctx.channelId,
+        transferId,
+        targetUserId: ctx.peerUserId,
+        signalType: "offer",
+        epoch: ctx.epoch,
+        payloadObj: {
+          transfer_id: transferId,
+          filename,
+          size_bytes: bytes.byteLength,
+          sha384: expectedSha,
+          file_key_b64: toBase64(fileKey),
+          mime,
+          chunk_size: P2P_DEFAULT_CHUNK_SIZE,
+        },
+      });
+    } catch (err) {
+      ctx.session.cancel();
+      zeroBytes(ctx.fileKey);
+      zeroBytes(ctx.sourceBytes);
+      ctx.sourceBytes = null;
+      this._updateP2pTransfer(transferId, {
+        status: "error",
+        error: formatFederationError(err, "Failed sending P2P offer."),
+      });
+    }
+    return transferId;
+  }
+
+  async acceptP2pTransfer(transferId) {
+    const id = String(transferId).toLowerCase();
+    const ctx = this._p2pSessions.get(id);
+    if (!ctx) return;
+    try {
+      await this._sendEncryptedP2pSignal({
+        dmId: ctx.dmId,
+        channelId: ctx.channelId,
+        transferId: id,
+        targetUserId: ctx.peerUserId,
+        targetDeviceId: ctx.peerDeviceId,
+        signalType: "accept",
+        epoch: ctx.epoch,
+        payloadObj: { transfer_id: id },
+      });
+      this._updateP2pTransfer(id, { status: "connecting" });
+    } catch (err) {
+      this.cancelP2pTransfer(id, { notifyPeer: false });
+      this._updateP2pTransfer(id, {
+        status: "error",
+        error: formatFederationError(err, "Failed accepting P2P transfer."),
+      });
+    }
+  }
+
+  async declineP2pTransfer(transferId) {
+    const id = String(transferId).toLowerCase();
+    const ctx = this._p2pSessions.get(id);
+    if (ctx) {
+      try {
+        await this._sendEncryptedP2pSignal({
+          dmId: ctx.dmId,
+          channelId: ctx.channelId,
+          transferId: id,
+          targetUserId: ctx.peerUserId,
+          targetDeviceId: ctx.peerDeviceId,
+          signalType: "decline",
+          epoch: ctx.epoch,
+          payloadObj: { transfer_id: id },
+        });
+      } catch {
+        // Proceed with local zeroing regardless.
+      }
+      ctx.session?.cancel?.();
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      this._p2pSessions.delete(id);
+    }
+    this._updateP2pTransfer(id, { status: "declined" });
+  }
+
+  async cancelP2pTransfer(transferId, { notifyPeer = true } = {}) {
+    const id = String(transferId).toLowerCase();
+    const ctx = this._p2pSessions.get(id);
+    if (ctx) {
+      if (notifyPeer && this.api?.getAccessToken?.()) {
+        void this._sendEncryptedP2pSignal({
+          dmId: ctx.dmId,
+          channelId: ctx.channelId,
+          transferId: id,
+          targetUserId: ctx.peerUserId,
+          targetDeviceId: ctx.peerDeviceId,
+          signalType: "cancel",
+          epoch: ctx.epoch,
+          payloadObj: { transfer_id: id },
+        }).catch(() => {});
+      }
+      ctx.session?.cancel?.();
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      if (ctx.objectUrl) this._revokeTransferUrl(ctx.objectUrl);
+      this._p2pSessions.delete(id);
+    }
+    this._updateP2pTransfer(id, { status: "cancelled" });
+  }
+
+  dismissP2pTransfer(transferId) {
+    const id = String(transferId).toLowerCase();
+    const ctx = this._p2pSessions.get(id);
+    if (ctx) {
+      ctx.session?.cancel?.();
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      if (ctx.objectUrl) this._revokeTransferUrl(ctx.objectUrl);
+      this._p2pSessions.delete(id);
+    }
+    const existing = this.state.p2pTransfers.find((t) => t.transferId === id);
+    if (existing?.downloadUrl) this._revokeTransferUrl(existing.downloadUrl);
+    this.state.p2pTransfers = this.state.p2pTransfers.filter((t) => t.transferId !== id);
+    this.render(RENDER_REGIONS.CALL_BAR);
+  }
+
+  async _handleIncomingP2pSignal(event) {
+    if (!event || typeof event !== "object") return;
+    const dmId = event.dm_id ? String(event.dm_id) : "";
+    const transferId = event.transfer_id ? String(event.transfer_id).toLowerCase() : "";
+    const senderUserId = event.sender_user_id ? String(event.sender_user_id) : "";
+    const senderDeviceId = event.sender_device_id ? String(event.sender_device_id) : "";
+    const signalType = event.signal_type ? String(event.signal_type) : "";
+    const epoch = Number(event.epoch);
+    if (!dmId || !transferId || !senderUserId || !senderDeviceId || !signalType || !Number.isInteger(epoch) || epoch < 1) {
+      return;
+    }
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    if (selfId && senderUserId === selfId) return;
+
+    const dm = this._findDmByAnyId(dmId);
+    const channelId = dm?.channelId || dmId;
+    const cek = this._getCek(channelId, epoch) ?? this._getCek(dmId, epoch);
+    const senderEntry = this._e2ee.peerKeysByDeviceId.get(senderDeviceId);
+    if (!cek || !senderEntry?.ikSigPub) return;
+    if (senderEntry.userId && String(senderEntry.userId) !== senderUserId) return;
+
+    // Fail-closed: decryptP2pSignal verifies Hybrid PQ sender_sig BEFORE AES-256-GCM decrypt.
+    let decryptedObj;
+    let ptBytes = null;
+    try {
+      ptBytes = await decryptP2pSignal({
+        cek,
+        dmId,
+        transferId,
+        senderUserId,
+        epoch,
+        nonce: fromBase64(event.nonce || ""),
+        ciphertext: fromBase64(event.ciphertext || ""),
+        senderSig: fromBase64(event.sender_sig || ""),
+        senderIkSigPub: senderEntry.ikSigPub,
+      });
+      decryptedObj = JSON.parse(utf8Decode(ptBytes));
+    } catch {
+      this.setNotice("warning", "Rejected invalid or unverified P2P file signaling frame.");
+      return;
+    } finally {
+      if (ptBytes) zeroBytes(ptBytes);
+    }
+
+    if (signalType === "offer") {
+      if (this._p2pSessions.has(transferId)) {
+        return;
+      }
+      if (
+        typeof decryptedObj?.filename !== "string" ||
+        !decryptedObj.filename ||
+        typeof decryptedObj?.file_key_b64 !== "string" ||
+        !decryptedObj.file_key_b64 ||
+        typeof decryptedObj?.sha384 !== "string" ||
+        !P2P_HEX_SHA384_RE.test(decryptedObj.sha384) ||
+        !Number.isInteger(decryptedObj?.size_bytes) ||
+        decryptedObj.size_bytes < 0 ||
+        decryptedObj.size_bytes > P2P_MAX_INCOMING_SIZE_BYTES
+      ) {
+        return;
+      }
+      const rawChunkSize = decryptedObj.chunk_size === undefined ? P2P_DEFAULT_CHUNK_SIZE : decryptedObj.chunk_size;
+      if (
+        typeof rawChunkSize !== "number" ||
+        !Number.isInteger(rawChunkSize) ||
+        rawChunkSize < 1 ||
+        rawChunkSize > P2P_MAX_CHUNK_SIZE
+      ) {
+        return;
+      }
+      let fileKey;
+      try {
+        fileKey = fromBase64(decryptedObj.file_key_b64);
+      } catch {
+        return;
+      }
+      if (fileKey.byteLength !== 32) {
+        zeroBytes(fileKey);
+        return;
+      }
+      const iceServers = await this._fetchIceServersSafe();
+      if (this._p2pSessions.has(transferId)) {
+        zeroBytes(fileKey);
+        return;
+      }
+      const ctx = {
+        transferId,
+        dmId,
+        channelId,
+        epoch,
+        peerUserId: senderUserId,
+        peerDeviceId: senderDeviceId,
+        fileKey,
+        sourceBytes: null,
+        sizeBytes: decryptedObj.size_bytes,
+        filename: sanitizeFilename(decryptedObj.filename),
+        mime: String(decryptedObj.mime || "application/octet-stream"),
+        chunkSize: rawChunkSize,
+        expectedSha384: decryptedObj.sha384,
+        iceServers,
+        session: null,
+        objectUrl: null,
+      };
+      this._p2pSessions.set(transferId, ctx);
+      this._upsertP2pTransfer({
+        transferId,
+        dmId,
+        channelId,
+        direction: "incoming",
+        filename: ctx.filename,
+        sizeBytes: ctx.sizeBytes,
+        mime: ctx.mime,
+        status: "offered",
+        bytesTransferred: 0,
+        progress: 0,
+        privacyNotice: P2P_IP_DISCLOSURE_NOTICE,
+        downloadUrl: null,
+        error: null,
+      });
+      return;
+    }
+
+    const ctx = this._p2pSessions.get(transferId);
+    if (!ctx) return;
+    if (ctx.peerUserId !== senderUserId) return;
+    if (ctx.peerDeviceId && ctx.peerDeviceId !== senderDeviceId) return;
+    if (!ctx.peerDeviceId) ctx.peerDeviceId = senderDeviceId;
+
+    if (signalType === "accept" && ctx.session?.role === "sender") {
+      try {
+        const sdpOffer = await ctx.session.createOffer();
+        await this._sendEncryptedP2pSignal({
+          dmId: ctx.dmId,
+          channelId: ctx.channelId,
+          transferId,
+          targetUserId: ctx.peerUserId,
+          targetDeviceId: ctx.peerDeviceId,
+          signalType: "sdp_offer",
+          epoch: ctx.epoch,
+          payloadObj: { sdp: sdpOffer },
+        });
+        this._updateP2pTransfer(transferId, { status: "connecting" });
+      } catch (err) {
+        await this.cancelP2pTransfer(transferId, { notifyPeer: true });
+        this._updateP2pTransfer(transferId, {
+          status: "error",
+          error: err?.message || "Failed negotiating P2P offer.",
+        });
+      }
+    } else if (signalType === "sdp_offer" && !ctx.session && decryptedObj?.sdp) {
+      if (
+        !Number.isInteger(ctx.chunkSize) ||
+        ctx.chunkSize < 1 ||
+        ctx.chunkSize > P2P_MAX_CHUNK_SIZE ||
+        !P2P_HEX_SHA384_RE.test(String(ctx.expectedSha384 ?? "")) ||
+        !Number.isInteger(ctx.sizeBytes) ||
+        ctx.sizeBytes < 0 ||
+        ctx.sizeBytes > P2P_MAX_INCOMING_SIZE_BYTES
+      ) {
+        await this.cancelP2pTransfer(transferId, { notifyPeer: true });
+        return;
+      }
+      ctx.session = new WebRtcP2pSession({
+        role: "receiver",
+        transferId,
+        fileKey: ctx.fileKey,
+        sizeBytes: ctx.sizeBytes,
+        expectedSha384: ctx.expectedSha384,
+        chunkSize: ctx.chunkSize,
+        iceServers: ctx.iceServers,
+        RTCPeerConnectionImpl: this._rtcPeerConnectionImpl,
+        onIceCandidate: (candidate) => {
+          void this._sendEncryptedP2pSignal({
+            dmId: ctx.dmId,
+            channelId: ctx.channelId,
+            transferId,
+            targetUserId: ctx.peerUserId,
+            targetDeviceId: ctx.peerDeviceId,
+            signalType: "ice_candidate",
+            epoch: ctx.epoch,
+            payloadObj: { candidate },
+          }).catch(() => {});
+        },
+        onProgress: ({ bytesTransferred, totalBytes }) => {
+          const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesTransferred / totalBytes) * 100)) : 100;
+          this._updateP2pTransfer(transferId, {
+            status: "transferring",
+            bytesTransferred,
+            progress: pct,
+          });
+        },
+        onComplete: ({ bytes, sha384 }) => {
+          if (ctx.fileKey) zeroBytes(ctx.fileKey);
+          let downloadUrl = null;
+          if (typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+            const blob = new Blob([bytes], { type: "application/octet-stream" });
+            downloadUrl = URL.createObjectURL(blob);
+            ctx.objectUrl = downloadUrl;
+          }
+          this._updateP2pTransfer(transferId, {
+            status: "completed",
+            progress: 100,
+            bytesTransferred: ctx.sizeBytes,
+            sha384,
+            downloadUrl,
+          });
+        },
+        onError: (err) => {
+          if (ctx.fileKey) zeroBytes(ctx.fileKey);
+          this._updateP2pTransfer(transferId, {
+            status: "error",
+            error: err?.message || "Direct P2P receive failed.",
+          });
+        },
+      });
+      try {
+        const sdpAnswer = await ctx.session.handleOffer(decryptedObj.sdp);
+        await this._sendEncryptedP2pSignal({
+          dmId: ctx.dmId,
+          channelId: ctx.channelId,
+          transferId,
+          targetUserId: ctx.peerUserId,
+          targetDeviceId: ctx.peerDeviceId,
+          signalType: "sdp_answer",
+          epoch: ctx.epoch,
+          payloadObj: { sdp: sdpAnswer },
+        });
+      } catch (err) {
+        await this.cancelP2pTransfer(transferId, { notifyPeer: true });
+        this._updateP2pTransfer(transferId, {
+          status: "error",
+          error: err?.message || "Failed negotiating P2P answer.",
+        });
+      }
+    } else if (signalType === "sdp_answer" && ctx.session?.role === "sender" && decryptedObj?.sdp) {
+      try {
+        await ctx.session.handleAnswer(decryptedObj.sdp);
+        if (ctx.sourceBytes) {
+          this._updateP2pTransfer(transferId, { status: "transferring" });
+          void ctx.session.sendData(ctx.sourceBytes);
+        }
+      } catch (err) {
+        await this.cancelP2pTransfer(transferId, { notifyPeer: true });
+        this._updateP2pTransfer(transferId, {
+          status: "error",
+          error: err?.message || "Failed applying P2P answer.",
+        });
+      }
+    } else if (signalType === "ice_candidate" && ctx.session && decryptedObj?.candidate) {
+      await ctx.session.addIceCandidate(decryptedObj.candidate).catch(() => {});
+    } else if (signalType === "decline") {
+      ctx.session?.cancel?.();
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      this._p2pSessions.delete(transferId);
+      this._updateP2pTransfer(transferId, { status: "declined" });
+    } else if (signalType === "cancel") {
+      ctx.session?.cancel?.();
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      if (ctx.objectUrl) this._revokeTransferUrl(ctx.objectUrl);
+      this._p2pSessions.delete(transferId);
+      this._updateP2pTransfer(transferId, { status: "cancelled" });
+    }
+  }
+
+  async downloadDmAttachment(channelId, attachment) {
+    if (!attachment?.attachment_id) return null;
+    try {
+      const buf = await this.api.downloadAttachment(attachment.attachment_id);
+      if (
+        typeof Blob !== "undefined" &&
+        typeof URL !== "undefined" &&
+        typeof URL.createObjectURL === "function" &&
+        typeof document !== "undefined"
+      ) {
+        const blob = new Blob([buf], { type: "application/octet-stream" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${attachment.attachment_id}.enc`;
+        a.click();
+        const revokeTimer = setTimeout(() => this._revokeTransferUrl(url), 1000);
+        if (typeof revokeTimer?.unref === "function") revokeTimer.unref();
+      }
+      return buf;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to download attachment."));
+      return null;
     }
   }
 
@@ -483,7 +5233,7 @@ export class CampfireApp {
     this.themeState.preset = presetId;
     applyThemeToDocument(presetId, this.themeState);
     saveThemeState(this.themeState);
-    this.render();
+    this.render(RENDER_REGIONS.MODAL);
   }
 
   setUiScale(scale) {
@@ -491,14 +5241,14 @@ export class CampfireApp {
     this.themeState.uiScale = clamped;
     applyThemeToDocument(this.themeState.preset, this.themeState);
     saveThemeState(this.themeState);
-    this.render();
+    this.render(RENDER_REGIONS.MODAL);
   }
 
   importCustomTheme(rawJson) {
     const res = parseCustomThemeJson(rawJson);
     if (!res.ok) {
       this.state.themeImportError = `Invalid theme JSON: ${res.error}`;
-      this.render();
+      this.render(RENDER_REGIONS.MODAL);
       return;
     }
     const id = `${CUSTOM_PREFIX}${res.slug}`;
@@ -507,7 +5257,7 @@ export class CampfireApp {
     this.state.themeImportError = "";
     applyThemeToDocument(id, this.themeState);
     saveThemeState(this.themeState);
-    this.render();
+    this.render(RENDER_REGIONS.MODAL);
   }
 
   exportCurrentTheme() {
@@ -523,7 +5273,72 @@ export class CampfireApp {
     a.href = url;
     a.download = `${label.toLowerCase().replace(/\s+/g, "_")}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    const revokeTimer = setTimeout(() => this._revokeTransferUrl(url), 1000);
+    if (typeof revokeTimer?.unref === "function") revokeTimer.unref();
+  }
+
+  renderGuestBanner() {
+    if (!this.state.guestMode || !this.state.guestPeer) return null;
+    const homeDomain = sanitizePeerDomain(this.state.guestPeer.homeDomain) || "home";
+    const peerDomain = sanitizePeerDomain(this.state.guestPeer.domain) || "remote";
+    const community = sanitizeRemoteDisplay(this.state.guestPeer.communityName || peerDomain, 80);
+    return el("div", { className: "banner guest", role: "status" }, [
+      el("div", { className: "guest-banner-main" }, [
+        el("span", { className: "badge visitor" }, [formatVisitorBadge(homeDomain)]),
+        el("span", {}, [`Visiting ${community} (${peerDomain})`]),
+      ]),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "primary compact-btn",
+          onClick: () => this.returnHome(),
+        },
+        ["Return Home"],
+      ),
+    ]);
+  }
+
+  renderIncomingDmCallBanner() {
+    const call = this.state.incomingDmCall;
+    if (!call || this._isDmMuted(call.dm_id)) return null;
+    const caller = sanitizeRemoteDisplay(call.initiator_handle || "Friend", 64);
+    const kindLabel = call.call_type === "video" ? "Video" : "Voice";
+    return el("div", { className: "banner dm-call-ring", role: "alert" }, [
+      el("div", { className: "guest-banner-main" }, [
+        el("span", { className: "badge live" }, [`Incoming ${kindLabel} Call`]),
+        el("span", {}, [`${caller}${call.is_federated ? " (Federated)" : ""}`]),
+      ]),
+      el("div", { className: "call-bar-actions" }, [
+        el(
+          "button",
+          {
+            type: "button",
+            className: "primary compact-btn",
+            onClick: () => void this.acceptDmCall(call, "audio"),
+          },
+          ["Accept (Audio)"],
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "compact-btn",
+            onClick: () => void this.acceptDmCall(call, "video"),
+          },
+          ["Accept (Video)"],
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "danger compact-btn",
+            onClick: () => void this.declineDmCall(call),
+          },
+          ["Decline"],
+        ),
+      ]),
+    ]);
   }
 
   renderNoticeBanner() {
@@ -551,7 +5366,11 @@ export class CampfireApp {
       type: "text",
       placeholder: "username",
       autocomplete: "username",
+      value: this.state.authUsername || "",
       required: true,
+      onInput: (e) => {
+        this.state.authUsername = e.target.value;
+      },
     });
     const passInput = el("input", {
       id: "auth-password",
@@ -560,6 +5379,19 @@ export class CampfireApp {
       autocomplete: this.state.authMode === "login" ? "current-password" : "new-password",
       required: true,
     });
+    const mfaInput = el("input", {
+      id: "auth-mfa-code",
+      type: "text",
+      placeholder: "6-digit TOTP or backup code",
+      autocomplete: "one-time-code",
+    });
+    const mfaField = el("div", { className: this.state.mfaRequired ? "field" : "field hidden" }, [
+      el("label", { for: "auth-mfa-code" }, ["MFA Code"]),
+      mfaInput,
+    ]);
+    if (this._shell) {
+      this._shell.authRefs = { userInput, passInput, mfaInput, mfaField };
+    }
 
     const form = el(
       "form",
@@ -568,20 +5400,33 @@ export class CampfireApp {
         onSubmit: async (e) => {
           e.preventDefault();
           const username = userInput.value.trim();
+          const password = passInput.value;
+          const mfaRaw = mfaInput.value.trim();
           if (!username) return;
-          if (!pq.available) {
+          if (!isPqAvailable()) {
             this.setNotice(
               "danger",
               "Cannot establish E2EE session: ML-KEM-768 / ML-DSA-65 browser WASM provider is required. Use Preview UI to inspect the client safely.",
             );
             return;
           }
-          await this.enterWorkspace({ user: { id: "self", username, handle: `${username}@local` }, demoMode: false });
+          if (this.state.authMode === "login") {
+            const mfaCompact = mfaRaw.replace(/\s+/g, "");
+            const totpCode = /^\d{6}$/.test(mfaCompact) ? mfaCompact : null;
+            const backupCode = mfaRaw && !totpCode ? mfaRaw : null;
+            await this.loginWithPassword({ username, password, totpCode, backupCode });
+            return;
+          }
+          this.setNotice(
+            "warning",
+            "Live account registration via web client is not enabled yet. Sign in with an existing account or open Offline Preview.",
+          );
         },
       },
       [
         el("div", { className: "field" }, [el("label", { for: "auth-username" }, ["Username"]), userInput]),
         el("div", { className: "field" }, [el("label", { for: "auth-password" }, ["Passphrase"]), passInput]),
+        mfaField,
         el("button", { type: "submit", className: "primary" }, [
           this.state.authMode === "login" ? "Sign In (PQ-E2EE)" : "Create Account (PQ-E2EE)",
         ]),
@@ -594,7 +5439,7 @@ export class CampfireApp {
           el("img", { src: "/icon.svg", alt: "Campfire logo" }),
           el("div", {}, [
             el("h1", {}, ["Campfire Lite"]),
-            el("div", { className: "muted" }, ["Zero-3D Web/PWA Client · Protocol v0.7"]),
+            el("div", { className: "muted" }, ["Zero-3D Web/PWA Client · Protocol v0.10"]),
           ]),
         ]),
         el("div", { className: pq.available ? "pq-notice ok" : "pq-notice" }, [
@@ -611,7 +5456,7 @@ export class CampfireApp {
               className: this.state.authMode === "login" ? "active" : "",
               onClick: () => {
                 this.state.authMode = "login";
-                this.render();
+                this.render(RENDER_REGIONS.ALL);
               },
             },
             ["Sign In"],
@@ -623,7 +5468,7 @@ export class CampfireApp {
               className: this.state.authMode === "register" ? "active" : "",
               onClick: () => {
                 this.state.authMode = "register";
-                this.render();
+                this.render(RENDER_REGIONS.ALL);
               },
             },
             ["Register"],
@@ -649,7 +5494,7 @@ export class CampfireApp {
               type: "button",
               onClick: () => {
                 this.state.modal = "themes";
-                this.render();
+                this.render(RENDER_REGIONS.MODAL);
               },
             },
             ["Themes"],
@@ -659,116 +5504,289 @@ export class CampfireApp {
     ]);
   }
 
-  renderSidebar() {
+  _buildSidebarNavItems() {
     const channelPrefix = (kind) => (kind === "campfire" ? "🔥" : kind === "video" ? "🎥" : "#");
-    return el("aside", { className: this.state.sidebarOpen ? "sidebar open" : "sidebar" }, [
-      el("div", { className: "pane-header" }, [
-        el("span", { className: "pane-title" }, ["Campfire Server"]),
+    const isGuest = Boolean(this.state.guestMode);
+    return [
+      el("div", { className: "section-label" }, ["Channels"]),
+      ...this.state.channels.map((ch) =>
         el(
           "button",
           {
-            className: "ghost mobile-only",
+            className: ch.id === this.state.activeChannelId ? "nav-item active" : "nav-item",
             onClick: () => {
-              this.state.sidebarOpen = false;
-              this.render();
+              void this.selectChannel(ch.id);
             },
           },
-          ["✕"],
+          [
+            el("span", { className: "nav-item-main" }, [
+              `${channelPrefix(ch.kind)} ${ch.name}`,
+            ]),
+            el("span", { className: "row-inline" }, [
+              !isGuest && ch.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
+              ch.unread > 0 ? el("span", { className: "badge unread" }, [String(ch.unread)]) : null,
+            ]),
+          ],
         ),
-      ]),
-      el("div", { className: "sidebar-scroll" }, [
-        el("div", { className: "section-label" }, ["Channels"]),
-        ...this.state.channels.map((ch) =>
-          el(
-            "button",
-            {
-              className: ch.id === this.state.activeChannelId ? "nav-item active" : "nav-item",
-              onClick: () => {
-                this.state.activeChannelId = ch.id;
-                this.state.sidebarOpen = false;
-                ch.unread = 0;
-                this.render();
+      ),
+      !isGuest
+        ? el("div", { className: "section-header" }, [
+            el("span", { className: "section-label" }, ["Direct Messages"]),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "compact-btn",
+                onClick: () => {
+                  this.state.groupDraftMemberIds = [];
+                  this.state.modal = "new_group";
+                  this.render(RENDER_REGIONS.MODAL);
+                },
               },
-            },
-            [
-              el("span", { className: "nav-item-main" }, [
-                `${channelPrefix(ch.kind)} ${ch.name}`,
-              ]),
-              el("span", { className: "row-inline" }, [
-                ch.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
-                ch.unread > 0 ? el("span", { className: "badge unread" }, [String(ch.unread)]) : null,
-              ]),
-            ],
-          ),
-        ),
-        el("div", { className: "section-label" }, ["Direct Messages"]),
-        ...this.state.dms.map((dm) =>
-          el(
-            "button",
-            {
-              className: dm.channelId === this.state.activeChannelId ? "nav-item active" : "nav-item",
-              onClick: () => {
-                this.state.activeChannelId = dm.channelId;
-                this.state.sidebarOpen = false;
-                dm.unread = 0;
-                this.render();
+              ["New Group"],
+            ),
+          ])
+        : null,
+      ...(!isGuest
+        ? this.state.dms.map((dm) => {
+            const dmDomain = extractHandleDomain(dm.handle);
+            const dmIsRemote = !dm.is_group && isRemoteHandle(dm.handle, this.state.homeDomain);
+            return el(
+              "button",
+              {
+                className: dm.channelId === this.state.activeChannelId ? "nav-item active" : "nav-item",
+                onClick: () => {
+                  void this.selectChannel(dm.channelId);
+                },
               },
-            },
-            [
-              el("span", { className: "nav-item-main" }, [
-                makeAvatarNode(dm.peer, null, "sm"),
-                dm.peer,
-              ]),
-              dm.unread > 0 ? el("span", { className: "badge unread" }, [String(dm.unread)]) : null,
-            ],
-          ),
-        ),
-      ]),
-      el("div", { className: "profile-footer" }, [
-        el("div", { className: "profile-info" }, [
-          makeAvatarNode(this.state.user?.username, this.state.avatarDataUrl),
-          el("div", {}, [
-            el("div", { className: "profile-name" }, [this.state.user?.username || "guest"]),
-            el("div", { className: "muted" }, [this.state.demoMode ? "Preview" : this.state.wsStatus]),
+              [
+                el("span", { className: "nav-item-main" }, [
+                  makeAvatarNode(dm.is_group ? "G" : dm.peer, null, "sm"),
+                  sanitizeRemoteDisplay(dm.peer, 64),
+                  dmIsRemote ? el("span", { className: "badge visitor" }, [formatVisitorBadge(dmDomain)]) : null,
+                ]),
+                el("span", { className: "row-inline" }, [
+                  dm.is_group
+                    ? el("span", { className: "badge" }, [String(dm.memberCount || dm.participants?.length || 0)])
+                    : null,
+                  dm.unread > 0 ? el("span", { className: "badge unread" }, [String(dm.unread)]) : null,
+                ]),
+              ],
+            );
+          })
+        : []),
+      !isGuest && this.state.federationPeers.length > 0
+        ? el("div", { className: "section-label" }, ["Portals"])
+        : null,
+      ...(!isGuest
+        ? this.state.federationPeers.map((peer) => {
+            const safeDomain = sanitizePeerDomain(peer.domain);
+            const safeCommunity = sanitizeRemoteDisplay(peer.community_name || safeDomain, 80);
+            const isPeered = peer.status === "peered";
+            return el(
+              "button",
+              {
+                type: "button",
+                className: "portal-item",
+                disabled: !isPeered,
+                onClick: () => {
+                  void this.visitPortal(peer);
+                },
+              },
+              [
+                el("span", { className: "portal-item-title" }, [
+                  el("span", {}, [`🌐 ${safeCommunity}`]),
+                  el("span", { className: isPeered ? "badge live" : "badge" }, [
+                    isPeered ? "Visit" : "Suspended",
+                  ]),
+                ]),
+                el("span", { className: "portal-item-domain" }, [safeDomain]),
+              ],
+            );
+          })
+        : []),
+    ];
+  }
+
+  _buildProfileFooter() {
+    const isGuest = Boolean(this.state.guestMode);
+    return el("div", { className: "profile-footer" }, [
+      el("div", { className: "profile-info" }, [
+        makeAvatarNode(this.state.user?.username, isGuest ? null : this.state.avatarDataUrl),
+        el("div", {}, [
+          el("div", { className: "profile-name" }, [
+            sanitizeRemoteDisplay(this.state.user?.username || "guest", 64),
           ]),
+          isGuest && this.state.guestPeer
+            ? el("span", { className: "badge visitor" }, [
+                formatVisitorBadge(this.state.guestPeer.homeDomain),
+              ])
+            : el("div", { className: "muted" }, [this.state.demoMode ? "Preview" : this.state.wsStatus]),
         ]),
-        el("div", { className: "row-inline" }, [
-          el(
-            "button",
-            {
-              className: "ghost",
-              title: "Profile & Avatar",
-              onClick: () => {
-                this.state.modal = "profile";
-                this.render();
+      ]),
+      el("div", { className: "row-inline" }, [
+        !isGuest
+          ? el(
+              "button",
+              {
+                className: "ghost",
+                title: "Profile & Avatar",
+                onClick: () => {
+                  this.state.modal = "profile";
+                  this.render(RENDER_REGIONS.MODAL);
+                },
               },
-            },
-            ["⚙"],
-          ),
-          el("button", { className: "ghost", title: "Sign out & wipe cache", onClick: () => this.logout() }, ["⎋"]),
+              ["⚙"],
+            )
+          : null,
+        isGuest
+          ? el(
+              "button",
+              {
+                className: "ghost",
+                title: "Return Home",
+                onClick: () => this.returnHome(),
+              },
+              ["↩"],
+            )
+          : el("button", { className: "ghost", title: "Sign out & wipe cache", onClick: () => this.logout() }, ["⎋"]),
+      ]),
+    ]);
+  }
+
+  renderP2pTransferCard(tx) {
+    const isTerminal = tx.status === "completed" || tx.status === "error" || tx.status === "declined" || tx.status === "cancelled";
+    const pct = Math.min(100, Math.max(0, Number(tx.progress ?? 0)));
+    const safeFilename = sanitizeFilename(tx.filename);
+    return el("div", { className: `p2p-card ${tx.status}` }, [
+      el("div", { className: "p2p-card-head" }, [
+        el("span", { className: "p2p-card-title" }, [
+          `${tx.direction === "incoming" ? "Incoming" : "Sending"}: ${sanitizeRemoteDisplay(safeFilename, 120)} (${formatByteSize(tx.sizeBytes)})`,
         ]),
+        el("span", { className: "badge" }, [tx.status]),
+      ]),
+      el("div", { className: "p2p-privacy-notice" }, [
+        tx.privacyNotice || P2P_IP_DISCLOSURE_NOTICE,
+      ]),
+      tx.status === "transferring" || tx.status === "connecting" || tx.status === "completed"
+        ? el("progress", {
+            className: "p2p-progress",
+            value: String(pct),
+            max: "100",
+            "aria-label": `${safeFilename} transfer progress`,
+          })
+        : null,
+      tx.error ? el("div", { className: "muted" }, [String(tx.error)]) : null,
+      el("div", { className: "call-bar-actions" }, [
+        tx.direction === "incoming" && tx.status === "offered"
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "primary compact-btn",
+                onClick: () => void this.acceptP2pTransfer(tx.transferId),
+              },
+              ["Accept"],
+            )
+          : null,
+        tx.direction === "incoming" && tx.status === "offered"
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "danger compact-btn",
+                onClick: () => void this.declineP2pTransfer(tx.transferId),
+              },
+              ["Decline"],
+            )
+          : null,
+        !isTerminal
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "danger compact-btn",
+                onClick: () => void this.cancelP2pTransfer(tx.transferId),
+              },
+              ["Cancel"],
+            )
+          : null,
+        tx.status === "completed" && tx.downloadUrl
+          ? el(
+              "a",
+              {
+                href: tx.downloadUrl,
+                download: safeFilename,
+                className: "badge live",
+              },
+              ["Download Verified File"],
+            )
+          : null,
+        isTerminal
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost compact-btn",
+                onClick: () => this.dismissP2pTransfer(tx.transferId),
+              },
+              ["Dismiss"],
+            )
+          : null,
       ]),
     ]);
   }
 
   renderCallBar() {
-    if (!this.state.call?.connected) return null;
-    return el("div", { className: "call-bar" }, [
-      el("span", {}, [
-        `Active ${this.state.call.mode === "video" ? "2D Video" : "Audio Campfire"} · SFrame E2EE`,
-      ]),
-      el("div", { className: "call-bar-actions" }, [
-        el("button", { onClick: () => this.livekit.toggleMute() }, [
-          this.state.call.muted ? "Unmute" : "Mute",
-        ]),
-        this.state.call.mode === "video"
-          ? el("button", { onClick: () => this.livekit.toggleCamera() }, [
-              this.state.call.cameraEnabled ? "Camera Off" : "Camera On",
-            ])
-          : null,
-        el("button", { className: "danger", onClick: () => this.livekit.leave() }, ["Leave Call"]),
-      ]),
-    ]);
+    const activeDmCall = this.state.activeDmCall;
+    const isConnected = Boolean(this.state.call?.connected);
+    const callBar =
+      isConnected || activeDmCall
+        ? el("div", { className: "call-bar" }, [
+            el("span", {}, [
+              activeDmCall
+                ? `${activeDmCall.status === "ringing" ? "Ringing" : "Active"} DM ${
+                    (activeDmCall.localMode || activeDmCall.call_type) === "video" ? "Video" : "Voice"
+                  } Call${activeDmCall.isFederatedJoin ? " (Federated)" : ""} · SFrame E2EE`
+                : `Active ${this.state.call.mode === "video" ? "2D Video" : "Audio Campfire"} · SFrame E2EE`,
+            ]),
+            el("div", { className: "call-bar-actions" }, [
+              isConnected
+                ? el("button", { onClick: () => this.livekit.toggleMute() }, [
+                    this.state.call.muted ? "Unmute" : "Mute",
+                  ])
+                : null,
+              isConnected && this.state.call.mode === "video"
+                ? el("button", { onClick: () => this.livekit.toggleCamera() }, [
+                    this.state.call.cameraEnabled ? "Camera Off" : "Camera On",
+                  ])
+                : null,
+              el(
+                "button",
+                {
+                  className: "danger",
+                  onClick: () => (activeDmCall ? void this.endDmCall(activeDmCall) : this.livekit.leave()),
+                },
+                [activeDmCall ? (activeDmCall.status === "ringing" ? "Cancel Call" : "End Call") : "Leave Call"],
+              ),
+            ]),
+          ])
+        : null;
+
+    const transfers = Array.isArray(this.state.p2pTransfers) ? this.state.p2pTransfers : [];
+    const transfersNode =
+      transfers.length > 0
+        ? el(
+            "div",
+            { className: "p2p-transfers-stack" },
+            transfers.map((tx) => this.renderP2pTransferCard(tx)),
+          )
+        : null;
+
+    if (!callBar && !transfersNode) return null;
+    if (callBar && !transfersNode) return callBar;
+    if (!callBar && transfersNode) return transfersNode;
+    return el("div", {}, [callBar, transfersNode]);
   }
 
   renderEmbed(embed) {
@@ -834,7 +5852,7 @@ export class CampfireApp {
     ]);
   }
 
-  renderPoll(poll) {
+  renderPoll(poll, channelId = null, messageId = null) {
     const total = poll.options.reduce((acc, o) => acc + o.votes, 0);
     return el("div", { className: "poll-card" }, [
       el("div", { className: "poll-question" }, [poll.question]),
@@ -847,14 +5865,24 @@ export class CampfireApp {
             type: "button",
             className: voted ? "poll-option voted" : "poll-option",
             onClick: () => {
-              if (poll.votedOptionId === opt.id) return;
-              if (poll.votedOptionId) {
-                const prev = poll.options.find((o) => o.id === poll.votedOptionId);
+              let livePoll = poll;
+              if (channelId && messageId !== null && messageId !== undefined) {
+                const liveList = this.state.messagesByChannel[channelId];
+                const liveMsg = Array.isArray(liveList)
+                  ? liveList.find((item) => item && item.id === messageId)
+                  : null;
+                if (!liveMsg?.poll) return;
+                livePoll = liveMsg.poll;
+              }
+              const liveOpt = livePoll.options.find((o) => o.id === opt.id);
+              if (!liveOpt || livePoll.votedOptionId === liveOpt.id) return;
+              if (livePoll.votedOptionId) {
+                const prev = livePoll.options.find((o) => o.id === livePoll.votedOptionId);
                 if (prev && prev.votes > 0) prev.votes -= 1;
               }
-              poll.votedOptionId = opt.id;
-              opt.votes += 1;
-              this.render();
+              livePoll.votedOptionId = liveOpt.id;
+              liveOpt.votes += 1;
+              this.render(RENDER_REGIONS.MESSAGES);
             },
           },
           [
@@ -867,84 +5895,502 @@ export class CampfireApp {
     ]);
   }
 
-  renderMessages() {
-    const messages = this.state.messagesByChannel[this.state.activeChannelId] ?? [];
-    if (!messages.length) {
-      return el("div", { className: "message-list" }, [
-        el("div", { className: "muted" }, ["No messages yet. Say hello or type /help."]),
-      ]);
-    }
-    const selfMention = this.state.user?.username ? `@${this.state.user.username}` : "";
-    return el(
-      "div",
-      { className: "message-list" },
-      messages.map((m) => {
-        const isMention = selfMention && m.text?.includes(selfMention);
-        return el("div", { className: isMention ? "message-row mention" : "message-row" }, [
-          makeAvatarNode(m.author, m.author === this.state.user?.username ? this.state.avatarDataUrl : null),
-          el("div", { className: "message-body" }, [
-            el("div", { className: "message-meta" }, [
-              el("span", { className: "message-author" }, [m.author]),
-              m.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
-              el("span", { className: "message-time" }, [m.time]),
-            ]),
-            m.text ? el("div", { className: "message-text" }, [renderMarkdownToFragment(m.text)]) : null,
-            m.embed ? this.renderEmbed(m.embed) : null,
-            m.poll ? this.renderPoll(m.poll) : null,
-            Array.isArray(m.reactions) && m.reactions.length
-              ? el(
-                  "div",
-                  { className: "reactions-row" },
-                  m.reactions.map((r) =>
-                    el(
-                      "button",
-                      {
-                        type: "button",
-                        className: "reaction-chip",
-                        onClick: () => {
-                          r.count += 1;
-                          this.render();
-                        },
-                      },
-                      [`${r.emoji} ${r.count}`],
-                    ),
-                  ),
-                )
-              : null,
-          ]),
-        ]);
-      }),
-    );
+  _messageRowSig(m, activeChannel) {
+    if (!m || typeof m !== "object") return "null";
+    const selfName = this.state.user?.username || "";
+    const selfMention = selfName ? `@${selfName}` : "";
+    const isMention = Boolean(selfMention && m.text?.includes(selfMention));
+    const isVisitor = Boolean(m.isGuest || m.is_guest || m.isRemote || m.is_remote);
+    const isSelfAuthor = Boolean(!this.state.guestMode && !isVisitor && selfName && m.author === selfName);
+    const selfAvatar = isSelfAuthor ? (this.state.avatarDataUrl || "") : "";
+    const homeDomain = isVisitor
+      ? (m.homeDomain || m.home_domain || extractHandleDomain(m.handle) || "")
+      : "";
+    const aiAgent = this._resolveAiAgentForMessage(m, activeChannel);
+    const aiKey = aiAgent
+      ? `${aiAgent.bot_user_id}|${aiAgent.provider_type}|${aiAgent.provider_label}|${aiAgent.display_name}|${aiAgent.username}`
+      : "";
+    const isToyEvent = m.kind === "toy_event";
+    const toySig = isToyEvent && m.toyEvent ? safeSigJson(m.toyEvent) : "";
+    const embedSig = m.embed ? safeSigJson(m.embed) : "";
+    const pollSig = m.poll
+      ? safeSigJson({
+          id: m.poll.id,
+          q: m.poll.question,
+          v: m.poll.votedOptionId,
+          o: m.poll.options,
+        })
+      : "";
+    const reactionsSig =
+      Array.isArray(m.reactions) && m.reactions.length
+        ? m.reactions.map((r) => `${r.emoji}:${r.count}`).join(",")
+        : "";
+    const attachmentsSig =
+      Array.isArray(m.attachments) && m.attachments.length
+        ? m.attachments
+            .map((a) => `${a.attachment_id}:${a.ciphertext_byte_size}:${a.origin_domain || ""}`)
+            .join(",")
+        : "";
+    return JSON.stringify([
+      m.id ?? "",
+      m.edited_at ?? "",
+      Boolean(m.deleted),
+      Boolean(m.verified),
+      m.text ?? "",
+      m.author ?? "",
+      m.time ?? "",
+      m.kind ?? "",
+      Boolean(m.isBot),
+      isVisitor,
+      homeDomain,
+      selfAvatar,
+      isMention,
+      Boolean(this.state.guestMode),
+      aiKey,
+      toySig,
+      embedSig,
+      pollSig,
+      reactionsSig,
+      attachmentsSig,
+    ]);
   }
 
-  renderComposer() {
-    const input = el("input", {
-      type: "text",
-      className: "composer-input",
-      placeholder: "Message (supports /commands, **bold**, `code`, links)…",
-      value: this.state.composerText,
-      onInput: (e) => {
-        this.state.composerText = e.target.value;
-        this.updateCommandAutocomplete(this.state.composerText);
-        this.renderCommandPopupOnly(popupHost);
-      },
-    });
-    const popupHost = el("div", {});
-    this.renderCommandPopupOnly(popupHost);
+  _buildMessageRow(m, activeChannel) {
+    const channelId = activeChannel?.id ?? this.state.activeChannelId;
+    const msgId = m?.id ?? null;
+    const selfMention = this.state.user?.username ? `@${this.state.user.username}` : "";
+    const isMention = selfMention && m.text?.includes(selfMention);
+    const isVisitor = Boolean(m.isGuest || m.is_guest || m.isRemote || m.is_remote);
+    const selfAvatar =
+      !this.state.guestMode && !isVisitor && m.author === this.state.user?.username
+        ? this.state.avatarDataUrl
+        : null;
+    const isToyEvent = m.kind === "toy_event";
+    const toyValidation = isToyEvent && m.toyEvent ? validateToyEvent(m.toyEvent) : null;
+    const aiAgent = this._resolveAiAgentForMessage(m, activeChannel);
+    return el("div", { className: isMention ? "message-row mention" : "message-row" }, [
+      makeAvatarNode(m.author, selfAvatar),
+      el("div", { className: "message-body" }, [
+        el("div", { className: "message-meta" }, [
+          el("span", { className: "message-author" }, [sanitizeRemoteDisplay(m.author, 64)]),
+          isVisitor
+            ? el("span", { className: "badge visitor" }, [
+                formatVisitorBadge(m.homeDomain || m.home_domain || extractHandleDomain(m.handle)),
+              ])
+            : null,
+          aiAgent && !this.state.guestMode
+            ? el(
+                "span",
+                {
+                  className: aiAgent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
+                  title: formatAiBoundaryTooltip(aiAgent),
+                },
+                [formatAiMessageBadge(aiAgent)],
+              )
+            : m.isBot
+              ? el("span", { className: "badge bot" }, ["BOT"])
+              : null,
+          isToyEvent ? el("span", { className: "badge toy" }, ["[Toy]"]) : null,
+          el("span", { className: "message-time" }, [m.time]),
+        ]),
+        m.text ? el("div", { className: "message-text" }, [renderMarkdownToFragment(m.text)]) : null,
+        isToyEvent
+          ? el("div", { className: "toy-event-card" }, [
+              toyValidation?.ok ? summarizeToyEvent(toyValidation.event) : "Unsupported or invalid toy event",
+            ])
+          : null,
+        m.embed ? this.renderEmbed(m.embed) : null,
+        m.poll ? this.renderPoll(m.poll, channelId, msgId) : null,
+        Array.isArray(m.attachments) && m.attachments.length
+          ? el(
+              "div",
+              { className: "attachments-row" },
+              m.attachments.map((att) =>
+                el("div", { className: "attachment-chip" }, [
+                  el("span", {}, [`📎 ${formatByteSize(att.ciphertext_byte_size)}`]),
+                  att.origin_domain
+                    ? el("span", { className: "badge visitor" }, [att.origin_domain])
+                    : null,
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "compact-btn",
+                      onClick: () => void this.downloadDmAttachment(channelId, att),
+                    },
+                    ["Download"],
+                  ),
+                ]),
+              ),
+            )
+          : null,
+        Array.isArray(m.reactions) && m.reactions.length
+          ? el(
+              "div",
+              { className: "reactions-row" },
+              m.reactions.map((r) => {
+                const emoji = r.emoji;
+                return el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "reaction-chip",
+                    onClick: () => {
+                      if (!channelId || msgId === null || msgId === undefined) return;
+                      const liveList = this.state.messagesByChannel[channelId];
+                      const liveMsg = Array.isArray(liveList)
+                        ? liveList.find((item) => item && item.id === msgId)
+                        : null;
+                      const liveReaction = liveMsg?.reactions?.find(
+                        (item) => item && item.emoji === emoji,
+                      );
+                      if (!liveReaction) return;
+                      liveReaction.count += 1;
+                      this.render(RENDER_REGIONS.MESSAGES);
+                    },
+                  },
+                  [`${r.emoji} ${r.count}`],
+                );
+              }),
+            )
+          : null,
+      ]),
+    ]);
+  }
 
-    return el("div", { className: "composer-wrap" }, [
-      popupHost,
+  renderToysPanel() {
+    if (!this.state.toysOpen) {
+      if (this._shell) this._shell.toyTimerRefs = null;
+      return null;
+    }
+    const chId = this.state.activeChannelId;
+    const toys = this.getChannelToys(chId);
+    const activeTab = this.state.activeToyTab;
+    if (activeTab !== "timer" && this._shell) {
+      this._shell.toyTimerRefs = null;
+    }
+
+    const tabs = el("div", { className: "toys-tabs" }, [
       el(
-        "form",
+        "button",
         {
-          className: "composer-form",
-          onSubmit: (e) => {
-            e.preventDefault();
-            this.submitComposer();
+          type: "button",
+          className: activeTab === "dice_tray" ? "active" : "",
+          onClick: () => {
+            this.state.activeToyTab = "dice_tray";
+            this.render(RENDER_REGIONS.TOYS);
           },
         },
-        [input, el("button", { type: "submit", className: "primary" }, ["Send"])],
+        ["Dice Tray"],
       ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: activeTab === "turn_tracker" ? "active" : "",
+          onClick: () => {
+            this.state.activeToyTab = "turn_tracker";
+            this.render(RENDER_REGIONS.TOYS);
+          },
+        },
+        ["Turn Tracker"],
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: activeTab === "timer" ? "active" : "",
+          onClick: () => {
+            this.state.activeToyTab = "timer";
+            this.render(RENDER_REGIONS.TOYS);
+          },
+        },
+        ["Timer"],
+      ),
+    ]);
+
+    let body = null;
+    if (activeTab === "dice_tray") {
+      const countInput = el("input", {
+        type: "number",
+        className: "toys-num-input",
+        min: String(MIN_DICE_COUNT),
+        max: String(MAX_DICE_COUNT),
+        value: this.state.diceDraft.count,
+        onInput: (e) => {
+          this.state.diceDraft.count = e.target.value;
+        },
+      });
+      const sidesInput = el("input", {
+        type: "number",
+        className: "toys-num-input",
+        min: String(MIN_DICE_SIDES),
+        max: String(MAX_DICE_SIDES),
+        value: this.state.diceDraft.sides,
+        onInput: (e) => {
+          this.state.diceDraft.sides = e.target.value;
+        },
+      });
+      const modInput = el("input", {
+        type: "number",
+        className: "toys-num-input",
+        min: String(-MAX_DICE_MODIFIER),
+        max: String(MAX_DICE_MODIFIER),
+        value: this.state.diceDraft.modifier,
+        onInput: (e) => {
+          this.state.diceDraft.modifier = e.target.value;
+        },
+      });
+      const historyRows = [...toys.diceHistory].reverse();
+      body = el("div", { className: "field" }, [
+        el(
+          "form",
+          {
+            className: "toys-form-row",
+            onSubmit: (e) => {
+              e.preventDefault();
+              try {
+                const event = rollDice({
+                  count: Number.parseInt(this.state.diceDraft.count, 10),
+                  sides: Number.parseInt(this.state.diceDraft.sides, 10),
+                  modifier: Number.parseInt(this.state.diceDraft.modifier || "0", 10),
+                });
+                this.applyChannelToyEvent(chId, event, { appendMessage: true });
+              } catch (err) {
+                this.setNotice("warning", err?.message || "Invalid dice parameters.");
+              }
+            },
+          },
+          [
+            el("div", { className: "field" }, [el("label", {}, [`Dice (${MIN_DICE_COUNT}–${MAX_DICE_COUNT})`]), countInput]),
+            el("div", { className: "field" }, [el("label", {}, [`Sides (${MIN_DICE_SIDES}–${MAX_DICE_SIDES})`]), sidesInput]),
+            el("div", { className: "field" }, [el("label", {}, ["Modifier"]), modInput]),
+            el("button", { type: "submit", className: "primary" }, ["Roll"]),
+          ],
+        ),
+        el("div", { className: "muted" }, [`History (${historyRows.length}/${DICE_HISTORY_CAP}, CSPRNG)`]),
+        historyRows.length
+          ? el(
+              "div",
+              { className: "toys-history" },
+              historyRows.map((ev) =>
+                el("div", { className: "toys-history-row" }, [summarizeToyEvent(ev)]),
+              ),
+            )
+          : el("div", { className: "muted" }, ["No rolls yet."]),
+      ]);
+    } else if (activeTab === "turn_tracker") {
+      const tracker = toys.turnTracker;
+      const labelInput = el("input", {
+        type: "text",
+        className: "toys-label-input",
+        maxlength: "64",
+        placeholder: "Participant name",
+        value: this.state.turnDraft.label,
+        onInput: (e) => {
+          this.state.turnDraft.label = e.target.value;
+        },
+      });
+      const scoreInput = el("input", {
+        type: "number",
+        className: "toys-num-input",
+        value: this.state.turnDraft.score,
+        onInput: (e) => {
+          this.state.turnDraft.score = e.target.value;
+        },
+      });
+      body = el("div", { className: "field" }, [
+        el(
+          "form",
+          {
+            className: "toys-form-row",
+            onSubmit: (e) => {
+              e.preventDefault();
+              try {
+                const ev = buildAddTurnEvent(tracker, {
+                  label: this.state.turnDraft.label,
+                  score: Number(this.state.turnDraft.score),
+                });
+                this.state.turnDraft.label = "";
+                this.applyChannelToyEvent(chId, ev, { appendMessage: true });
+              } catch (err) {
+                this.setNotice("warning", err?.message || "Could not add turn entry.");
+              }
+            },
+          },
+          [
+            el("div", { className: "field" }, [el("label", {}, ["Name"]), labelInput]),
+            el("div", { className: "field" }, [el("label", {}, ["Initiative"]), scoreInput]),
+            el("button", { type: "submit", className: "primary" }, ["Add"]),
+            el(
+              "button",
+              {
+                type: "button",
+                disabled: tracker.entries.length === 0,
+                onClick: () => {
+                  const ev = buildAdvanceTurnEvent(tracker);
+                  this.applyChannelToyEvent(chId, ev, { appendMessage: true });
+                },
+              },
+              ["Next Turn"],
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "danger",
+                disabled: tracker.entries.length === 0,
+                onClick: () => {
+                  const ev = buildClearTurnEvent(tracker);
+                  this.applyChannelToyEvent(chId, ev, { appendMessage: true });
+                },
+              },
+              ["Clear"],
+            ),
+          ],
+        ),
+        el("div", { className: "muted" }, [
+          `Round ${tracker.round} · ${tracker.entries.length}/${TURN_TRACKER_CAP} entries (sorted desc)`,
+        ]),
+        tracker.entries.length
+          ? el(
+              "div",
+              { className: "turn-list" },
+              tracker.entries.map((entry, idx) =>
+                el(
+                  "div",
+                  { className: idx === tracker.activeIndex ? "turn-row active" : "turn-row" },
+                  [
+                    el("span", {}, [idx === tracker.activeIndex ? `▸ ${entry.label}` : entry.label]),
+                    el("span", { className: "badge" }, [String(entry.score)]),
+                  ],
+                ),
+              ),
+            )
+          : el("div", { className: "muted" }, ["No entries yet."]),
+      ]);
+    } else {
+      const timer = toys.timer;
+      const remaining = computeTimerRemainingMs(timer, Date.now());
+      const durationInput = el("input", {
+        type: "number",
+        className: "toys-num-input",
+        min: String(TIMER_MIN_MS / 1000),
+        max: String(TIMER_MAX_MS / 1000),
+        value: this.state.timerDraftSeconds,
+        onInput: (e) => {
+          this.state.timerDraftSeconds = e.target.value;
+        },
+      });
+      const displayEl = el("span", { className: "timer-display" }, [formatTimerMs(remaining)]);
+      const statusBadgeEl = el("span", { className: "badge" }, [timer.status]);
+      if (this._shell) {
+        this._shell.toyTimerRefs = {
+          displayEl,
+          statusBadgeEl,
+          renderedStatus: timer.status,
+          channelId: chId,
+        };
+      }
+      body = el("div", { className: "field" }, [
+        el("div", { className: "row-inline" }, [displayEl, statusBadgeEl]),
+        el("div", { className: "toys-form-row" }, [
+          el("div", { className: "field" }, [el("label", {}, ["Seconds (10–10800)"]), durationInput]),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary",
+              onClick: () => {
+                try {
+                  const sec = Number.parseInt(this.state.timerDraftSeconds, 10);
+                  const ev = buildTimerEvent({
+                    action: "start",
+                    durationMs: sec * 1000,
+                    nowMs: Date.now(),
+                  });
+                  this.applyChannelToyEvent(chId, ev, { appendMessage: true });
+                } catch (err) {
+                  this.setNotice("warning", err?.message || "Invalid timer duration.");
+                }
+              },
+            },
+            ["Start"],
+          ),
+          timer.status === "running"
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  onClick: () => {
+                    const rem = computeTimerRemainingMs(timer, Date.now());
+                    const ev = buildTimerEvent({
+                      action: "pause",
+                      durationMs: timer.durationMs,
+                      remainingMs: rem,
+                    });
+                    this.applyChannelToyEvent(chId, ev, { appendMessage: false });
+                  },
+                },
+                ["Pause"],
+              )
+            : timer.status === "paused"
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    onClick: () => {
+                      const ev = buildTimerEvent({
+                        action: "start",
+                        durationMs: timer.durationMs,
+                        remainingMs: timer.remainingMs,
+                        nowMs: Date.now(),
+                      });
+                      this.applyChannelToyEvent(chId, ev, { appendMessage: false });
+                    },
+                  },
+                  ["Resume"],
+                )
+              : null,
+          el(
+            "button",
+            {
+              type: "button",
+              onClick: () => {
+                const ev = buildTimerEvent({
+                  action: "reset",
+                  durationMs: timer.durationMs,
+                });
+                this.applyChannelToyEvent(chId, ev, { appendMessage: false });
+              },
+            },
+            ["Reset"],
+          ),
+        ]),
+      ]);
+    }
+
+    return el("section", { className: "toys-panel", "aria-label": "Room Toys" }, [
+      el("div", { className: "toys-header" }, [
+        el("div", { className: "row-inline" }, [
+          el("span", { className: "pane-title" }, ["Room Toys"]),
+          tabs,
+        ]),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "ghost compact-btn",
+            onClick: () => {
+              this.state.toysOpen = false;
+              this._syncToyTimerTick();
+              this.render(RENDER_REGIONS.TOYS | RENDER_REGIONS.HEADER);
+            },
+          },
+          ["✕"],
+        ),
+      ]),
+      body,
     ]);
   }
 
@@ -964,7 +6410,7 @@ export class CampfireApp {
               onClick: () => {
                 this.state.composerText = `${cmd.name} `;
                 this.state.commandMatches = [];
-                this.render();
+                this.render(RENDER_REGIONS.COMPOSER);
               },
             },
             [el("strong", {}, [cmd.name]), el("span", { className: "muted" }, [cmd.description])],
@@ -974,78 +6420,143 @@ export class CampfireApp {
     );
   }
 
-  renderRightRail() {
-    return el("aside", { className: this.state.railOpen ? "right-rail open" : "right-rail" }, [
-      el("div", { className: "pane-header" }, [
-        el("span", { className: "pane-title" }, ["Home · Friends"]),
-        el(
-          "button",
-          {
-            className: "ghost mobile-only",
-            onClick: () => {
-              this.state.railOpen = false;
-              this.render();
-            },
-          },
-          ["✕"],
-        ),
-      ]),
-      el("div", { className: "rail-scroll" }, [
-        el("div", { className: "section-label" }, ["Friends"]),
-        ...this.state.friends.map((f) =>
-          el("div", { className: "nav-item" }, [
-            el("span", { className: "nav-item-main" }, [
-              makeAvatarNode(f.username, null, "sm"),
-              f.username,
-              f.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
+  _buildRightRailListItems() {
+    const isGuest = Boolean(this.state.guestMode);
+    const activeMembers = Array.isArray(this.state.channelMembersByChannel[this.state.activeChannelId])
+      ? this.state.channelMembersByChannel[this.state.activeChannelId]
+      : [];
+    return [
+      ...(!isGuest
+        ? this.state.friends.map((f) => {
+            const handle = formatCanonicalHandle(
+              f.handle || f.username,
+              f.home_domain || this.state.homeDomain,
+            );
+            const fDomain = sanitizePeerDomain(f.home_domain || extractHandleDomain(handle));
+            const fIsRemote = Boolean(f.is_remote || f.isRemote || isRemoteHandle(handle, this.state.homeDomain));
+            return el("div", { className: "nav-item" }, [
+              el("span", { className: "nav-item-main" }, [
+                makeAvatarNode(f.username, null, "sm"),
+                el("span", { className: "member-item-meta" }, [
+                  el("span", { className: "row-inline" }, [
+                    sanitizeRemoteDisplay(f.username, 64),
+                    fIsRemote && fDomain
+                      ? el("span", { className: "badge visitor" }, [formatVisitorBadge(fDomain)])
+                      : null,
+                    f.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
+                  ]),
+                  fIsRemote ? el("span", { className: "member-handle" }, [handle]) : null,
+                ]),
+              ]),
+              el("span", { className: "row-inline" }, [
+                !f.isBot && f.status === "accepted"
+                  ? el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "compact-btn",
+                        title: `Message ${handle}`,
+                        onClick: () => void this.startDmWithFriend(f),
+                      },
+                      ["DM"],
+                    )
+                  : null,
+                el(
+                  "span",
+                  { className: f.presence === "online" ? "badge live" : "badge" },
+                  [
+                    f.status === "pending_in"
+                      ? "Pending"
+                      : f.status === "pending_out"
+                        ? "Sent"
+                        : f.presence,
+                  ],
+                ),
+              ]),
+            ]);
+          })
+        : []),
+      activeMembers.length > 0
+        ? el("div", { className: "section-label" }, ["Visitors in Channel"])
+        : null,
+      ...activeMembers.map((m) => {
+        const mDomain = sanitizePeerDomain(m.home_domain || extractHandleDomain(m.handle));
+        return el("div", { className: "nav-item" }, [
+          el("span", { className: "nav-item-main" }, [
+            makeAvatarNode(m.display_name || m.username, null, "sm"),
+            el("span", { className: "member-item-meta" }, [
+              sanitizeRemoteDisplay(m.display_name || m.username, 64),
+              el("span", { className: "badge visitor" }, [formatVisitorBadge(mDomain)]),
             ]),
-            el(
-              "span",
-              { className: f.presence === "online" ? "badge live" : "badge" },
-              [f.status === "pending_in" ? "Pending" : f.presence],
-            ),
           ]),
-        ),
-        el("div", { className: "section-label" }, ["Security & Appearance"]),
-        el("button", { className: "nav-item", onClick: () => this.openVerifyModal() }, [
-          "Safety Fingerprint",
-        ]),
-        el(
-          "button",
-          {
-            className: "nav-item",
-            onClick: () => {
-              this.state.modal = "themes";
-              this.render();
-            },
-          },
-          ["Theme Settings"],
-        ),
+        ]);
+      }),
+      el("div", { className: "section-label" }, ["Security & Appearance"]),
+      el("button", { className: "nav-item", onClick: () => this.openVerifyModal() }, [
+        "Safety Fingerprint",
       ]),
-    ]);
+      el(
+        "button",
+        {
+          className: "nav-item",
+          onClick: () => {
+            this.state.modal = "themes";
+            this.render(RENDER_REGIONS.MODAL);
+          },
+        },
+        ["Theme Settings"],
+      ),
+    ];
   }
 
   renderModal() {
     if (!this.state.modal) return null;
+    if (
+      this.state.guestMode &&
+      (this.state.modal === "profile" ||
+        this.state.modal === "new_group" ||
+        this.state.modal === "group_members" ||
+        this.state.modal === "ai_agents" ||
+        this.state.modal === "campsite")
+    ) {
+      return null;
+    }
     const close = () => {
       this.state.modal = null;
+      this.state.aiMemoryModalAgent = null;
       this.state.themeImportError = "";
-      this.render();
+      this.render(RENDER_REGIONS.MODAL);
     };
 
     let body;
     let title = "";
+    let cardClass = "modal-card";
     if (this.state.modal === "verify") {
       title = "Safety Fingerprint";
-      body = [
-        el("div", { className: "muted" }, [
-          "Compare this SHA-384 safety number out-of-band with your peer to confirm post-quantum key authenticity.",
-        ]),
-        el("div", { className: "fingerprint-box" }, [this.state.verifyFingerprint]),
-        el("div", { className: "row-inline" }, [
-          el("button", { className: "primary", onClick: close }, ["Done"]),
-        ]),
-      ];
+      if (this.state.verifyError || !this.state.verifyFingerprint) {
+        body = [
+          el("div", { className: "notice warning", role: "alert" }, [
+            this.state.verifyError ||
+              "Safety fingerprint unavailable: peer post-quantum identity keys could not be loaded.",
+          ]),
+          el("div", { className: "muted" }, [
+            "Verification fails closed until both identity keys (ik_sig_pub) are fetched from the server.",
+          ]),
+          el("div", { className: "row-inline" }, [
+            el("button", { className: "primary", onClick: close }, ["Close"]),
+          ]),
+        ];
+      } else {
+        body = [
+          el("div", { className: "muted" }, [
+            "Compare this SHA-384 safety number out-of-band with your peer to confirm post-quantum key authenticity.",
+          ]),
+          el("div", { className: "fingerprint-box" }, [this.state.verifyFingerprint]),
+          el("div", { className: "row-inline" }, [
+            el("button", { className: "primary", onClick: close }, ["Done"]),
+          ]),
+        ];
+      }
     } else if (this.state.modal === "profile") {
       title = "Profile & Avatar";
       const fileInput = el("input", {
@@ -1075,7 +6586,7 @@ export class CampfireApp {
                 if (!this.state.demoMode && this.api.getAccessToken()) {
                   await this.api.deleteMyAvatar().catch(() => {});
                 }
-                this.render();
+                this.render(RENDER_REGIONS.PROFILE_FOOTER | RENDER_REGIONS.MESSAGES | RENDER_REGIONS.MODAL);
               },
             },
             ["Remove Avatar"],
@@ -1083,6 +6594,231 @@ export class CampfireApp {
           el("button", { onClick: close }, ["Close"]),
         ]),
       ];
+    } else if (this.state.modal === "new_group") {
+      title = "New Group DM";
+      const eligibleFriends = this.state.friends.filter(
+        (f) => f.status === "accepted" && !f.isBot && f.id !== this.state.user?.id,
+      );
+      const selected = new Set(this.state.groupDraftMemberIds);
+      const canSubmit = selected.size >= MIN_GROUP_DM_PICK && selected.size <= MAX_GROUP_DM_PICK;
+      body = [
+        el("div", { className: "muted" }, [
+          `Pick ${MIN_GROUP_DM_PICK}–${MAX_GROUP_DM_PICK} friends to start an end-to-end encrypted group DM (${selected.size} selected).`,
+        ]),
+        eligibleFriends.length
+          ? el(
+              "div",
+              { className: "group-picker-list" },
+              eligibleFriends.map((f) => {
+                const checked = selected.has(f.id);
+                return el("label", { className: "group-picker-row" }, [
+                  el("span", { className: "row-inline" }, [
+                    el("input", {
+                      type: "checkbox",
+                      checked,
+                      onChange: () => {
+                        const next = new Set(this.state.groupDraftMemberIds);
+                        if (next.has(f.id)) {
+                          next.delete(f.id);
+                        } else if (next.size < MAX_GROUP_DM_PICK) {
+                          next.add(f.id);
+                        }
+                        this.state.groupDraftMemberIds = Array.from(next);
+                        this.render(RENDER_REGIONS.MODAL);
+                      },
+                    }),
+                    makeAvatarNode(f.username, null, "sm"),
+                    el("span", {}, [f.username]),
+                  ]),
+                  el("span", { className: "badge" }, [f.presence || "offline"]),
+                ]);
+              }),
+            )
+          : el("div", { className: "muted" }, ["No eligible accepted friends available."]),
+        el("div", { className: "row-inline" }, [
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary",
+              disabled: !canSubmit,
+              onClick: () => this.createGroupDmFromDraft(),
+            },
+            ["Create Group"],
+          ),
+          el("button", { type: "button", onClick: close }, ["Cancel"]),
+        ]),
+      ];
+    } else if (this.state.modal === "group_members") {
+      const dm = this.state.dms.find((d) => d.channelId === this.state.activeChannelId && d.is_group);
+      title = dm ? `Group Members (${dm.memberCount || dm.participants.length})` : "Group Members";
+      if (!dm) {
+        body = [
+          el("div", { className: "muted" }, ["Group DM is no longer active."]),
+          el("button", { type: "button", onClick: close }, ["Close"]),
+        ];
+      } else {
+        const selfId = this.state.user?.id;
+        const isOwner = Boolean(dm.owner_id && selfId && dm.owner_id === selfId);
+        const existingIds = new Set(dm.participants.map((p) => p.id));
+        const addable = this.state.friends.filter(
+          (f) => f.status === "accepted" && !f.isBot && !existingIds.has(f.id),
+        );
+        body = [
+          el("div", { className: "section-label" }, ["Members"]),
+          el(
+            "div",
+            { className: "group-member-list" },
+            dm.participants.map((p) =>
+              el("div", { className: "group-member-row" }, [
+                el("span", { className: "row-inline" }, [
+                  makeAvatarNode(p.username, null, "sm"),
+                  el("span", {}, [p.username]),
+                  dm.owner_id === p.id ? el("span", { className: "badge" }, ["Owner"]) : null,
+                ]),
+                isOwner && p.id !== selfId
+                  ? el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "danger compact-btn",
+                        onClick: () => this.removeMemberOrLeaveGroupDm(dm, p.id),
+                      },
+                      ["Remove"],
+                    )
+                  : null,
+              ]),
+            ),
+          ),
+          isOwner && addable.length
+            ? el("div", { className: "field" }, [
+                el("div", { className: "section-label" }, ["Add Member"]),
+                el(
+                  "div",
+                  { className: "group-member-list" },
+                  addable.map((f) =>
+                    el("div", { className: "group-member-row" }, [
+                      el("span", { className: "row-inline" }, [
+                        makeAvatarNode(f.username, null, "sm"),
+                        el("span", {}, [f.username]),
+                      ]),
+                      el(
+                        "button",
+                        {
+                          type: "button",
+                          className: "compact-btn",
+                          onClick: () => this.addMemberToGroupDm(dm, f.id),
+                        },
+                        ["Add"],
+                      ),
+                    ]),
+                  ),
+                ),
+              ])
+            : null,
+          el("div", { className: "row-inline" }, [
+            el(
+              "button",
+              {
+                type: "button",
+                className: "danger",
+                onClick: () => this.removeMemberOrLeaveGroupDm(dm, selfId),
+              },
+              ["Leave Group"],
+            ),
+            el("button", { type: "button", onClick: close }, ["Close"]),
+          ]),
+        ];
+      }
+    } else if (this.state.modal === "ai_agents") {
+      const ch = this.state.channels.find((c) => c.id === this.state.activeChannelId);
+      const agents = this._getChannelAiAgents(ch);
+      title = "AI Agents & Memory Privacy";
+      body = [
+        el("div", { className: "pq-notice" }, [
+          el("strong", {}, ["Zero-Knowledge Boundary: "]),
+          AI_AGENT_BOUNDARY_TOOLTIP,
+        ]),
+        !this.state.aiAgentsEnabled && !this.state.demoMode
+          ? el("div", { className: "muted" }, [
+              "AI agents are currently disabled server-wide. You can still view or forget any previously stored memories.",
+            ])
+          : null,
+        agents.length
+          ? el(
+              "div",
+              { className: "ai-agent-list" },
+              agents.map((agent) => {
+                const statusEntry = this.state.aiMemoryStatus[agent.bot_user_id] ?? null;
+                const isLoading = Boolean(this.state.aiMemoryLoading[agent.bot_user_id]);
+                const jsonText = statusEntry?.responseJson
+                  ? clampText(JSON.stringify(statusEntry.responseJson, null, 2), MAX_AI_MEMORY_JSON_CHARS)
+                  : "";
+                return el("div", { className: "ai-agent-card" }, [
+                  el("div", { className: "ai-agent-card-header" }, [
+                    el("span", { className: "row-inline" }, [
+                      el("strong", {}, [agent.display_name]),
+                      el("span", { className: "muted" }, [`@${agent.username}`]),
+                    ]),
+                    el(
+                      "span",
+                      {
+                        className: agent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
+                        title: formatAiBoundaryTooltip(agent),
+                      },
+                      [formatAiChannelBadge(agent)],
+                    ),
+                  ]),
+                  el("div", { className: "row-inline" }, [
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        disabled: isLoading,
+                        onClick: () => this.requestViewAiMemories(agent.bot_user_id),
+                      },
+                      ["View My AI Memories"],
+                    ),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "danger",
+                        disabled: isLoading,
+                        onClick: () => this.requestForgetAiMemories(agent.bot_user_id),
+                      },
+                      ["Forget My AI Memories"],
+                    ),
+                  ]),
+                  isLoading
+                    ? el("div", { className: "ai-memory-status" }, ["Contacting server…"])
+                    : statusEntry
+                      ? el(
+                          "div",
+                          {
+                            className: `ai-memory-status ${statusEntry.kind || ""}`.trim(),
+                            role: "status",
+                          },
+                          [
+                            el("div", {}, [statusEntry.text]),
+                            jsonText
+                              ? el("pre", { className: "fingerprint-box ai-memory-json" }, [jsonText])
+                              : null,
+                          ],
+                        )
+                      : null,
+                ]);
+              }),
+            )
+          : el("div", { className: "muted" }, ["No AI agents are invited to this text channel."]),
+        el("div", { className: "row-inline" }, [
+          el("button", { type: "button", onClick: close }, ["Close"]),
+        ]),
+      ];
+    } else if (this.state.modal === "campsite") {
+      title = "Explore Campsite";
+      cardClass = "modal-card modal-card-wide";
+      body = this.renderCampsiteModal(close);
     } else if (this.state.modal === "themes") {
       title = "Theme Settings (13-Token Parity)";
       const allCustomIds = Object.keys(this.themeState.customThemes).sort();
@@ -1156,7 +6892,7 @@ export class CampfireApp {
     }
 
     return el("div", { className: "modal-backdrop", onClick: (e) => e.target === e.currentTarget && close() }, [
-      el("div", { className: "modal-card", role: "dialog", "aria-modal": "true" }, [
+      el("div", { className: cardClass, role: "dialog", "aria-modal": "true" }, [
         el("div", { className: "modal-header" }, [
           el("h2", {}, [title]),
           el("button", { className: "ghost", onClick: close }, ["✕"]),
@@ -1166,85 +6902,556 @@ export class CampfireApp {
     ]);
   }
 
-  renderWorkspace() {
+  _buildHeaderContent() {
     const ch = this.state.channels.find((c) => c.id === this.state.activeChannelId);
     const dm = this.state.dms.find((d) => d.channelId === this.state.activeChannelId);
-    const headerTitle = ch ? `# ${ch.name}` : dm ? `@ ${dm.peer}` : "Campfire";
+    const headerTitle = ch ? `# ${ch.name}` : dm ? (dm.is_group ? dm.peer : `@ ${dm.peer}`) : "Campfire";
     const isAudioOrVideo = ch && (ch.kind === "campfire" || ch.kind === "video");
+    const channelAiAgents = this._getChannelAiAgents(ch);
 
-    return el("div", { className: "workspace" }, [
-      this.renderSidebar(),
-      el("main", { className: "chat-main" }, [
-        el("div", { className: "pane-header" }, [
-          el("div", { className: "row-inline" }, [
-            el(
+    return el("div", { className: "pane-header" }, [
+      el("div", { className: "row-inline" }, [
+        el(
+          "button",
+          {
+            className: "ghost mobile-only",
+            onClick: () => {
+              this.state.sidebarOpen = !this.state.sidebarOpen;
+              this._syncDrawerClasses();
+            },
+          },
+          ["☰"],
+        ),
+        el("span", { className: "pane-title" }, [headerTitle]),
+        ...(!this.state.guestMode
+          ? channelAiAgents.map((agent) =>
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: agent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
+                  title: formatAiBoundaryTooltip(agent),
+                  "aria-label": `${formatAiChannelBadge(agent)} — open AI agent memory controls`,
+                  onClick: () => this.openAiAgentsModal(agent),
+                },
+                [formatAiChannelBadge(agent)],
+              ),
+            )
+          : []),
+        !this.state.guestMode && ch?.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
+        ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
+        dm?.is_group
+          ? el("span", { className: "badge" }, [`${dm.memberCount || dm.participants?.length || 0} members`])
+          : null,
+      ]),
+      el("div", { className: "header-actions" }, [
+        dm && !this.state.guestMode && !this.state.demoMode
+          ? el(
               "button",
               {
-                className: "ghost mobile-only",
+                type: "button",
+                className: "ghost",
+                title: "Start E2EE Voice Call",
+                onClick: () => void this.startDmCall(dm, "audio"),
+              },
+              ["Voice Call"],
+            )
+          : null,
+        dm && !this.state.guestMode && !this.state.demoMode
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                title: "Start E2EE Video Call",
+                onClick: () => void this.startDmCall(dm, "video"),
+              },
+              ["Video Call"],
+            )
+          : null,
+        dm && !this.state.guestMode && !this.state.demoMode
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                disabled: Boolean(dm.is_group),
+                title: dm.is_group
+                  ? "Direct P2P file transfer is available in 1:1 DMs"
+                  : P2P_IP_DISCLOSURE_NOTICE,
                 onClick: () => {
-                  this.state.sidebarOpen = !this.state.sidebarOpen;
-                  this.render();
+                  if (dm.is_group || typeof document === "undefined") return;
+                  const input = el("input", {
+                    type: "file",
+                    className: "p2p-file-input-hidden",
+                    onChange: (e) => {
+                      const file = e?.target?.files?.[0];
+                      if (file) {
+                        void this.initiateP2pFileTransfer(dm, file);
+                      }
+                    },
+                  });
+                  input.click?.();
                 },
               },
-              ["☰"],
-            ),
-            el("span", { className: "pane-title" }, [headerTitle]),
-            ch?.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
-            ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
-          ]),
-          el("div", { className: "header-actions" }, [
-            isAudioOrVideo
-              ? el(
-                  "button",
-                  { onClick: () => this.joinActiveCall(ch.kind === "video" ? "video" : "audio") },
-                  [ch.kind === "video" ? "Join 2D Video" : "Join Audio"],
-                )
-              : null,
-            el("button", { className: "ghost", onClick: () => this.openVerifyModal() }, ["Verify"]),
-            el(
+              ["Send File Direct"],
+            )
+          : null,
+        dm?.is_group
+          ? el(
               "button",
               {
+                type: "button",
                 className: "ghost",
                 onClick: () => {
-                  this.state.modal = "themes";
-                  this.render();
+                  this.state.modal = "group_members";
+                  this.render(RENDER_REGIONS.MODAL);
                 },
               },
-              ["Theme"],
-            ),
-            el(
+              ["Members"],
+            )
+          : null,
+        dm?.is_group
+          ? el(
               "button",
               {
-                className: "ghost mobile-only",
+                type: "button",
+                className: "danger",
+                onClick: () => this.removeMemberOrLeaveGroupDm(dm, this.state.user?.id),
+              },
+              ["Leave"],
+            )
+          : null,
+        isAudioOrVideo
+          ? el(
+              "button",
+              { onClick: () => this.joinActiveCall(ch.kind === "video" ? "video" : "audio") },
+              [ch.kind === "video" ? "Join 2D Video" : "Join Audio"],
+            )
+          : null,
+        el(
+          "button",
+          {
+            type: "button",
+            className: this.state.toysOpen ? "primary" : "ghost",
+            onClick: () => {
+              this.state.toysOpen = !this.state.toysOpen;
+              this._syncToyTimerTick();
+              this.render(RENDER_REGIONS.TOYS | RENDER_REGIONS.HEADER);
+            },
+          },
+          ["Toys"],
+        ),
+        !this.state.guestMode
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                "aria-label": "Explore Campsite",
                 onClick: () => {
-                  this.state.railOpen = !this.state.railOpen;
-                  this.render();
+                  void this.openCampsiteModal();
                 },
               },
-              ["Friends"],
-            ),
-          ]),
-        ]),
-        this.renderCallBar(),
-        this.renderMessages(),
-        this.renderComposer(),
+              ["Explore"],
+            )
+          : null,
+        el("button", { className: "ghost", onClick: () => this.openVerifyModal() }, ["Verify"]),
+        el(
+          "button",
+          {
+            className: "ghost",
+            onClick: () => {
+              this.state.modal = "themes";
+              this.render(RENDER_REGIONS.MODAL);
+            },
+          },
+          ["Theme"],
+        ),
+        el(
+          "button",
+          {
+            className: "ghost mobile-only",
+            onClick: () => {
+              this.state.railOpen = !this.state.railOpen;
+              this._syncDrawerClasses();
+            },
+          },
+          [this.state.guestMode ? "Visitors" : "Friends"],
+        ),
       ]),
-      this.renderRightRail(),
     ]);
   }
 
-  render() {
-    this.root.setAttribute("data-view", this.state.view);
-    while (this.root.firstChild) this.root.removeChild(this.root.firstChild);
-    const pqBanner = this.renderPqBanner();
-    const noticeBanner = this.renderNoticeBanner();
-    if (pqBanner) this.root.appendChild(pqBanner);
-    if (noticeBanner) this.root.appendChild(noticeBanner);
-    this.root.appendChild(
-      this.state.view === "workspace" ? this.renderWorkspace() : this.renderAuthView(),
+  _ensureWorkspaceShell() {
+    if (this._shell.mountedView === "workspace" && this._shell.workspace) {
+      return false;
+    }
+    if (this._shell.virtualList) {
+      this._shell.virtualList.destroy();
+      this._shell.virtualList = null;
+    }
+
+    const sidebarTitleEl = el("span", { className: "pane-title" }, ["Campfire Server"]);
+    const sidebarScrollEl = el("div", { className: "sidebar-scroll" });
+    const profileFooterHost = el("div", { className: "profile-footer-host" });
+    const sidebarEl = el("aside", { className: this.state.sidebarOpen ? "sidebar open" : "sidebar" }, [
+      el("div", { className: "pane-header" }, [
+        sidebarTitleEl,
+        el(
+          "button",
+          {
+            className: "ghost mobile-only",
+            onClick: () => {
+              this.state.sidebarOpen = false;
+              this._syncDrawerClasses();
+            },
+          },
+          ["✕"],
+        ),
+      ]),
+      sidebarScrollEl,
+      profileFooterHost,
+    ]);
+
+    const headerHost = el("div", { className: "header-host" });
+    const callBarHost = el("div", { className: "call-bar-host" });
+    const messageListEl = el("div", { className: "message-list" });
+    const toysHost = el("div", { className: "toys-host" });
+
+    const composerPopupHost = el("div", {});
+    const composerInput = el("input", {
+      type: "text",
+      className: "composer-input",
+      placeholder: "Message (supports /commands, **bold**, `code`, links)…",
+      value: this.state.composerText,
+      onInput: (e) => {
+        this.state.composerText = e.target.value;
+        this.updateCommandAutocomplete(this.state.composerText);
+        this.renderCommandPopupOnly(composerPopupHost);
+      },
+    });
+    const composerWrap = el("div", { className: "composer-wrap" }, [
+      composerPopupHost,
+      el(
+        "form",
+        {
+          className: "composer-form",
+          onSubmit: (e) => {
+            e.preventDefault();
+            this.submitComposer();
+          },
+        },
+        [composerInput, el("button", { type: "submit", className: "primary" }, ["Send"])],
+      ),
+    ]);
+
+    const chatMainEl = el("main", { className: "chat-main" }, [
+      headerHost,
+      callBarHost,
+      messageListEl,
+      toysHost,
+      composerWrap,
+    ]);
+
+    const railTitleEl = el("span", { className: "pane-title" }, ["Home · Friends"]);
+    const railScrollEl = el("div", { className: "rail-scroll" });
+    const friendsLabelEl = el("div", { className: "section-label" }, ["Friends"]);
+    const friendAddInput = el("input", {
+      type: "text",
+      className: "friend-add-input",
+      placeholder: "username@domain",
+      value: this.state.friendHandleInput,
+      onInput: (e) => {
+        this.state.friendHandleInput = e.target.value;
+      },
+    });
+    const friendAddForm = el(
+      "form",
+      {
+        className: "friend-add-form",
+        onSubmit: (e) => {
+          e.preventDefault();
+          void this.sendFriendRequest(this.state.friendHandleInput);
+        },
+      },
+      [friendAddInput, el("button", { type: "submit", className: "compact-btn" }, ["Add"])],
     );
+    const railListHost = el("div", { className: "rail-list-host" });
+    railScrollEl.appendChild(friendsLabelEl);
+    railScrollEl.appendChild(friendAddForm);
+    railScrollEl.appendChild(railListHost);
+
+    const rightRailEl = el("aside", { className: this.state.railOpen ? "right-rail open" : "right-rail" }, [
+      el("div", { className: "pane-header" }, [
+        railTitleEl,
+        el(
+          "button",
+          {
+            className: "ghost mobile-only",
+            onClick: () => {
+              this.state.railOpen = false;
+              this._syncDrawerClasses();
+            },
+          },
+          ["✕"],
+        ),
+      ]),
+      railScrollEl,
+    ]);
+
+    const workspaceEl = el("div", { className: "workspace" }, [
+      sidebarEl,
+      chatMainEl,
+      rightRailEl,
+    ]);
+
+    replaceChildrenSafe(this._shell.viewHost, [workspaceEl]);
+    this._shell.mountedView = "workspace";
+    this._shell.authView = null;
+    this._shell.authRefs = null;
+    this._shell.authMode = null;
+    this._shell.virtualList = new VirtualMessageList(messageListEl, document);
+    this._shell.workspace = {
+      workspaceEl,
+      sidebarEl,
+      sidebarTitleEl,
+      sidebarScrollEl,
+      profileFooterHost,
+      headerHost,
+      callBarHost,
+      messageListEl,
+      toysHost,
+      composerPopupHost,
+      composerInput,
+      rightRailEl,
+      railTitleEl,
+      railScrollEl,
+      friendsLabelEl,
+      friendAddForm,
+      friendAddInput,
+      railListHost,
+    };
+    return true;
+  }
+
+  _teardownWorkspaceShell() {
+    this._stopToyTimerTick();
+    if (this._shell.virtualList) {
+      this._shell.virtualList.destroy();
+      this._shell.virtualList = null;
+    }
+    this._shell.workspace = null;
+    this._shell.campsiteRefs = null;
+    this._campsiteCanvas = null;
+    this._lastCampsiteNodes = [];
+    this._shell.toyTimerRefs = null;
+    this._shell.mountedView = null;
+  }
+
+  _syncDrawerClasses() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    const nextSidebar = this.state.sidebarOpen ? "sidebar open" : "sidebar";
+    if (ws.sidebarEl.className !== nextSidebar) {
+      ws.sidebarEl.className = nextSidebar;
+    }
+    const nextRail = this.state.railOpen ? "right-rail open" : "right-rail";
+    if (ws.rightRailEl.className !== nextRail) {
+      ws.rightRailEl.className = nextRail;
+    }
+  }
+
+  _patchBanners() {
+    const pqBanner = this.renderPqBanner();
+    const guestBanner = this.renderGuestBanner();
+    const dmCallBanner = this.renderIncomingDmCallBanner();
+    const noticeBanner = this.renderNoticeBanner();
+    replaceChildrenSafe(this._shell.bannersHost, [pqBanner, guestBanner, dmCallBanner, noticeBanner]);
+  }
+
+  _patchSidebar() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    const isGuest = Boolean(this.state.guestMode);
+    ws.sidebarTitleEl.textContent = isGuest && this.state.guestPeer
+      ? sanitizeRemoteDisplay(this.state.guestPeer.communityName || this.state.guestPeer.domain, 64)
+      : "Campfire Server";
+    const saved = saveScrollTop(ws.sidebarScrollEl);
+    replaceChildrenSafe(ws.sidebarScrollEl, this._buildSidebarNavItems());
+    restoreScrollTop(ws.sidebarScrollEl, saved);
+  }
+
+  _patchProfileFooter() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    replaceChildrenSafe(ws.profileFooterHost, [this._buildProfileFooter()]);
+  }
+
+  _patchHeader() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    replaceChildrenSafe(ws.headerHost, [this._buildHeaderContent()]);
+  }
+
+  _patchCallBar() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    const bar = this.renderCallBar();
+    replaceChildrenSafe(ws.callBarHost, bar ? [bar] : []);
+  }
+
+  _patchMessages() {
+    const ws = this._shell?.workspace;
+    const vl = this._shell?.virtualList;
+    if (!ws || !vl) return;
+    const chId = this.state.activeChannelId;
+    const activeChannel = this.state.channels.find((c) => c.id === chId) ?? null;
+    const messages = this.state.messagesByChannel[chId] ?? [];
+    const emptyEl = el("div", { className: "muted" }, ["No messages yet. Say hello or type /help."]);
+    vl.update({
+      channelId: chId || "",
+      items: messages,
+      getKey: (m, i) => (m && m.id !== undefined && m.id !== null && m.id !== "" ? String(m.id) : `idx:${i}`),
+      getSig: (m) => this._messageRowSig(m, activeChannel),
+      renderRow: (m) => this._buildMessageRow(m, activeChannel),
+      emptyEl,
+    });
+  }
+
+  _patchToys() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    const panel = this.renderToysPanel();
+    replaceChildrenSafe(ws.toysHost, panel ? [panel] : []);
+  }
+
+  _patchToysTimer() {
+    const refs = this._shell?.toyTimerRefs;
+    if (!this.state.toysOpen || !refs || refs.channelId !== this.state.activeChannelId) {
+      return;
+    }
+    const toys = this.getChannelToys(this.state.activeChannelId);
+    const timer = toys.timer;
+    const remaining = computeTimerRemainingMs(timer, Date.now());
+    if (timer.status !== refs.renderedStatus) {
+      this._patchToys();
+      return;
+    }
+    refs.displayEl.textContent = formatTimerMs(remaining);
+  }
+
+  _patchComposer() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    syncInputValue(ws.composerInput, this.state.composerText);
+    ws.composerInput.setAttribute(
+      "placeholder",
+      "Message (supports /commands, **bold**, `code`, links)…",
+    );
+    ws.composerInput.disabled = false;
+    this.renderCommandPopupOnly(ws.composerPopupHost);
+  }
+
+  _patchRightRail() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    const isGuest = Boolean(this.state.guestMode);
+    ws.railTitleEl.textContent = isGuest ? "Channel Visitors" : "Home · Friends";
+    ws.friendsLabelEl.className = isGuest ? "section-label hidden" : "section-label";
+    ws.friendAddForm.className = isGuest ? "friend-add-form hidden" : "friend-add-form";
+    syncInputValue(ws.friendAddInput, this.state.friendHandleInput);
+    const saved = saveScrollTop(ws.railScrollEl);
+    replaceChildrenSafe(ws.railListHost, this._buildRightRailListItems());
+    restoreScrollTop(ws.railScrollEl, saved);
+  }
+
+  _patchModal() {
+    if (this.state.modal !== "campsite" || this.state.guestMode) {
+      this._shell.campsiteRefs = null;
+      this._campsiteCanvas = null;
+      this._lastCampsiteNodes = [];
+    }
     const modal = this.renderModal();
-    if (modal) this.root.appendChild(modal);
+    if (!modal) {
+      this._shell.modalName = null;
+      this._shell.campsiteRefs = null;
+      this._campsiteCanvas = null;
+      this._lastCampsiteNodes = [];
+      replaceChildrenSafe(this._shell.modalHost, []);
+      return;
+    }
+    this._shell.modalName = this.state.modal;
+    replaceChildrenSafe(this._shell.modalHost, [modal]);
+  }
+
+  render(mask = RENDER_REGIONS.ALL) {
+    const effectiveMask = typeof mask === "number" ? mask : RENDER_REGIONS.ALL;
+    if (this.root.getAttribute?.("data-view") !== this.state.view) {
+      this.root.setAttribute("data-view", this.state.view);
+    }
+
+    if (effectiveMask & RENDER_REGIONS.BANNERS) {
+      this._patchBanners();
+    }
+
+    if (this.state.view === "workspace") {
+      const justMounted = this._ensureWorkspaceShell();
+      const wsMask = justMounted ? RENDER_REGIONS.ALL : effectiveMask;
+      this._syncDrawerClasses();
+      if (wsMask & RENDER_REGIONS.SIDEBAR) this._patchSidebar();
+      if (wsMask & RENDER_REGIONS.PROFILE_FOOTER) this._patchProfileFooter();
+      if (wsMask & RENDER_REGIONS.HEADER) this._patchHeader();
+      if (wsMask & RENDER_REGIONS.CALL_BAR) this._patchCallBar();
+      if (wsMask & RENDER_REGIONS.MESSAGES) this._patchMessages();
+      if (wsMask & RENDER_REGIONS.TOYS) {
+        this._patchToys();
+      } else if (wsMask & RENDER_REGIONS.TOYS_TIMER) {
+        this._patchToysTimer();
+      }
+      if (wsMask & RENDER_REGIONS.COMPOSER) this._patchComposer();
+      if (wsMask & RENDER_REGIONS.RIGHT_RAIL) this._patchRightRail();
+    } else {
+      if (this._shell.mountedView === "workspace") {
+        this._teardownWorkspaceShell();
+      }
+      const pqNow = isPqAvailable();
+      const canToggleMfaInPlace =
+        this._shell.mountedView === "auth" &&
+        this._shell.authMode === this.state.authMode &&
+        this._shell.authPqAvailable === pqNow &&
+        Boolean(this._shell.authRefs?.mfaField);
+      const shouldRebuildAuth =
+        this._shell.mountedView !== "auth" ||
+        this._shell.authMode !== this.state.authMode ||
+        this._shell.authPqAvailable !== pqNow ||
+        (!canToggleMfaInPlace && effectiveMask === RENDER_REGIONS.ALL) ||
+        (!this._shell.authRefs?.mfaField && this._shell.authMfaRequired !== Boolean(this.state.mfaRequired));
+      if (shouldRebuildAuth) {
+        const authNode = this.renderAuthView();
+        replaceChildrenSafe(this._shell.viewHost, [authNode]);
+        this._shell.mountedView = "auth";
+        this._shell.authView = authNode;
+        this._shell.authMode = this.state.authMode;
+        this._shell.authPqAvailable = pqNow;
+        this._shell.authMfaRequired = Boolean(this.state.mfaRequired);
+      } else if (this._shell.authRefs?.mfaField) {
+        this._shell.authRefs.mfaField.className = this.state.mfaRequired ? "field" : "field hidden";
+        this._shell.authMfaRequired = Boolean(this.state.mfaRequired);
+      }
+    }
+
+    if (effectiveMask & RENDER_REGIONS.MODAL) {
+      this._patchModal();
+    } else if (effectiveMask & RENDER_REGIONS.CAMPSITE_BODY) {
+      if (this.state.modal === "campsite" && !this.state.guestMode) {
+        if (this._shell.modalName === "campsite" && this._shell.campsiteRefs) {
+          this._patchCampsiteBody();
+        } else {
+          this._patchModal();
+        }
+      }
+    }
   }
 }
 

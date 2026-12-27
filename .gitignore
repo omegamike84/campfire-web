@@ -1,5 +1,6 @@
 # Build output
 dist/
+wasm/.cache/
 
 # Dependencies
 node_modules/

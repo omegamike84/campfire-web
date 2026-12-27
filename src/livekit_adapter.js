@@ -8,6 +8,9 @@ export class LiveKitAdapter {
     this._onState = onState;
     this._livekit = livekitGlobal;
     this._room = null;
+    this._worker = null;
+    this._ownsWorker = false;
+    this._syncParticipants = null;
     this._state = {
       connected: false,
       mode: null, // "audio" | "video"
@@ -33,7 +36,37 @@ export class LiveKitAdapter {
     return { ...this._state, participants: [...this._state.participants] };
   }
 
+  _detachRoomListeners(room, handler) {
+    if (!room || !handler) return;
+    try {
+      if (typeof room.off === "function") {
+        room.off("participantConnected", handler);
+        room.off("participantDisconnected", handler);
+      } else if (typeof room.removeListener === "function") {
+        room.removeListener("participantConnected", handler);
+        room.removeListener("participantDisconnected", handler);
+      } else if (typeof room.removeEventListener === "function") {
+        room.removeEventListener("participantConnected", handler);
+        room.removeEventListener("participantDisconnected", handler);
+      }
+    } catch {
+      // Ignore detach errors.
+    }
+  }
+
+  _terminateWorker(worker, ownsWorker) {
+    if (!ownsWorker || !worker) return;
+    try {
+      if (typeof worker.terminate === "function") {
+        worker.terminate();
+      }
+    } catch {
+      // Ignore worker termination errors.
+    }
+  }
+
   async join({ channelId, livekitUrl, token, roomName, mode = "audio", sframeKeyBytes = null, worker = null } = {}) {
+    await this.leave();
     const sdk = this._resolveSdk();
     if (!sdk || typeof sdk.Room !== "function") {
       return {
@@ -62,10 +95,15 @@ export class LiveKitAdapter {
     const keyProvider = new sdk.ExternalE2EEKeyProvider();
     await keyProvider.setKey(sframeKeyBytes);
     const e2eeOptions = { keyProvider };
+    let e2eeWorker = null;
+    let ownsWorker = false;
     if (worker) {
+      e2eeWorker = worker;
       e2eeOptions.worker = worker;
     } else if (typeof sdk.createE2EEWorker === "function") {
-      e2eeOptions.worker = sdk.createE2EEWorker();
+      e2eeWorker = sdk.createE2EEWorker();
+      ownsWorker = true;
+      e2eeOptions.worker = e2eeWorker;
     }
     const room = new sdk.Room({
       e2ee: e2eeOptions,
@@ -74,6 +112,7 @@ export class LiveKitAdapter {
     });
 
     if (typeof room.setE2EEEnabled !== "function") {
+      this._terminateWorker(e2eeWorker, ownsWorker);
       return {
         ok: false,
         reason: "sframe_unsupported",
@@ -102,6 +141,8 @@ export class LiveKitAdapter {
     try {
       const enabled = await room.setE2EEEnabled(true);
       if (enabled === false || room.isE2EEEnabled !== true) {
+        this._detachRoomListeners(room, syncParticipants);
+        this._terminateWorker(e2eeWorker, ownsWorker);
         return {
           ok: false,
           reason: "sframe_enable_failed",
@@ -109,6 +150,8 @@ export class LiveKitAdapter {
         };
       }
     } catch (err) {
+      this._detachRoomListeners(room, syncParticipants);
+      this._terminateWorker(e2eeWorker, ownsWorker);
       return {
         ok: false,
         reason: "sframe_enable_failed",
@@ -116,26 +159,42 @@ export class LiveKitAdapter {
       };
     }
 
-    await room.connect(livekitUrl, token);
-    if (room.isE2EEEnabled !== true) {
+    try {
+      await room.connect(livekitUrl, token);
+      if (room.isE2EEEnabled !== true) {
+        this._detachRoomListeners(room, syncParticipants);
+        try {
+          await room.disconnect?.();
+        } catch {
+          // Ignore disconnect errors.
+        }
+        this._terminateWorker(e2eeWorker, ownsWorker);
+        return {
+          ok: false,
+          reason: "sframe_not_active",
+          message: "SFrame E2EE is not active after connecting; disconnected to prevent unencrypted media.",
+        };
+      }
+
+      await room.localParticipant?.setMicrophoneEnabled?.(true);
+      if (mode === "video") {
+        await room.localParticipant?.setCameraEnabled?.(true);
+      }
+    } catch (err) {
+      this._detachRoomListeners(room, syncParticipants);
       try {
         await room.disconnect?.();
       } catch {
         // Ignore disconnect errors.
       }
-      return {
-        ok: false,
-        reason: "sframe_not_active",
-        message: "SFrame E2EE is not active after connecting; disconnected to prevent unencrypted media.",
-      };
-    }
-
-    await room.localParticipant?.setMicrophoneEnabled?.(true);
-    if (mode === "video") {
-      await room.localParticipant?.setCameraEnabled?.(true);
+      this._terminateWorker(e2eeWorker, ownsWorker);
+      throw err;
     }
 
     this._room = room;
+    this._worker = e2eeWorker;
+    this._ownsWorker = ownsWorker;
+    this._syncParticipants = syncParticipants;
     this._state = {
       connected: true,
       mode,
@@ -169,14 +228,23 @@ export class LiveKitAdapter {
   }
 
   async leave() {
-    if (this._room) {
+    const room = this._room;
+    const syncHandler = this._syncParticipants;
+    const worker = this._worker;
+    const ownsWorker = this._ownsWorker;
+    this._room = null;
+    this._syncParticipants = null;
+    this._worker = null;
+    this._ownsWorker = false;
+    if (room) {
+      this._detachRoomListeners(room, syncHandler);
       try {
-        await this._room.disconnect();
+        await room.disconnect();
       } catch {
         // Ignore disconnect errors.
       }
-      this._room = null;
     }
+    this._terminateWorker(worker, ownsWorker);
     this._state = {
       connected: false,
       mode: null,

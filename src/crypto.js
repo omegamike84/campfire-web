@@ -10,6 +10,7 @@
 export const PQC_SUITE_VERSION = "mlkem768-mldsa65-aes256gcm-v1";
 export const AES_KEY_BYTES = 32;
 export const AES_IV_BYTES = 12;
+export const BASE64_CHUNK_BYTES = 0x8000;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -47,16 +48,79 @@ export function utf8Decode(bytes) {
 }
 
 export function toBase64(bytes) {
-  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  let bin = "";
-  for (let i = 0; i < arr.length; i += 1) {
-    bin += String.fromCharCode(arr[i]);
+  const arr =
+    bytes instanceof Uint8Array
+      ? bytes
+      : ArrayBuffer.isView(bytes)
+        ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        : new Uint8Array(bytes);
+  if (typeof btoa !== "function" && typeof Buffer !== "undefined") {
+    return Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength).toString("base64");
   }
-  return btoa(bin);
+  const chunks = [];
+  for (let i = 0; i < arr.length; i += BASE64_CHUNK_BYTES) {
+    chunks.push(String.fromCharCode.apply(null, arr.subarray(i, i + BASE64_CHUNK_BYTES)));
+  }
+  return btoa(chunks.join(""));
 }
 
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_STD_PADDED_RE = /^[A-Za-z0-9+/]+={1,2}$/;
+const BASE64_URL_PADDED_RE = /^[A-Za-z0-9\-_]+={1,2}$/;
+const BASE64_STD_UNPADDED_RE = /^[A-Za-z0-9+/]+$/;
+const BASE64_URL_UNPADDED_RE = /^[A-Za-z0-9\-_]+$/;
+
 export function fromBase64(b64) {
-  const normalized = String(b64).replaceAll("-", "+").replaceAll("_", "/");
+  if (typeof b64 !== "string") {
+    throw new TypeError("Base64 input must be a string.");
+  }
+  if (b64.length === 0) {
+    return new Uint8Array(0);
+  }
+  if (/\s/.test(b64)) {
+    throw new Error("Invalid base64 whitespace.");
+  }
+  const hasStd = b64.includes("+") || b64.includes("/");
+  const hasUrl = b64.includes("-") || b64.includes("_");
+  if (hasStd && hasUrl) {
+    throw new Error("Invalid base64: mixed standard and URL-safe alphabets.");
+  }
+  const hasPadding = b64.includes("=");
+  const rem = b64.length % 4;
+
+  if (hasPadding) {
+    const paddedRe = hasUrl ? BASE64_URL_PADDED_RE : BASE64_STD_PADDED_RE;
+    if (!paddedRe.test(b64) || rem !== 0) {
+      throw new Error("Invalid base64 padding or characters.");
+    }
+  } else {
+    const unpaddedRe = hasUrl ? BASE64_URL_UNPADDED_RE : BASE64_STD_UNPADDED_RE;
+    if (!unpaddedRe.test(b64) || rem === 1) {
+      throw new Error("Invalid base64 length or characters.");
+    }
+  }
+
+  let normalized = hasUrl ? b64.replaceAll("-", "+").replaceAll("_", "/") : b64;
+  if (!hasPadding) {
+    if (rem === 2) {
+      normalized += "==";
+    } else if (rem === 3) {
+      normalized += "=";
+    }
+  }
+
+  if (normalized.endsWith("==")) {
+    const val = BASE64_ALPHABET.indexOf(normalized[normalized.length - 3]);
+    if (val < 0 || (val & 0x0f) !== 0) {
+      throw new Error("Invalid base64: non-canonical trailing bits.");
+    }
+  } else if (normalized.endsWith("=")) {
+    const val = BASE64_ALPHABET.indexOf(normalized[normalized.length - 2]);
+    if (val < 0 || (val & 0x03) !== 0) {
+      throw new Error("Invalid base64: non-canonical trailing bits.");
+    }
+  }
+
   const bin = atob(normalized);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i += 1) {
@@ -134,17 +198,75 @@ export async function aesGcmDecrypt(keyOrBytes, iv, ciphertext, aad = null) {
   return new Uint8Array(ptBuf);
 }
 
+export function zeroBytes(buf) {
+  if (!ArrayBuffer.isView(buf)) {
+    return;
+  }
+  const ab = buf.buffer;
+  if (!ab || ab.detached || ab.byteLength === 0 || buf.byteLength === 0) {
+    return;
+  }
+  if (buf instanceof Uint8Array) {
+    buf.fill(0);
+    return;
+  }
+  new Uint8Array(ab, buf.byteOffset, buf.byteLength).fill(0);
+}
+
+function concatBytes(...parts) {
+  let total = 0;
+  for (const part of parts) {
+    total += part.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+
+const SHA384_HASH_BYTES = 48;
+
 export async function hkdfSha384(ikm, salt, info, lengthBytes = 32) {
+  if (!Number.isInteger(lengthBytes) || lengthBytes < 0) {
+    throw new RangeError("HKDF-SHA384 lengthBytes must be a non-negative integer.");
+  }
+  const blocks = Math.ceil(lengthBytes / SHA384_HASH_BYTES);
+  if (blocks > 255) {
+    throw new RangeError("HKDF-SHA384 output length exceeds RFC 5869 maximum.");
+  }
+  if (lengthBytes === 0) {
+    return new Uint8Array(0);
+  }
+
   const ikmBytes = typeof ikm === "string" ? utf8Encode(ikm) : ikm;
-  const saltBytes = typeof salt === "string" ? utf8Encode(salt) : salt;
+  const rawSalt = typeof salt === "string" ? utf8Encode(salt) : salt;
   const infoBytes = typeof info === "string" ? utf8Encode(info) : info;
-  const baseKey = await getSubtle().importKey("raw", ikmBytes, "HKDF", false, ["deriveBits"]);
-  const bits = await getSubtle().deriveBits(
-    { name: "HKDF", hash: "SHA-384", salt: saltBytes, info: infoBytes },
-    baseKey,
-    lengthBytes * 8,
-  );
-  return new Uint8Array(bits);
+  // RFC 5869 Section 2.2: empty/absent salt defaults to HashLen (48) zero bytes.
+  const effectiveSalt = !rawSalt || rawSalt.byteLength === 0 ? new Uint8Array(SHA384_HASH_BYTES) : rawSalt;
+
+  // Implemented directly via HMAC-SHA384 (Extract + Expand) so info > 1024 B
+  // (e.g. 2336 B hybrid KEM combiner info) works identically in Node 24 & browsers.
+  const prk = await hmacSha384(effectiveSalt, ikmBytes);
+  const okm = new Uint8Array(blocks * SHA384_HASH_BYTES);
+  let prev = new Uint8Array(0);
+  try {
+    for (let i = 1; i <= blocks; i += 1) {
+      const stepInput = concatBytes(prev, infoBytes, Uint8Array.of(i));
+      const next = await hmacSha384(prk, stepInput);
+      zeroBytes(stepInput);
+      zeroBytes(prev);
+      okm.set(next, (i - 1) * SHA384_HASH_BYTES);
+      prev = next;
+    }
+    return okm.slice(0, lengthBytes);
+  } finally {
+    zeroBytes(prk);
+    zeroBytes(prev);
+    zeroBytes(okm);
+  }
 }
 
 export async function hmacSha384(keyBytes, message) {
@@ -241,8 +363,12 @@ export async function pqKemEncapsulate(recipientPub) {
   return requirePqProvider().kemEncapsulate(recipientPub);
 }
 
-export async function pqKemDecapsulate(ciphertext, secretKey) {
-  return requirePqProvider().kemDecapsulate(ciphertext, secretKey);
+export async function pqKemDecapsulate(ciphertext, secretKey, recipientPub = null) {
+  const provider = requirePqProvider();
+  if (recipientPub !== null && recipientPub !== undefined) {
+    return provider.kemDecapsulate(ciphertext, secretKey, recipientPub);
+  }
+  return provider.kemDecapsulate(ciphertext, secretKey);
 }
 
 export async function pqSigKeypair() {
@@ -255,6 +381,16 @@ export async function pqSigSign(message, secretKey) {
 
 export async function pqSigVerify(message, signature, publicKey) {
   return requirePqProvider().sigVerify(message, signature, publicKey);
+}
+
+export async function pqArgon2id(passwordBytes, saltBytes, params = {}) {
+  const provider = requirePqProvider();
+  if (typeof provider.argon2id !== "function") {
+    throw new PqProviderUnavailableError(
+      "Active post-quantum provider does not implement Argon2id KDF.",
+    );
+  }
+  return provider.argon2id(passwordBytes, saltBytes, params);
 }
 
 export async function computeSafetyFingerprint(localPubBytes, remotePubBytes) {
