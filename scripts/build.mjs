@@ -17,6 +17,7 @@ const SRC_ASSETS = [
   "crypto.js",
   "cache.js",
   "sanitize.js",
+  "virtual_list.js",
   "api.js",
   "ws.js",
   "livekit_adapter.js",

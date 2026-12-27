@@ -29,7 +29,7 @@ import {
   pqSigVerify,
 } from "./crypto.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
-import { renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
+import { clearMarkdownCache, renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
 import {
   applyThemeToDocument,
   CUSTOM_PREFIX,
@@ -65,7 +65,24 @@ import {
   TURN_TRACKER_CAP,
   validateToyEvent,
 } from "./toys.js";
+import { VirtualMessageList } from "./virtual_list.js";
 import { buildPeerWsUrl, CampfireWsClient, extractWsPayload } from "./ws.js";
+
+export const RENDER_REGIONS = Object.freeze({
+  BANNERS:        1 << 0,
+  HEADER:         1 << 1,
+  SIDEBAR:        1 << 2,
+  PROFILE_FOOTER: 1 << 3,
+  CALL_BAR:       1 << 4,
+  MESSAGES:       1 << 5,
+  TOYS:           1 << 6,
+  TOYS_TIMER:     1 << 7,
+  COMPOSER:       1 << 8,
+  RIGHT_RAIL:     1 << 9,
+  MODAL:          1 << 10,
+  CAMPSITE_BODY:  1 << 11,
+  ALL:            0xfff,
+});
 
 const MIN_GROUP_DM_PICK = 2;
 const MAX_GROUP_DM_PICK = 15;
@@ -421,6 +438,44 @@ function el(tag, props = {}, children = []) {
   return node;
 }
 
+function replaceChildrenSafe(host, nodes) {
+  if (!host) return;
+  while (host.firstChild) host.removeChild(host.firstChild);
+  if (nodes === null || nodes === undefined || nodes === false) return;
+  const list = Array.isArray(nodes) ? nodes : [nodes];
+  for (const node of list) {
+    if (node === null || node === undefined || node === false) continue;
+    host.appendChild(typeof node === "string" ? document.createTextNode(node) : node);
+  }
+}
+
+function syncInputValue(inputEl, value) {
+  if (!inputEl) return;
+  const next = value === undefined || value === null ? "" : String(value);
+  if (inputEl.value !== next) {
+    inputEl.value = next;
+  }
+}
+
+function saveScrollTop(node) {
+  return typeof node?.scrollTop === "number" ? node.scrollTop : null;
+}
+
+function restoreScrollTop(node, scrollTop) {
+  if (scrollTop !== null && typeof node?.scrollTop === "number") {
+    node.scrollTop = scrollTop;
+  }
+}
+
+function safeSigJson(value) {
+  if (value === null || value === undefined) return "";
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
 function makeAvatarNode(name, avatarDataUrl = null, sizeClass = "") {
   const cls = sizeClass ? `avatar ${sizeClass}` : "avatar";
   if (avatarDataUrl) {
@@ -443,7 +498,7 @@ export class CampfireApp {
       onEvent: (frame) => this.handleWsEvent(frame),
       onStatus: (status) => {
         this.state.wsStatus = status;
-        this.render();
+        this.render(RENDER_REGIONS.PROFILE_FOOTER);
       },
       onClose: (event) => {
         if (event?.code === 4403) {
@@ -455,7 +510,7 @@ export class CampfireApp {
     this.livekit = new LiveKitAdapter({
       onState: (lkState) => {
         this.state.call = lkState;
-        this.render();
+        this.render(RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
       },
     });
     this.cache = null;
@@ -527,8 +582,46 @@ export class CampfireApp {
     this._campsiteCanvas = null;
     this._lastCampsiteNodes = [];
 
+    while (this.root.firstChild) this.root.removeChild(this.root.firstChild);
+    const bannersHost = el("div", { className: "shell-banners-host" });
+    const viewHost = el("div", { className: "shell-view-host" });
+    const modalHost = el("div", { className: "shell-modal-host" });
+    this.root.appendChild(bannersHost);
+    this.root.appendChild(viewHost);
+    this.root.appendChild(modalHost);
+    this._shell = {
+      bannersHost,
+      viewHost,
+      modalHost,
+      mountedView: null,
+      authView: null,
+      authMode: null,
+      workspace: null,
+      modalName: null,
+      campsiteRefs: null,
+      toyTimerRefs: null,
+      virtualList: null,
+    };
+
     this.registerServiceWorker();
-    this.render();
+    this.render(RENDER_REGIONS.ALL);
+  }
+
+  destroy() {
+    this._stopToyTimerTick();
+    clearMarkdownCache();
+    if (this._shell?.virtualList) {
+      this._shell.virtualList.destroy();
+      this._shell.virtualList = null;
+    }
+    this._campsiteCanvas = null;
+    this._lastCampsiteNodes = [];
+    if (this._shell) {
+      this._shell.workspace = null;
+      this._shell.campsiteRefs = null;
+      this._shell.toyTimerRefs = null;
+      this._shell.modalName = null;
+    }
   }
 
   registerServiceWorker() {
@@ -543,7 +636,7 @@ export class CampfireApp {
 
   setNotice(kind, text) {
     this.state.notice = text ? { kind, text } : null;
-    this.render();
+    this.render(RENDER_REGIONS.BANNERS);
   }
 
   async initEncryptedCache(options = {}) {
@@ -573,8 +666,10 @@ export class CampfireApp {
         if (computeTimerRemainingMs(active.timer, Date.now()) <= 0) {
           active.timer = { ...active.timer, remainingMs: 0, status: "done", endsAtMs: null };
           this._stopToyTimerTick();
+          this.render(RENDER_REGIONS.TOYS);
+          return;
         }
-        this.render();
+        this.render(RENDER_REGIONS.TOYS_TIMER);
       }, 1000);
     } else if (!isRunning) {
       this._stopToyTimerTick();
@@ -615,7 +710,7 @@ export class CampfireApp {
       this.state.messagesByChannel[channelId] = list;
     }
     this._syncToyTimerTick();
-    this.render();
+    this.render(appendMessage ? (RENDER_REGIONS.TOYS | RENDER_REGIONS.MESSAGES) : RENDER_REGIONS.TOYS);
     return res;
   }
 
@@ -639,7 +734,7 @@ export class CampfireApp {
       this.state.friends = this.state.friends.map((f) =>
         f.id === payload.user_id ? { ...f, presence: payload.status } : f,
       );
-      this.render();
+      this.render(RENDER_REGIONS.RIGHT_RAIL);
     } else if (frame.type === "cek_rotation_required") {
       const reason = typeof payload.reason === "string" && payload.reason.trim() ? payload.reason.trim() : "";
       const reasonSuffix = reason ? ` — ${reason.replaceAll("_", " ")}` : "";
@@ -694,7 +789,8 @@ export class CampfireApp {
           [chId]: nextList,
         };
       }
-      this.setNotice("success", `${displayName} ${formatVisitorBadge(homeDomain)} joined.`);
+      this.state.notice = { kind: "success", text: `${displayName} ${formatVisitorBadge(homeDomain)} joined.` };
+      this.render(RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.BANNERS);
     } else if (frame.type === "guest_left") {
       const chId = payload.channel_id ? String(payload.channel_id) : "";
       const userId = payload.user_id ? String(payload.user_id) : "";
@@ -706,7 +802,8 @@ export class CampfireApp {
           [chId]: this.state.channelMembersByChannel[chId].filter((m) => String(m.id) !== userId),
         };
       }
-      this.setNotice("warning", `${displayName} ${formatVisitorBadge(homeDomain)} left.`);
+      this.state.notice = { kind: "warning", text: `${displayName} ${formatVisitorBadge(homeDomain)} left.` };
+      this.render(RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.BANNERS);
     } else if (frame.type === "peer_suspended") {
       const suspendedDomain = sanitizePeerDomain(payload.peer_domain);
       if (this.state.guestMode) {
@@ -731,26 +828,53 @@ export class CampfireApp {
         }
         this.state.channelMembersByChannel = updatedMembers;
       }
-      this.setNotice(
-        "danger",
-        `Peer ${suspendedDomain || "unknown"} was suspended — visiting guests evicted and key rotation required.`,
-      );
+      this.state.notice = {
+        kind: "danger",
+        text: `Peer ${suspendedDomain || "unknown"} was suspended — visiting guests evicted and key rotation required.`,
+      };
+      this.render(RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.BANNERS);
     } else if (frame.type === "dm_thread_created" || frame.type === "dm_members_updated") {
       this._upsertDmThread(payload);
-      this.render();
+      this.render(
+        RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          (this.state.modal === "group_members" ? RENDER_REGIONS.MODAL : 0),
+      );
     } else if (frame.type === "dm_removed") {
-      const removedId = payload.dm_id || payload.channel_id;
-      if (removedId) {
-        this.state.dms = this.state.dms.filter(
-          (d) => d.id !== removedId && d.channelId !== removedId,
+      const removedIds = new Set();
+      if (payload.dm_id) removedIds.add(payload.dm_id);
+      if (payload.channel_id) removedIds.add(payload.channel_id);
+      if (removedIds.size > 0) {
+        const matched = this.state.dms.filter(
+          (d) => removedIds.has(d.id) || removedIds.has(d.channelId),
         );
-        delete this.state.messagesByChannel[removedId];
-        delete this.state.toysByChannel[removedId];
-        if (this.state.activeChannelId === removedId) {
+        for (const d of matched) {
+          if (d.id) removedIds.add(d.id);
+          if (d.channelId) removedIds.add(d.channelId);
+        }
+        this.state.dms = this.state.dms.filter(
+          (d) => !removedIds.has(d.id) && !removedIds.has(d.channelId),
+        );
+        for (const id of removedIds) {
+          delete this.state.messagesByChannel[id];
+          delete this.state.toysByChannel[id];
+          this._shell?.virtualList?.clearChannel(id);
+        }
+        clearMarkdownCache();
+        const activeChanged = removedIds.has(this.state.activeChannelId);
+        if (activeChanged) {
           this.state.activeChannelId = this.state.channels[0]?.id ?? this.state.dms[0]?.channelId ?? null;
         }
         this._syncToyTimerTick();
-        this.render();
+        this.render(
+          RENDER_REGIONS.SIDEBAR |
+            RENDER_REGIONS.HEADER |
+            RENDER_REGIONS.MESSAGES |
+            RENDER_REGIONS.TOYS |
+            (activeChanged ? RENDER_REGIONS.COMPOSER : 0) |
+            RENDER_REGIONS.RIGHT_RAIL |
+            (this.state.modal === "group_members" ? RENDER_REGIONS.MODAL : 0),
+        );
       }
     } else if (frame.type === "jukebox_updated") {
       const chId = payload.channel_id || "__global__";
@@ -758,12 +882,10 @@ export class CampfireApp {
       if (payload.action === "deleted" && payload.track_id) {
         this.state.jukeboxTracksByChannel[chId] = existing.filter((t) => t.id !== payload.track_id);
       }
-      this.render();
     } else if (frame.type === "custom_room_updated") {
       if (payload.action === "deleted" && payload.scene_id) {
         this.state.customRooms = this.state.customRooms.filter((r) => r.scene_id !== payload.scene_id);
       }
-      this.render();
     } else if (frame.type === "channel_updated") {
       const chObj =
         payload.channel && typeof payload.channel === "object"
@@ -787,12 +909,16 @@ export class CampfireApp {
             aiAgents: incomingAi !== null ? incomingAi : this._getChannelAiAgents(c),
           };
         });
-        this.render();
+        this.render(
+          chId === this.state.activeChannelId
+            ? RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MESSAGES
+            : RENDER_REGIONS.SIDEBAR,
+        );
       }
     } else if (frame.type === "server_settings_updated") {
       if (typeof payload.ai_agents_enabled === "boolean") {
         this.state.aiAgentsEnabled = payload.ai_agents_enabled;
-        this.render();
+        if (this.state.modal === "ai_agents") this.render(RENDER_REGIONS.MODAL);
       }
     } else if (
       frame.type === "ai_memory_request" ||
@@ -838,7 +964,7 @@ export class CampfireApp {
           },
         };
       }
-      this.render();
+      if (this.state.modal === "ai_agents") this.render(RENDER_REGIONS.MODAL);
     }
   }
 
@@ -868,14 +994,14 @@ export class CampfireApp {
     }
     this.state.aiMemoryModalAgent = agent ? normalizeAiAgentBadge(agent) : null;
     this.state.modal = "ai_agents";
-    this.render();
+    this.render(RENDER_REGIONS.MODAL);
   }
 
   async requestViewAiMemories(botId, { refresh = false } = {}) {
     const id = String(botId || "").trim();
     if (!id) return null;
     this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: true };
-    this.render();
+    this.render(RENDER_REGIONS.MODAL);
     try {
       const res = await this.api.viewMyAiMemories(id, { refresh });
       const status = res?.status === "fulfilled" ? "fulfilled" : "pending";
@@ -916,7 +1042,7 @@ export class CampfireApp {
       return null;
     } finally {
       this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: false };
-      this.render();
+      this.render(RENDER_REGIONS.MODAL);
     }
   }
 
@@ -924,7 +1050,7 @@ export class CampfireApp {
     const id = String(botId || "").trim();
     if (!id) return null;
     this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: true };
-    this.render();
+    this.render(RENDER_REGIONS.MODAL);
     try {
       const res = await this.api.forgetMyAiMemories(id);
       const status = res?.status === "fulfilled" ? "fulfilled" : "pending";
@@ -959,7 +1085,7 @@ export class CampfireApp {
       return null;
     } finally {
       this.state.aiMemoryLoading = { ...this.state.aiMemoryLoading, [id]: false };
-      this.render();
+      this.render(RENDER_REGIONS.MODAL);
     }
   }
 
@@ -996,7 +1122,17 @@ export class CampfireApp {
       this.state.activeChannelId = newDm.channelId;
       this.state.groupDraftMemberIds = [];
       this.state.modal = null;
-      this.setNotice("success", `Created group DM (${newDm.memberCount} members).`);
+      this.state.notice = { kind: "success", text: `Created group DM (${newDm.memberCount} members).` };
+      this.render(
+        RENDER_REGIONS.BANNERS |
+          RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          RENDER_REGIONS.MESSAGES |
+          RENDER_REGIONS.TOYS |
+          RENDER_REGIONS.RIGHT_RAIL |
+          RENDER_REGIONS.COMPOSER |
+          RENDER_REGIONS.MODAL,
+      );
       return;
     }
     try {
@@ -1008,7 +1144,17 @@ export class CampfireApp {
       }
       this.state.groupDraftMemberIds = [];
       this.state.modal = null;
-      this.setNotice("success", "Group DM created.");
+      this.state.notice = { kind: "success", text: "Group DM created." };
+      this.render(
+        RENDER_REGIONS.BANNERS |
+          RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          RENDER_REGIONS.MESSAGES |
+          RENDER_REGIONS.TOYS |
+          RENDER_REGIONS.RIGHT_RAIL |
+          RENDER_REGIONS.COMPOSER |
+          RENDER_REGIONS.MODAL,
+      );
     } catch (err) {
       this.setNotice("danger", formatFederationError(err, "Failed to create group DM."));
     }
@@ -1039,7 +1185,8 @@ export class CampfireApp {
       };
       this.state.friends = [...this.state.friends, friend];
       this.state.friendHandleInput = "";
-      this.setNotice("success", `Friend request sent to ${canonical}.`);
+      this.state.notice = { kind: "success", text: `Friend request sent to ${canonical}.` };
+      this.render(RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.BANNERS);
       return friend;
     }
     try {
@@ -1066,7 +1213,8 @@ export class CampfireApp {
         ? this.state.friends.map((f) => (f.id === entry.id || f.handle === entry.handle ? entry : f))
         : [...this.state.friends, entry];
       this.state.friendHandleInput = "";
-      this.setNotice("success", `Friend request sent to ${canonical}.`);
+      this.state.notice = { kind: "success", text: `Friend request sent to ${canonical}.` };
+      this.render(RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.BANNERS);
       return res;
     } catch (err) {
       this.setNotice("danger", formatFederationError(err, "Failed to send friend request."));
@@ -1084,7 +1232,14 @@ export class CampfireApp {
       const existing = this.state.dms.find((d) => !d.is_group && d.handle === friend.handle);
       if (existing) {
         this.state.activeChannelId = existing.channelId;
-        this.render();
+        this.render(
+          RENDER_REGIONS.SIDEBAR |
+            RENDER_REGIONS.HEADER |
+            RENDER_REGIONS.MESSAGES |
+            RENDER_REGIONS.TOYS |
+            RENDER_REGIONS.RIGHT_RAIL |
+            RENDER_REGIONS.COMPOSER,
+        );
         return existing;
       }
       const dm = normalizeDmThread(
@@ -1108,7 +1263,14 @@ export class CampfireApp {
       );
       this.state.dms = [...this.state.dms, dm];
       this.state.activeChannelId = dm.channelId;
-      this.render();
+      this.render(
+        RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          RENDER_REGIONS.MESSAGES |
+          RENDER_REGIONS.TOYS |
+          RENDER_REGIONS.RIGHT_RAIL |
+          RENDER_REGIONS.COMPOSER,
+      );
       return dm;
     }
     try {
@@ -1120,7 +1282,14 @@ export class CampfireApp {
         this._upsertDmThread(created);
         this.state.activeChannelId = normalized.channelId;
       }
-      this.render();
+      this.render(
+        RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          RENDER_REGIONS.MESSAGES |
+          RENDER_REGIONS.TOYS |
+          RENDER_REGIONS.RIGHT_RAIL |
+          RENDER_REGIONS.COMPOSER,
+      );
       return created;
     } catch (err) {
       this.setNotice("danger", formatFederationError(err, "Failed to open direct message."));
@@ -1155,7 +1324,14 @@ export class CampfireApp {
       await this.enterGuestChannel(channelId);
     }
     this._syncToyTimerTick();
-    this.render();
+    this.render(
+      RENDER_REGIONS.SIDEBAR |
+        RENDER_REGIONS.HEADER |
+        RENDER_REGIONS.MESSAGES |
+        RENDER_REGIONS.TOYS |
+        RENDER_REGIONS.RIGHT_RAIL |
+        RENDER_REGIONS.COMPOSER,
+    );
   }
 
   async _refreshChannelEnvelopesAndMessages(channelId) {
@@ -1178,7 +1354,7 @@ export class CampfireApp {
             reactions: [],
           })),
         };
-        this.render();
+        this.render(RENDER_REGIONS.MESSAGES);
       }
     } catch {
       // Ignore transient refresh failures.
@@ -1204,7 +1380,7 @@ export class CampfireApp {
           `Waiting for room members to rotate channel key to epoch ${Number(enterRes.current_key_epoch ?? 0) + 1} for zero-history access.`,
         );
       }
-      this.render();
+      this.render(RENDER_REGIONS.MESSAGES | RENDER_REGIONS.RIGHT_RAIL);
       return enterRes;
     } catch (err) {
       this.setNotice("danger", formatFederationError(err, "Unable to enter federated channel."));
@@ -1218,7 +1394,7 @@ export class CampfireApp {
       return;
     }
     this.state.modal = "campsite";
-    this.render();
+    this.render(RENDER_REGIONS.MODAL);
     if (this.state.campsiteCards.length === 0 && !this.state.campsiteLoading && !this.state.demoMode) {
       await this.refreshCampsiteDirectory();
     }
@@ -1227,7 +1403,11 @@ export class CampfireApp {
   async refreshCampsiteDirectory({ verifierFn = null } = {}) {
     this.state.campsiteLoading = true;
     this.state.campsiteError = "";
-    this.render();
+    this.render(
+      this.state.modal === "campsite" && this._shell?.campsiteRefs
+        ? RENDER_REGIONS.CAMPSITE_BODY
+        : RENDER_REGIONS.MODAL,
+    );
     try {
       const source = this.state.campsiteSource;
       const rawEntries = [];
@@ -1331,7 +1511,11 @@ export class CampfireApp {
         err?.message || "Failed to load Campfire discovery directory.";
     } finally {
       this.state.campsiteLoading = false;
-      this.render();
+      this.render(
+        this.state.modal === "campsite" && this._shell?.campsiteRefs
+          ? RENDER_REGIONS.CAMPSITE_BODY
+          : RENDER_REGIONS.MODAL,
+      );
     }
   }
 
@@ -1354,7 +1538,7 @@ export class CampfireApp {
     const ok = await this.visitPortal(existing);
     if (ok && this.state.modal === "campsite") {
       this.state.modal = null;
-      this.render();
+      this.render(RENDER_REGIONS.MODAL);
     }
     return ok;
   }
@@ -1381,21 +1565,9 @@ export class CampfireApp {
     this._lastCampsiteNodes = rendered.nodes || [];
   }
 
-  renderCampsiteModal(close) {
-    const filtered = filterDirectoryCards(this.state.campsiteCards, {
-      query: this.state.campsiteQuery,
-      tag: this.state.campsiteTag,
-      theme: this.state.campsiteTheme,
-      minOpenSeats: this.state.campsiteMinOpenSeats,
-    });
-    const selectedEntry =
-      filtered.find((e) => e.domain === this.state.campsiteSelectedDomain) || filtered[0] || null;
-    if (selectedEntry && selectedEntry.domain !== this.state.campsiteSelectedDomain) {
-      this.state.campsiteSelectedDomain = selectedEntry.domain;
-    }
-
+  _mountCampsiteModal(close) {
     const applyFilters = () => {
-      this.render();
+      this.render(RENDER_REGIONS.CAMPSITE_BODY);
     };
     const handleFilterKey = (e) => {
       if (e.key === "Enter") {
@@ -1465,112 +1637,287 @@ export class CampfireApp {
       onKeyDown: handleFilterKey,
     });
 
+    const srcNeighborhoodBtn = el(
+      "button",
+      {
+        type: "button",
+        className: this.state.campsiteSource === "neighborhood" ? "primary" : "",
+        onClick: () => {
+          this.state.campsiteSource = "neighborhood";
+          void this.refreshCampsiteDirectory();
+        },
+      },
+      ["Neighborhood (1–2 hops)"],
+    );
+    const srcNexusBtn = el(
+      "button",
+      {
+        type: "button",
+        className: this.state.campsiteSource === "nexus" ? "primary" : "",
+        onClick: () => {
+          this.state.campsiteSource = "nexus";
+          this.render(RENDER_REGIONS.CAMPSITE_BODY);
+        },
+      },
+      ["Nexus / Campsite Relay"],
+    );
+    const viewMapBtn = el(
+      "button",
+      {
+        type: "button",
+        className: this.state.campsiteView === "map" ? "primary" : "",
+        onClick: () => {
+          this.state.campsiteView = "map";
+          this.render(RENDER_REGIONS.CAMPSITE_BODY);
+        },
+      },
+      ["2D Constellation Map"],
+    );
+    const viewListBtn = el(
+      "button",
+      {
+        type: "button",
+        className: this.state.campsiteView !== "map" ? "primary" : "",
+        onClick: () => {
+          this.state.campsiteView = "list";
+          this.render(RENDER_REGIONS.CAMPSITE_BODY);
+        },
+      },
+      ["Searchable List"],
+    );
+
+    const nexusRow = el("div", { className: "campsite-relay-row hidden" }, [
+      relayInput,
+      el(
+        "button",
+        {
+          type: "button",
+          className: "primary",
+          onClick: () => {
+            void this.refreshCampsiteDirectory();
+          },
+        },
+        ["Load"],
+      ),
+    ]);
+    const neighborhoodStatsSpan = el("span", { className: "muted" }, [""]);
+    const neighborhoodRow = el("div", { className: "row-inline" }, [
+      el(
+        "button",
+        {
+          type: "button",
+          onClick: () => {
+            void this.refreshCampsiteDirectory();
+          },
+        },
+        ["Refresh Neighborhood"],
+      ),
+      neighborhoodStatsSpan,
+    ]);
+
+    const errorHost = el("div", { className: "campsite-error-host" });
+    const resultsHost = el("div", { className: "campsite-results-host" });
+    const previewHost = el("div", { className: "campsite-preview-host" });
+
+    this._shell.campsiteRefs = {
+      srcNeighborhoodBtn,
+      srcNexusBtn,
+      viewMapBtn,
+      viewListBtn,
+      nexusRow,
+      neighborhoodRow,
+      neighborhoodStatsSpan,
+      relayInput,
+      queryInput,
+      tagInput,
+      themeInput,
+      seatsInput,
+      errorHost,
+      resultsHost,
+      previewHost,
+      canvasActive: false,
+      close,
+    };
+
+    this._patchCampsiteBody();
+
+    return [
+      el("div", { className: "campsite-toolbar" }, [
+        el("div", { className: "row-inline" }, [srcNeighborhoodBtn, srcNexusBtn]),
+        el("div", { className: "row-inline" }, [viewMapBtn, viewListBtn]),
+      ]),
+      nexusRow,
+      neighborhoodRow,
+      el("div", { className: "campsite-filters" }, [
+        queryInput,
+        tagInput,
+        themeInput,
+        seatsInput,
+        el("button", { type: "button", onClick: applyFilters }, ["Filter"]),
+      ]),
+      errorHost,
+      resultsHost,
+      previewHost,
+    ];
+  }
+
+  _patchCampsiteBody() {
+    const refs = this._shell?.campsiteRefs;
+    if (!refs) return;
+    const filtered = filterDirectoryCards(this.state.campsiteCards, {
+      query: this.state.campsiteQuery,
+      tag: this.state.campsiteTag,
+      theme: this.state.campsiteTheme,
+      minOpenSeats: this.state.campsiteMinOpenSeats,
+    });
+    const selectedEntry =
+      filtered.find((e) => e.domain === this.state.campsiteSelectedDomain) || filtered[0] || null;
+    if (selectedEntry && selectedEntry.domain !== this.state.campsiteSelectedDomain) {
+      this.state.campsiteSelectedDomain = selectedEntry.domain;
+    }
+
     const isMap = this.state.campsiteView === "map";
-    let mainArea;
+    const isNexus = this.state.campsiteSource === "nexus";
+
+    refs.srcNeighborhoodBtn.className = !isNexus ? "primary" : "";
+    refs.srcNexusBtn.className = isNexus ? "primary" : "";
+    refs.viewMapBtn.className = isMap ? "primary" : "";
+    refs.viewListBtn.className = !isMap ? "primary" : "";
+    refs.nexusRow.className = isNexus ? "campsite-relay-row" : "campsite-relay-row hidden";
+    refs.neighborhoodRow.className = !isNexus ? "row-inline" : "row-inline hidden";
+    refs.neighborhoodStatsSpan.textContent = `${filtered.length} shown · ${this.state.campsiteEdges.length} mutual portals`;
+
+    syncInputValue(refs.relayInput, this.state.campsiteRelayUrl);
+    syncInputValue(refs.queryInput, this.state.campsiteQuery);
+    syncInputValue(refs.tagInput, this.state.campsiteTag);
+    syncInputValue(refs.themeInput, this.state.campsiteTheme);
+    syncInputValue(refs.seatsInput, this.state.campsiteMinOpenSeats);
+
+    replaceChildrenSafe(
+      refs.errorHost,
+      this.state.campsiteError
+        ? [el("div", { className: "banner danger" }, [this.state.campsiteError])]
+        : [],
+    );
+
     if (this.state.campsiteLoading) {
       this._campsiteCanvas = null;
-      mainArea = el("div", { className: "campsite-empty muted" }, ["Loading verified server cards..."]);
+      refs.canvasActive = false;
+      replaceChildrenSafe(refs.resultsHost, [
+        el("div", { className: "campsite-empty muted" }, ["Loading verified server cards..."]),
+      ]);
     } else if (filtered.length === 0) {
       this._campsiteCanvas = null;
-      mainArea = el("div", { className: "campsite-empty muted" }, [
-        this.state.campsiteCards.length === 0
-          ? "No listed communities loaded yet. Click Load to query the selected source."
-          : "No communities match the active filters.",
+      refs.canvasActive = false;
+      replaceChildrenSafe(refs.resultsHost, [
+        el("div", { className: "campsite-empty muted" }, [
+          this.state.campsiteCards.length === 0
+            ? "No listed communities loaded yet. Click Load to query the selected source."
+            : "No communities match the active filters.",
+        ]),
       ]);
     } else if (isMap) {
-      const canvas = el("canvas", {
-        className: "campsite-canvas",
-        width: "640",
-        height: "300",
-        role: "img",
-        "aria-label": "2D Campsite Constellation Map",
-        onClick: (e) => {
-          const rect = canvas.getBoundingClientRect?.();
-          if (!rect || rect.width <= 0 || rect.height <= 0) return;
-          const x = ((e.clientX - rect.left) / rect.width) * Number(canvas.width || 640);
-          const y = ((e.clientY - rect.top) / rect.height) * Number(canvas.height || 300);
-          let hit = null;
-          let bestDist = Infinity;
-          for (const node of this._lastCampsiteNodes || []) {
-            const dx = x - node.x;
-            const dy = y - node.y;
-            const d = Math.hypot(dx, dy);
-            if (d <= node.radius + 10 && d < bestDist) {
-              bestDist = d;
-              hit = node;
+      if (!refs.canvasActive || !this._campsiteCanvas) {
+        const canvas = el("canvas", {
+          className: "campsite-canvas",
+          width: "640",
+          height: "300",
+          role: "img",
+          "aria-label": "2D Campsite Constellation Map",
+          onClick: (e) => {
+            const rect = canvas.getBoundingClientRect?.();
+            if (!rect || rect.width <= 0 || rect.height <= 0) return;
+            const x = ((e.clientX - rect.left) / rect.width) * Number(canvas.width || 640);
+            const y = ((e.clientY - rect.top) / rect.height) * Number(canvas.height || 300);
+            let hit = null;
+            let bestDist = Infinity;
+            for (const node of this._lastCampsiteNodes || []) {
+              const dx = x - node.x;
+              const dy = y - node.y;
+              const d = Math.hypot(dx, dy);
+              if (d <= node.radius + 10 && d < bestDist) {
+                bestDist = d;
+                hit = node;
+              }
             }
-          }
-          if (hit) {
-            this.state.campsiteSelectedDomain = hit.domain;
-            this.render();
-          }
-        },
-      });
-      this._campsiteCanvas = canvas;
-      mainArea = el("div", { className: "campsite-map-wrap" }, [canvas]);
+            if (hit) {
+              this.state.campsiteSelectedDomain = hit.domain;
+              this.render(RENDER_REGIONS.CAMPSITE_BODY);
+            }
+          },
+        });
+        this._campsiteCanvas = canvas;
+        refs.canvasActive = true;
+        replaceChildrenSafe(refs.resultsHost, [
+          el("div", { className: "campsite-map-wrap" }, [canvas]),
+        ]);
+      }
     } else {
       this._campsiteCanvas = null;
-      mainArea = el(
-        "div",
-        { className: "campsite-list" },
-        filtered.map((entry) => {
-          const c = entry.card;
-          const stats = summarizeCardRooms(c);
-          const safeDomain = sanitizePeerDomain(c.domain) || "unknown";
-          const safeName = sanitizeRemoteDisplay(c.community_name || safeDomain, 120);
-          const safeDesc = sanitizeRemoteDisplay(c.description || "", 200);
-          const active = selectedEntry && entry.domain === selectedEntry.domain;
-          const hopLabel = entry.isLocal ? "Home" : `Hop ${entry.hop_distance || 1}`;
-          const isUnverifiedGossip = Boolean(
-            entry.unverifiedGossip ||
-              (!entry.isLocal && entry.source === "neighborhood" && !entry.signatureVerified),
-          );
-          return el(
-            "button",
-            {
-              type: "button",
-              className: active ? "campsite-list-item active" : "campsite-list-item",
-              onClick: () => {
-                this.state.campsiteSelectedDomain = entry.domain;
-                this.render();
+      refs.canvasActive = false;
+      replaceChildrenSafe(refs.resultsHost, [
+        el(
+          "div",
+          { className: "campsite-list" },
+          filtered.map((entry) => {
+            const c = entry.card;
+            const stats = summarizeCardRooms(c);
+            const safeDomain = sanitizePeerDomain(c.domain) || "unknown";
+            const safeName = sanitizeRemoteDisplay(c.community_name || safeDomain, 120);
+            const safeDesc = sanitizeRemoteDisplay(c.description || "", 200);
+            const active = selectedEntry && entry.domain === selectedEntry.domain;
+            const hopLabel = entry.isLocal ? "Home" : `Hop ${entry.hop_distance || 1}`;
+            const isUnverifiedGossip = Boolean(
+              entry.unverifiedGossip ||
+                (!entry.isLocal && entry.source === "neighborhood" && !entry.signatureVerified),
+            );
+            return el(
+              "button",
+              {
+                type: "button",
+                className: active ? "campsite-list-item active" : "campsite-list-item",
+                onClick: () => {
+                  this.state.campsiteSelectedDomain = entry.domain;
+                  this.render(RENDER_REGIONS.CAMPSITE_BODY);
+                },
               },
-            },
-            [
-              el("div", { className: "campsite-list-head" }, [
-                el("span", { className: "campsite-list-name" }, [safeName]),
-                el("span", { className: "badge" }, [hopLabel]),
-                !entry.signatureVerified
-                  ? el(
-                      "span",
-                      {
-                        className: "badge warning",
-                        title:
-                          "Browser JS does not run native ML-DSA-65 verification unless a PQ verifier hook is configured.",
-                      },
-                      ["Unverified in browser"],
-                    )
-                  : el("span", { className: "badge live" }, ["Signature verified"]),
-                isUnverifiedGossip
-                  ? el(
-                      "span",
-                      {
-                        className: "badge warning",
-                        title:
-                          "Non-local neighborhood gossip card was not PQ-signature verified in this browser.",
-                      },
-                      ["Unverified gossip"],
-                    )
-                  : null,
-                el("span", { className: stats.openSeats > 0 ? "badge live" : "badge" }, [
-                  `${stats.totalOccupants}/${stats.totalCapacity} seated`,
+              [
+                el("div", { className: "campsite-list-head" }, [
+                  el("span", { className: "campsite-list-name" }, [safeName]),
+                  el("span", { className: "badge" }, [hopLabel]),
+                  !entry.signatureVerified
+                    ? el(
+                        "span",
+                        {
+                          className: "badge warning",
+                          title:
+                            "Browser JS does not run native ML-DSA-65 verification unless a PQ verifier hook is configured.",
+                        },
+                        ["Unverified in browser"],
+                      )
+                    : el("span", { className: "badge live" }, ["Signature verified"]),
+                  isUnverifiedGossip
+                    ? el(
+                        "span",
+                        {
+                          className: "badge warning",
+                          title:
+                            "Non-local neighborhood gossip card was not PQ-signature verified in this browser.",
+                        },
+                        ["Unverified gossip"],
+                      )
+                    : null,
+                  el("span", { className: stats.openSeats > 0 ? "badge live" : "badge" }, [
+                    `${stats.totalOccupants}/${stats.totalCapacity} seated`,
+                  ]),
                 ]),
-              ]),
-              el("div", { className: "muted campsite-list-domain" }, [safeDomain]),
-              safeDesc ? el("div", { className: "campsite-list-desc" }, [safeDesc]) : null,
-            ],
-          );
-        }),
-      );
+                el("div", { className: "muted campsite-list-domain" }, [safeDomain]),
+                safeDesc ? el("div", { className: "campsite-list-desc" }, [safeDesc]) : null,
+              ],
+            );
+          }),
+        ),
+      ]);
     }
 
     let previewPanel = null;
@@ -1721,109 +2068,16 @@ export class CampfireApp {
                   ),
                 ])
               : null,
-          el("button", { type: "button", onClick: close }, ["Close"]),
+          el("button", { type: "button", onClick: refs.close }, ["Close"]),
         ]),
       ]);
     }
+    replaceChildrenSafe(refs.previewHost, previewPanel ? [previewPanel] : []);
+    this._drawCampsiteCanvas();
+  }
 
-    return [
-      el("div", { className: "campsite-toolbar" }, [
-        el("div", { className: "row-inline" }, [
-          el(
-            "button",
-            {
-              type: "button",
-              className: this.state.campsiteSource === "neighborhood" ? "primary" : "",
-              onClick: () => {
-                this.state.campsiteSource = "neighborhood";
-                void this.refreshCampsiteDirectory();
-              },
-            },
-            ["Neighborhood (1–2 hops)"],
-          ),
-          el(
-            "button",
-            {
-              type: "button",
-              className: this.state.campsiteSource === "nexus" ? "primary" : "",
-              onClick: () => {
-                this.state.campsiteSource = "nexus";
-                this.render();
-              },
-            },
-            ["Nexus / Campsite Relay"],
-          ),
-        ]),
-        el("div", { className: "row-inline" }, [
-          el(
-            "button",
-            {
-              type: "button",
-              className: isMap ? "primary" : "",
-              onClick: () => {
-                this.state.campsiteView = "map";
-                this.render();
-              },
-            },
-            ["2D Constellation Map"],
-          ),
-          el(
-            "button",
-            {
-              type: "button",
-              className: !isMap ? "primary" : "",
-              onClick: () => {
-                this.state.campsiteView = "list";
-                this.render();
-              },
-            },
-            ["Searchable List"],
-          ),
-        ]),
-      ]),
-      this.state.campsiteSource === "nexus"
-        ? el("div", { className: "campsite-relay-row" }, [
-            relayInput,
-            el(
-              "button",
-              {
-                type: "button",
-                className: "primary",
-                onClick: () => {
-                  void this.refreshCampsiteDirectory();
-                },
-              },
-              ["Load"],
-            ),
-          ])
-        : el("div", { className: "row-inline" }, [
-            el(
-              "button",
-              {
-                type: "button",
-                onClick: () => {
-                  void this.refreshCampsiteDirectory();
-                },
-              },
-              ["Refresh Neighborhood"],
-            ),
-            el("span", { className: "muted" }, [
-              `${filtered.length} shown · ${this.state.campsiteEdges.length} mutual portals`,
-            ]),
-          ]),
-      el("div", { className: "campsite-filters" }, [
-        queryInput,
-        tagInput,
-        themeInput,
-        seatsInput,
-        el("button", { type: "button", onClick: applyFilters }, ["Filter"]),
-      ]),
-      this.state.campsiteError
-        ? el("div", { className: "banner danger" }, [this.state.campsiteError])
-        : null,
-      mainArea,
-      previewPanel,
-    ];
+  renderCampsiteModal(close) {
+    return this._mountCampsiteModal(close);
   }
 
   async visitPortal(peerInput) {
@@ -1939,6 +2193,8 @@ export class CampfireApp {
       };
 
       // 6. Disconnect home WS while visiting peer; switch active API & WS to guest session.
+      this._shell?.virtualList?.resetAll();
+      clearMarkdownCache();
       homeWs.disconnect();
       this.api = peerApi;
       this.ws = new CampfireWsClient({
@@ -1947,7 +2203,7 @@ export class CampfireApp {
         onEvent: (frame) => this.handleWsEvent(frame),
         onStatus: (status) => {
           this.state.wsStatus = status;
-          this.render();
+          this.render(RENDER_REGIONS.PROFILE_FOOTER);
         },
         onClose: (event) => {
           if (event?.code === 4403) {
@@ -1981,6 +2237,8 @@ export class CampfireApp {
       this.state.toysByChannel = {};
       this.state.channelMembersByChannel = {};
       this.state.modal = null;
+      this.state.toysOpen = false;
+      this._stopToyTimerTick();
       this.state.channels = accessible.map((c) => ({
         id: c.id,
         name: sanitizeRemoteDisplay(c.name, 64) || "channel",
@@ -1999,10 +2257,11 @@ export class CampfireApp {
       if (this.state.activeChannelId) {
         await this.enterGuestChannel(this.state.activeChannelId);
       }
-      this.setNotice(
-        "success",
-        `Visiting ${peer.community_name} (${peer.domain}) as ${formatVisitorBadge(guestHomeDomain)}.`,
-      );
+      this.state.notice = {
+        kind: "success",
+        text: `Visiting ${peer.community_name} (${peer.domain}) as ${formatVisitorBadge(guestHomeDomain)}.`,
+      };
+      this.render(RENDER_REGIONS.ALL);
       return true;
     } catch (err) {
       this.setNotice("danger", formatFederationError(err, "Failed to visit federated portal."));
@@ -2026,6 +2285,8 @@ export class CampfireApp {
     const saved = this._homeSession;
     this._homeSession = null;
 
+    this._shell?.virtualList?.resetAll();
+    clearMarkdownCache();
     this.state.guestMode = false;
     this.state.guestPeer = null;
     this.state.guestEnteredChannelIds = [];
@@ -2056,7 +2317,8 @@ export class CampfireApp {
         this.ws.connect();
       }
     }
-    this.setNotice(noticeKind, noticeText);
+    this.state.notice = noticeText ? { kind: noticeKind, text: noticeText } : null;
+    this.render(RENDER_REGIONS.ALL);
   }
 
   handleGuestEvicted(reason = "forbidden") {
@@ -2088,13 +2350,15 @@ export class CampfireApp {
         { id: friend.id, username: friend.username, handle: friend.handle, presence: friend.presence },
       ];
       this._upsertDmThread({ ...dm, dm_id: dm.id, channel_id: dm.channelId, participants: nextParticipants });
-      this.setNotice("success", `Added ${friend.username} to group DM.`);
+      this.state.notice = { kind: "success", text: `Added ${friend.username} to group DM.` };
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MODAL);
       return;
     }
     try {
       const updated = await this.api.addGroupDmMember(dm.id, userId);
       this._upsertDmThread(updated);
-      this.setNotice("success", "Added member (CEK rotation triggered).");
+      this.state.notice = { kind: "success", text: "Added member (CEK rotation triggered)." };
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MODAL);
     } catch (err) {
       this.setNotice("danger", err?.message || "Failed to add member.");
     }
@@ -2103,36 +2367,60 @@ export class CampfireApp {
   async removeMemberOrLeaveGroupDm(dm, targetUserId = this.state.user?.id) {
     if (!dm?.is_group || !targetUserId) return;
     const isSelf = targetUserId === this.state.user?.id;
+    const wipeLocalDm = () => {
+      const removedIds = new Set([dm.id, dm.channelId].filter(Boolean));
+      const matched = this.state.dms.filter(
+        (d) => removedIds.has(d.id) || removedIds.has(d.channelId),
+      );
+      for (const d of matched) {
+        if (d.id) removedIds.add(d.id);
+        if (d.channelId) removedIds.add(d.channelId);
+      }
+      this.state.dms = this.state.dms.filter(
+        (d) => !removedIds.has(d.id) && !removedIds.has(d.channelId),
+      );
+      for (const id of removedIds) {
+        delete this.state.messagesByChannel[id];
+        delete this.state.toysByChannel[id];
+        this._shell?.virtualList?.clearChannel(id);
+      }
+      clearMarkdownCache();
+      const activeChanged = removedIds.has(this.state.activeChannelId);
+      if (activeChanged) {
+        this.state.activeChannelId = this.state.channels[0]?.id ?? this.state.dms[0]?.channelId ?? null;
+        this._syncToyTimerTick();
+      }
+      this.state.modal = null;
+      this.state.notice = { kind: "success", text: "Left group DM." };
+      this.render(
+        RENDER_REGIONS.BANNERS |
+          RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          RENDER_REGIONS.MESSAGES |
+          RENDER_REGIONS.TOYS |
+          (activeChanged ? RENDER_REGIONS.COMPOSER : 0) |
+          RENDER_REGIONS.RIGHT_RAIL |
+          RENDER_REGIONS.MODAL,
+      );
+    };
     if (this.state.demoMode) {
       if (isSelf) {
-        this.state.dms = this.state.dms.filter((d) => d.id !== dm.id);
-        delete this.state.messagesByChannel[dm.channelId];
-        delete this.state.toysByChannel[dm.channelId];
-        if (this.state.activeChannelId === dm.channelId) {
-          this.state.activeChannelId = this.state.channels[0]?.id ?? this.state.dms[0]?.channelId ?? null;
-        }
-        this.state.modal = null;
-        this.setNotice("success", "Left group DM.");
+        wipeLocalDm();
         return;
       }
       const nextParticipants = dm.participants.filter((p) => p.id !== targetUserId);
       this._upsertDmThread({ ...dm, dm_id: dm.id, channel_id: dm.channelId, participants: nextParticipants });
-      this.setNotice("success", "Removed member from group DM.");
+      this.state.notice = { kind: "success", text: "Removed member from group DM." };
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MODAL);
       return;
     }
     try {
       await this.api.removeGroupDmMember(dm.id, targetUserId);
       if (isSelf) {
-        this.state.dms = this.state.dms.filter((d) => d.id !== dm.id);
-        delete this.state.messagesByChannel[dm.channelId];
-        delete this.state.toysByChannel[dm.channelId];
-        if (this.state.activeChannelId === dm.channelId) {
-          this.state.activeChannelId = this.state.channels[0]?.id ?? this.state.dms[0]?.channelId ?? null;
-        }
-        this.state.modal = null;
-        this.setNotice("success", "Left group DM.");
+        wipeLocalDm();
       } else {
-        this.setNotice("success", "Removed member (CEK rotation triggered).");
+        this.state.notice = { kind: "success", text: "Removed member (CEK rotation triggered)." };
+        this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MODAL);
       }
     } catch (err) {
       this.setNotice("danger", err?.message || "Failed to update group DM members.");
@@ -2216,7 +2504,7 @@ export class CampfireApp {
       }
       this.ws.connect();
     }
-    this.render();
+    this.render(RENDER_REGIONS.ALL);
   }
 
   async logout() {
@@ -2228,6 +2516,8 @@ export class CampfireApp {
       // Proceed with local wipe regardless of server reachability.
     }
     this._stopToyTimerTick();
+    this._shell?.virtualList?.resetAll();
+    clearMarkdownCache();
     this.ws.disconnect();
     await this.livekit.leave();
     this.api.clearTokens();
@@ -2277,11 +2567,28 @@ export class CampfireApp {
     this.state.channelMembersByChannel = {};
     this.state.friendHandleInput = "";
     this._homeSession = null;
+    this.state.wsStatus = "closed";
+    this.state.campsiteSource = "neighborhood";
+    this.state.campsiteView = "map";
+    this.state.campsiteRelayUrl = "";
+    this.state.campsiteQuery = "";
+    this.state.campsiteTag = "";
+    this.state.campsiteTheme = "";
+    this.state.campsiteMinOpenSeats = "";
+    this.state.campsiteCards = [];
+    this.state.campsiteEdges = [];
+    this.state.campsiteSelectedDomain = "";
+    this.state.campsiteLoading = false;
+    this.state.campsiteError = "";
+    this.state.campsiteTotal = 0;
+    this._campsiteCanvas = null;
+    this._lastCampsiteNodes = [];
     this.state.call = this.livekit.getState();
     this.state.view = "auth";
     this.state.modal = null;
     this.state.demoMode = false;
-    this.setNotice("success", "Signed out and wiped encrypted local cache.");
+    this.state.notice = { kind: "success", text: "Signed out and wiped encrypted local cache." };
+    this.render(RENDER_REGIONS.ALL);
   }
 
   async openVerifyModal(peerUserId = null) {
@@ -2292,7 +2599,8 @@ export class CampfireApp {
       this.state.verifyFingerprint = "";
       this.state.verifyError = message;
       this.state.modal = "verify";
-      this.setNotice("warning", message);
+      this.state.notice = { kind: "warning", text: message };
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.MODAL);
     };
 
     const selfId = this.state.user?.id ? String(this.state.user.id) : "";
@@ -2353,7 +2661,7 @@ export class CampfireApp {
       this.state.verifyFingerprint = fp;
       this.state.verifyError = "";
       this.state.modal = "verify";
-      this.render();
+      this.render(RENDER_REGIONS.MODAL);
     } catch (err) {
       failClosed(
         `Safety fingerprint unavailable: failed to load peer identity keys (${err?.message || "network error"}).`,
@@ -2378,6 +2686,7 @@ export class CampfireApp {
     if (raw === "/verify") {
       this.state.composerText = "";
       this.state.commandMatches = [];
+      this.render(RENDER_REGIONS.COMPOSER);
       await this.openVerifyModal();
       return;
     }
@@ -2385,7 +2694,7 @@ export class CampfireApp {
       this.state.composerText = "";
       this.state.commandMatches = [];
       this.state.modal = "themes";
-      this.render();
+      this.render(RENDER_REGIONS.COMPOSER | RENDER_REGIONS.MODAL);
       return;
     }
     if (raw === "/status") {
@@ -2397,6 +2706,7 @@ export class CampfireApp {
         true,
         `PQ Provider: **${pq.available ? "ACTIVE" : "UNAVAILABLE (fail-closed)"}** | WSS: \`${this.state.wsStatus}\``,
       );
+      this.render(RENDER_REGIONS.COMPOSER);
       return;
     }
     if (raw.startsWith("/poll ")) {
@@ -2417,6 +2727,7 @@ export class CampfireApp {
             votedOptionId: null,
           },
         });
+        this.render(RENDER_REGIONS.COMPOSER);
         return;
       }
     }
@@ -2428,6 +2739,7 @@ export class CampfireApp {
         true,
         "Commands: `/help`, `/poll Question | A | B`, `/verify`, `/theme`, `/status`, `/me <action>`",
       );
+      this.render(RENDER_REGIONS.COMPOSER);
       return;
     }
 
@@ -2450,7 +2762,7 @@ export class CampfireApp {
     }
     this.state.composerText = "";
     this.state.commandMatches = [];
-    this.render();
+    this.render(RENDER_REGIONS.COMPOSER);
   }
 
   appendLocalMessage(author, isBot, text, extra = {}) {
@@ -2469,7 +2781,7 @@ export class CampfireApp {
       ...extra,
     });
     this.state.messagesByChannel[chId] = list;
-    this.render();
+    this.render(RENDER_REGIONS.MESSAGES);
   }
 
   async handleAvatarFile(file) {
@@ -2484,7 +2796,16 @@ export class CampfireApp {
       if (!this.state.demoMode && this.api.getAccessToken()) {
         await this.api.uploadMyAvatar(result.base64);
       }
-      this.setNotice("success", `Avatar cropped to ${result.width}×${result.height} ${result.mime} (${Math.round(result.sizeBytes / 1024)} KiB, EXIF stripped).`);
+      this.state.notice = {
+        kind: "success",
+        text: `Avatar cropped to ${result.width}×${result.height} ${result.mime} (${Math.round(result.sizeBytes / 1024)} KiB, EXIF stripped).`,
+      };
+      this.render(
+        RENDER_REGIONS.BANNERS |
+          RENDER_REGIONS.PROFILE_FOOTER |
+          RENDER_REGIONS.MESSAGES |
+          (this.state.modal === "profile" ? RENDER_REGIONS.MODAL : 0),
+      );
     } catch (err) {
       this.setNotice("danger", err?.message || "Avatar processing failed.");
     }
@@ -2518,7 +2839,7 @@ export class CampfireApp {
     this.themeState.preset = presetId;
     applyThemeToDocument(presetId, this.themeState);
     saveThemeState(this.themeState);
-    this.render();
+    this.render(RENDER_REGIONS.MODAL);
   }
 
   setUiScale(scale) {
@@ -2526,14 +2847,14 @@ export class CampfireApp {
     this.themeState.uiScale = clamped;
     applyThemeToDocument(this.themeState.preset, this.themeState);
     saveThemeState(this.themeState);
-    this.render();
+    this.render(RENDER_REGIONS.MODAL);
   }
 
   importCustomTheme(rawJson) {
     const res = parseCustomThemeJson(rawJson);
     if (!res.ok) {
       this.state.themeImportError = `Invalid theme JSON: ${res.error}`;
-      this.render();
+      this.render(RENDER_REGIONS.MODAL);
       return;
     }
     const id = `${CUSTOM_PREFIX}${res.slug}`;
@@ -2542,7 +2863,7 @@ export class CampfireApp {
     this.state.themeImportError = "";
     applyThemeToDocument(id, this.themeState);
     saveThemeState(this.themeState);
-    this.render();
+    this.render(RENDER_REGIONS.MODAL);
   }
 
   exportCurrentTheme() {
@@ -2668,7 +2989,7 @@ export class CampfireApp {
               className: this.state.authMode === "login" ? "active" : "",
               onClick: () => {
                 this.state.authMode = "login";
-                this.render();
+                this.render(RENDER_REGIONS.ALL);
               },
             },
             ["Sign In"],
@@ -2680,7 +3001,7 @@ export class CampfireApp {
               className: this.state.authMode === "register" ? "active" : "",
               onClick: () => {
                 this.state.authMode = "register";
-                this.render();
+                this.render(RENDER_REGIONS.ALL);
               },
             },
             ["Register"],
@@ -2706,7 +3027,7 @@ export class CampfireApp {
               type: "button",
               onClick: () => {
                 this.state.modal = "themes";
-                this.render();
+                this.render(RENDER_REGIONS.MODAL);
               },
             },
             ["Themes"],
@@ -2716,167 +3037,152 @@ export class CampfireApp {
     ]);
   }
 
-  renderSidebar() {
+  _buildSidebarNavItems() {
     const channelPrefix = (kind) => (kind === "campfire" ? "🔥" : kind === "video" ? "🎥" : "#");
     const isGuest = Boolean(this.state.guestMode);
-    const serverTitle = isGuest && this.state.guestPeer
-      ? sanitizeRemoteDisplay(this.state.guestPeer.communityName || this.state.guestPeer.domain, 64)
-      : "Campfire Server";
-    return el("aside", { className: this.state.sidebarOpen ? "sidebar open" : "sidebar" }, [
-      el("div", { className: "pane-header" }, [
-        el("span", { className: "pane-title" }, [serverTitle]),
+    return [
+      el("div", { className: "section-label" }, ["Channels"]),
+      ...this.state.channels.map((ch) =>
         el(
           "button",
           {
-            className: "ghost mobile-only",
+            className: ch.id === this.state.activeChannelId ? "nav-item active" : "nav-item",
             onClick: () => {
-              this.state.sidebarOpen = false;
-              this.render();
+              void this.selectChannel(ch.id);
             },
           },
-          ["✕"],
-        ),
-      ]),
-      el("div", { className: "sidebar-scroll" }, [
-        el("div", { className: "section-label" }, ["Channels"]),
-        ...this.state.channels.map((ch) =>
-          el(
-            "button",
-            {
-              className: ch.id === this.state.activeChannelId ? "nav-item active" : "nav-item",
-              onClick: () => {
-                void this.selectChannel(ch.id);
-              },
-            },
-            [
-              el("span", { className: "nav-item-main" }, [
-                `${channelPrefix(ch.kind)} ${ch.name}`,
-              ]),
-              el("span", { className: "row-inline" }, [
-                !isGuest && ch.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
-                ch.unread > 0 ? el("span", { className: "badge unread" }, [String(ch.unread)]) : null,
-              ]),
-            ],
-          ),
-        ),
-        !isGuest
-          ? el("div", { className: "section-header" }, [
-              el("span", { className: "section-label" }, ["Direct Messages"]),
-              el(
-                "button",
-                {
-                  type: "button",
-                  className: "compact-btn",
-                  onClick: () => {
-                    this.state.groupDraftMemberIds = [];
-                    this.state.modal = "new_group";
-                    this.render();
-                  },
-                },
-                ["New Group"],
-              ),
-            ])
-          : null,
-        ...(!isGuest
-          ? this.state.dms.map((dm) => {
-              const dmDomain = extractHandleDomain(dm.handle);
-              const dmIsRemote = !dm.is_group && isRemoteHandle(dm.handle, this.state.homeDomain);
-              return el(
-                "button",
-                {
-                  className: dm.channelId === this.state.activeChannelId ? "nav-item active" : "nav-item",
-                  onClick: () => {
-                    void this.selectChannel(dm.channelId);
-                  },
-                },
-                [
-                  el("span", { className: "nav-item-main" }, [
-                    makeAvatarNode(dm.is_group ? "G" : dm.peer, null, "sm"),
-                    sanitizeRemoteDisplay(dm.peer, 64),
-                    dmIsRemote ? el("span", { className: "badge visitor" }, [formatVisitorBadge(dmDomain)]) : null,
-                  ]),
-                  el("span", { className: "row-inline" }, [
-                    dm.is_group
-                      ? el("span", { className: "badge" }, [String(dm.memberCount || dm.participants?.length || 0)])
-                      : null,
-                    dm.unread > 0 ? el("span", { className: "badge unread" }, [String(dm.unread)]) : null,
-                  ]),
-                ],
-              );
-            })
-          : []),
-        !isGuest && this.state.federationPeers.length > 0
-          ? el("div", { className: "section-label" }, ["Portals"])
-          : null,
-        ...(!isGuest
-          ? this.state.federationPeers.map((peer) => {
-              const safeDomain = sanitizePeerDomain(peer.domain);
-              const safeCommunity = sanitizeRemoteDisplay(peer.community_name || safeDomain, 80);
-              const isPeered = peer.status === "peered";
-              return el(
-                "button",
-                {
-                  type: "button",
-                  className: "portal-item",
-                  disabled: !isPeered,
-                  onClick: () => {
-                    void this.visitPortal(peer);
-                  },
-                },
-                [
-                  el("span", { className: "portal-item-title" }, [
-                    el("span", {}, [`🌐 ${safeCommunity}`]),
-                    el("span", { className: isPeered ? "badge live" : "badge" }, [
-                      isPeered ? "Visit" : "Suspended",
-                    ]),
-                  ]),
-                  el("span", { className: "portal-item-domain" }, [safeDomain]),
-                ],
-              );
-            })
-          : []),
-      ]),
-      el("div", { className: "profile-footer" }, [
-        el("div", { className: "profile-info" }, [
-          makeAvatarNode(this.state.user?.username, isGuest ? null : this.state.avatarDataUrl),
-          el("div", {}, [
-            el("div", { className: "profile-name" }, [
-              sanitizeRemoteDisplay(this.state.user?.username || "guest", 64),
+          [
+            el("span", { className: "nav-item-main" }, [
+              `${channelPrefix(ch.kind)} ${ch.name}`,
             ]),
-            isGuest && this.state.guestPeer
-              ? el("span", { className: "badge visitor" }, [
-                  formatVisitorBadge(this.state.guestPeer.homeDomain),
-                ])
-              : el("div", { className: "muted" }, [this.state.demoMode ? "Preview" : this.state.wsStatus]),
+            el("span", { className: "row-inline" }, [
+              !isGuest && ch.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
+              ch.unread > 0 ? el("span", { className: "badge unread" }, [String(ch.unread)]) : null,
+            ]),
+          ],
+        ),
+      ),
+      !isGuest
+        ? el("div", { className: "section-header" }, [
+            el("span", { className: "section-label" }, ["Direct Messages"]),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "compact-btn",
+                onClick: () => {
+                  this.state.groupDraftMemberIds = [];
+                  this.state.modal = "new_group";
+                  this.render(RENDER_REGIONS.MODAL);
+                },
+              },
+              ["New Group"],
+            ),
+          ])
+        : null,
+      ...(!isGuest
+        ? this.state.dms.map((dm) => {
+            const dmDomain = extractHandleDomain(dm.handle);
+            const dmIsRemote = !dm.is_group && isRemoteHandle(dm.handle, this.state.homeDomain);
+            return el(
+              "button",
+              {
+                className: dm.channelId === this.state.activeChannelId ? "nav-item active" : "nav-item",
+                onClick: () => {
+                  void this.selectChannel(dm.channelId);
+                },
+              },
+              [
+                el("span", { className: "nav-item-main" }, [
+                  makeAvatarNode(dm.is_group ? "G" : dm.peer, null, "sm"),
+                  sanitizeRemoteDisplay(dm.peer, 64),
+                  dmIsRemote ? el("span", { className: "badge visitor" }, [formatVisitorBadge(dmDomain)]) : null,
+                ]),
+                el("span", { className: "row-inline" }, [
+                  dm.is_group
+                    ? el("span", { className: "badge" }, [String(dm.memberCount || dm.participants?.length || 0)])
+                    : null,
+                  dm.unread > 0 ? el("span", { className: "badge unread" }, [String(dm.unread)]) : null,
+                ]),
+              ],
+            );
+          })
+        : []),
+      !isGuest && this.state.federationPeers.length > 0
+        ? el("div", { className: "section-label" }, ["Portals"])
+        : null,
+      ...(!isGuest
+        ? this.state.federationPeers.map((peer) => {
+            const safeDomain = sanitizePeerDomain(peer.domain);
+            const safeCommunity = sanitizeRemoteDisplay(peer.community_name || safeDomain, 80);
+            const isPeered = peer.status === "peered";
+            return el(
+              "button",
+              {
+                type: "button",
+                className: "portal-item",
+                disabled: !isPeered,
+                onClick: () => {
+                  void this.visitPortal(peer);
+                },
+              },
+              [
+                el("span", { className: "portal-item-title" }, [
+                  el("span", {}, [`🌐 ${safeCommunity}`]),
+                  el("span", { className: isPeered ? "badge live" : "badge" }, [
+                    isPeered ? "Visit" : "Suspended",
+                  ]),
+                ]),
+                el("span", { className: "portal-item-domain" }, [safeDomain]),
+              ],
+            );
+          })
+        : []),
+    ];
+  }
+
+  _buildProfileFooter() {
+    const isGuest = Boolean(this.state.guestMode);
+    return el("div", { className: "profile-footer" }, [
+      el("div", { className: "profile-info" }, [
+        makeAvatarNode(this.state.user?.username, isGuest ? null : this.state.avatarDataUrl),
+        el("div", {}, [
+          el("div", { className: "profile-name" }, [
+            sanitizeRemoteDisplay(this.state.user?.username || "guest", 64),
           ]),
+          isGuest && this.state.guestPeer
+            ? el("span", { className: "badge visitor" }, [
+                formatVisitorBadge(this.state.guestPeer.homeDomain),
+              ])
+            : el("div", { className: "muted" }, [this.state.demoMode ? "Preview" : this.state.wsStatus]),
         ]),
-        el("div", { className: "row-inline" }, [
-          !isGuest
-            ? el(
-                "button",
-                {
-                  className: "ghost",
-                  title: "Profile & Avatar",
-                  onClick: () => {
-                    this.state.modal = "profile";
-                    this.render();
-                  },
+      ]),
+      el("div", { className: "row-inline" }, [
+        !isGuest
+          ? el(
+              "button",
+              {
+                className: "ghost",
+                title: "Profile & Avatar",
+                onClick: () => {
+                  this.state.modal = "profile";
+                  this.render(RENDER_REGIONS.MODAL);
                 },
-                ["⚙"],
-              )
-            : null,
-          isGuest
-            ? el(
-                "button",
-                {
-                  className: "ghost",
-                  title: "Return Home",
-                  onClick: () => this.returnHome(),
-                },
-                ["↩"],
-              )
-            : el("button", { className: "ghost", title: "Sign out & wipe cache", onClick: () => this.logout() }, ["⎋"]),
-        ]),
+              },
+              ["⚙"],
+            )
+          : null,
+        isGuest
+          ? el(
+              "button",
+              {
+                className: "ghost",
+                title: "Return Home",
+                onClick: () => this.returnHome(),
+              },
+              ["↩"],
+            )
+          : el("button", { className: "ghost", title: "Sign out & wipe cache", onClick: () => this.logout() }, ["⎋"]),
       ]),
     ]);
   }
@@ -2964,7 +3270,7 @@ export class CampfireApp {
     ]);
   }
 
-  renderPoll(poll) {
+  renderPoll(poll, channelId = null, messageId = null) {
     const total = poll.options.reduce((acc, o) => acc + o.votes, 0);
     return el("div", { className: "poll-card" }, [
       el("div", { className: "poll-question" }, [poll.question]),
@@ -2977,14 +3283,24 @@ export class CampfireApp {
             type: "button",
             className: voted ? "poll-option voted" : "poll-option",
             onClick: () => {
-              if (poll.votedOptionId === opt.id) return;
-              if (poll.votedOptionId) {
-                const prev = poll.options.find((o) => o.id === poll.votedOptionId);
+              let livePoll = poll;
+              if (channelId && messageId !== null && messageId !== undefined) {
+                const liveList = this.state.messagesByChannel[channelId];
+                const liveMsg = Array.isArray(liveList)
+                  ? liveList.find((item) => item && item.id === messageId)
+                  : null;
+                if (!liveMsg?.poll) return;
+                livePoll = liveMsg.poll;
+              }
+              const liveOpt = livePoll.options.find((o) => o.id === opt.id);
+              if (!liveOpt || livePoll.votedOptionId === liveOpt.id) return;
+              if (livePoll.votedOptionId) {
+                const prev = livePoll.options.find((o) => o.id === livePoll.votedOptionId);
                 if (prev && prev.votes > 0) prev.votes -= 1;
               }
-              poll.votedOptionId = opt.id;
-              opt.votes += 1;
-              this.render();
+              livePoll.votedOptionId = liveOpt.id;
+              liveOpt.votes += 1;
+              this.render(RENDER_REGIONS.MESSAGES);
             },
           },
           [
@@ -2997,87 +3313,148 @@ export class CampfireApp {
     ]);
   }
 
-  renderMessages() {
-    const ch = this.state.channels.find((c) => c.id === this.state.activeChannelId);
-    const messages = this.state.messagesByChannel[this.state.activeChannelId] ?? [];
-    if (!messages.length) {
-      return el("div", { className: "message-list" }, [
-        el("div", { className: "muted" }, ["No messages yet. Say hello or type /help."]),
-      ]);
-    }
+  _messageRowSig(m, activeChannel) {
+    if (!m || typeof m !== "object") return "null";
+    const selfName = this.state.user?.username || "";
+    const selfMention = selfName ? `@${selfName}` : "";
+    const isMention = Boolean(selfMention && m.text?.includes(selfMention));
+    const isVisitor = Boolean(m.isGuest || m.is_guest || m.isRemote || m.is_remote);
+    const isSelfAuthor = Boolean(!this.state.guestMode && !isVisitor && selfName && m.author === selfName);
+    const selfAvatar = isSelfAuthor ? (this.state.avatarDataUrl || "") : "";
+    const homeDomain = isVisitor
+      ? (m.homeDomain || m.home_domain || extractHandleDomain(m.handle) || "")
+      : "";
+    const aiAgent = this._resolveAiAgentForMessage(m, activeChannel);
+    const aiKey = aiAgent
+      ? `${aiAgent.bot_user_id}|${aiAgent.provider_type}|${aiAgent.provider_label}|${aiAgent.display_name}|${aiAgent.username}`
+      : "";
+    const isToyEvent = m.kind === "toy_event";
+    const toySig = isToyEvent && m.toyEvent ? safeSigJson(m.toyEvent) : "";
+    const embedSig = m.embed ? safeSigJson(m.embed) : "";
+    const pollSig = m.poll
+      ? safeSigJson({
+          id: m.poll.id,
+          q: m.poll.question,
+          v: m.poll.votedOptionId,
+          o: m.poll.options,
+        })
+      : "";
+    const reactionsSig =
+      Array.isArray(m.reactions) && m.reactions.length
+        ? m.reactions.map((r) => `${r.emoji}:${r.count}`).join(",")
+        : "";
+    return JSON.stringify([
+      m.id ?? "",
+      m.edited_at ?? "",
+      m.text ?? "",
+      m.author ?? "",
+      m.time ?? "",
+      m.kind ?? "",
+      Boolean(m.isBot),
+      isVisitor,
+      homeDomain,
+      selfAvatar,
+      isMention,
+      Boolean(this.state.guestMode),
+      aiKey,
+      toySig,
+      embedSig,
+      pollSig,
+      reactionsSig,
+    ]);
+  }
+
+  _buildMessageRow(m, activeChannel) {
+    const channelId = activeChannel?.id ?? this.state.activeChannelId;
+    const msgId = m?.id ?? null;
     const selfMention = this.state.user?.username ? `@${this.state.user.username}` : "";
-    return el(
-      "div",
-      { className: "message-list" },
-      messages.map((m) => {
-        const isMention = selfMention && m.text?.includes(selfMention);
-        const isToyEvent = m.kind === "toy_event";
-        const toyValidation = isToyEvent && m.toyEvent ? validateToyEvent(m.toyEvent) : null;
-        const aiAgent = this._resolveAiAgentForMessage(m, ch);
-        return el("div", { className: isMention ? "message-row mention" : "message-row" }, [
-          makeAvatarNode(m.author, m.author === this.state.user?.username ? this.state.avatarDataUrl : null),
-          el("div", { className: "message-body" }, [
-            el("div", { className: "message-meta" }, [
-              el("span", { className: "message-author" }, [sanitizeRemoteDisplay(m.author, 64)]),
-              (m.isGuest || m.is_guest || m.isRemote || m.is_remote)
-                ? el("span", { className: "badge visitor" }, [
-                    formatVisitorBadge(m.homeDomain || m.home_domain || extractHandleDomain(m.handle)),
-                  ])
-                : null,
-              aiAgent && !this.state.guestMode
-                ? el(
-                    "span",
-                    {
-                      className: aiAgent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
-                      title: formatAiBoundaryTooltip(aiAgent),
+    const isMention = selfMention && m.text?.includes(selfMention);
+    const isVisitor = Boolean(m.isGuest || m.is_guest || m.isRemote || m.is_remote);
+    const selfAvatar =
+      !this.state.guestMode && !isVisitor && m.author === this.state.user?.username
+        ? this.state.avatarDataUrl
+        : null;
+    const isToyEvent = m.kind === "toy_event";
+    const toyValidation = isToyEvent && m.toyEvent ? validateToyEvent(m.toyEvent) : null;
+    const aiAgent = this._resolveAiAgentForMessage(m, activeChannel);
+    return el("div", { className: isMention ? "message-row mention" : "message-row" }, [
+      makeAvatarNode(m.author, selfAvatar),
+      el("div", { className: "message-body" }, [
+        el("div", { className: "message-meta" }, [
+          el("span", { className: "message-author" }, [sanitizeRemoteDisplay(m.author, 64)]),
+          isVisitor
+            ? el("span", { className: "badge visitor" }, [
+                formatVisitorBadge(m.homeDomain || m.home_domain || extractHandleDomain(m.handle)),
+              ])
+            : null,
+          aiAgent && !this.state.guestMode
+            ? el(
+                "span",
+                {
+                  className: aiAgent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
+                  title: formatAiBoundaryTooltip(aiAgent),
+                },
+                [formatAiMessageBadge(aiAgent)],
+              )
+            : m.isBot
+              ? el("span", { className: "badge bot" }, ["BOT"])
+              : null,
+          isToyEvent ? el("span", { className: "badge toy" }, ["[Toy]"]) : null,
+          el("span", { className: "message-time" }, [m.time]),
+        ]),
+        m.text ? el("div", { className: "message-text" }, [renderMarkdownToFragment(m.text)]) : null,
+        isToyEvent
+          ? el("div", { className: "toy-event-card" }, [
+              toyValidation?.ok ? summarizeToyEvent(toyValidation.event) : "Unsupported or invalid toy event",
+            ])
+          : null,
+        m.embed ? this.renderEmbed(m.embed) : null,
+        m.poll ? this.renderPoll(m.poll, channelId, msgId) : null,
+        Array.isArray(m.reactions) && m.reactions.length
+          ? el(
+              "div",
+              { className: "reactions-row" },
+              m.reactions.map((r) => {
+                const emoji = r.emoji;
+                return el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "reaction-chip",
+                    onClick: () => {
+                      if (!channelId || msgId === null || msgId === undefined) return;
+                      const liveList = this.state.messagesByChannel[channelId];
+                      const liveMsg = Array.isArray(liveList)
+                        ? liveList.find((item) => item && item.id === msgId)
+                        : null;
+                      const liveReaction = liveMsg?.reactions?.find(
+                        (item) => item && item.emoji === emoji,
+                      );
+                      if (!liveReaction) return;
+                      liveReaction.count += 1;
+                      this.render(RENDER_REGIONS.MESSAGES);
                     },
-                    [formatAiMessageBadge(aiAgent)],
-                  )
-                : m.isBot
-                  ? el("span", { className: "badge bot" }, ["BOT"])
-                  : null,
-              isToyEvent ? el("span", { className: "badge toy" }, ["[Toy]"]) : null,
-              el("span", { className: "message-time" }, [m.time]),
-            ]),
-            m.text ? el("div", { className: "message-text" }, [renderMarkdownToFragment(m.text)]) : null,
-            isToyEvent
-              ? el("div", { className: "toy-event-card" }, [
-                  toyValidation?.ok ? summarizeToyEvent(toyValidation.event) : "Unsupported or invalid toy event",
-                ])
-              : null,
-            m.embed ? this.renderEmbed(m.embed) : null,
-            m.poll ? this.renderPoll(m.poll) : null,
-            Array.isArray(m.reactions) && m.reactions.length
-              ? el(
-                  "div",
-                  { className: "reactions-row" },
-                  m.reactions.map((r) =>
-                    el(
-                      "button",
-                      {
-                        type: "button",
-                        className: "reaction-chip",
-                        onClick: () => {
-                          r.count += 1;
-                          this.render();
-                        },
-                      },
-                      [`${r.emoji} ${r.count}`],
-                    ),
-                  ),
-                )
-              : null,
-          ]),
-        ]);
-      }),
-    );
+                  },
+                  [`${r.emoji} ${r.count}`],
+                );
+              }),
+            )
+          : null,
+      ]),
+    ]);
   }
 
   renderToysPanel() {
-    if (!this.state.toysOpen) return null;
+    if (!this.state.toysOpen) {
+      if (this._shell) this._shell.toyTimerRefs = null;
+      return null;
+    }
     const chId = this.state.activeChannelId;
     const toys = this.getChannelToys(chId);
     const activeTab = this.state.activeToyTab;
+    if (activeTab !== "timer" && this._shell) {
+      this._shell.toyTimerRefs = null;
+    }
 
     const tabs = el("div", { className: "toys-tabs" }, [
       el(
@@ -3087,7 +3464,7 @@ export class CampfireApp {
           className: activeTab === "dice_tray" ? "active" : "",
           onClick: () => {
             this.state.activeToyTab = "dice_tray";
-            this.render();
+            this.render(RENDER_REGIONS.TOYS);
           },
         },
         ["Dice Tray"],
@@ -3099,7 +3476,7 @@ export class CampfireApp {
           className: activeTab === "turn_tracker" ? "active" : "",
           onClick: () => {
             this.state.activeToyTab = "turn_tracker";
-            this.render();
+            this.render(RENDER_REGIONS.TOYS);
           },
         },
         ["Turn Tracker"],
@@ -3111,7 +3488,7 @@ export class CampfireApp {
           className: activeTab === "timer" ? "active" : "",
           onClick: () => {
             this.state.activeToyTab = "timer";
-            this.render();
+            this.render(RENDER_REGIONS.TOYS);
           },
         },
         ["Timer"],
@@ -3291,11 +3668,18 @@ export class CampfireApp {
           this.state.timerDraftSeconds = e.target.value;
         },
       });
+      const displayEl = el("span", { className: "timer-display" }, [formatTimerMs(remaining)]);
+      const statusBadgeEl = el("span", { className: "badge" }, [timer.status]);
+      if (this._shell) {
+        this._shell.toyTimerRefs = {
+          displayEl,
+          statusBadgeEl,
+          renderedStatus: timer.status,
+          channelId: chId,
+        };
+      }
       body = el("div", { className: "field" }, [
-        el("div", { className: "row-inline" }, [
-          el("span", { className: "timer-display" }, [formatTimerMs(remaining)]),
-          el("span", { className: "badge" }, [timer.status]),
-        ]),
+        el("div", { className: "row-inline" }, [displayEl, statusBadgeEl]),
         el("div", { className: "toys-form-row" }, [
           el("div", { className: "field" }, [el("label", {}, ["Seconds (10–10800)"]), durationInput]),
           el(
@@ -3386,44 +3770,13 @@ export class CampfireApp {
             onClick: () => {
               this.state.toysOpen = false;
               this._syncToyTimerTick();
-              this.render();
+              this.render(RENDER_REGIONS.TOYS | RENDER_REGIONS.HEADER);
             },
           },
           ["✕"],
         ),
       ]),
       body,
-    ]);
-  }
-
-  renderComposer() {
-    const input = el("input", {
-      type: "text",
-      className: "composer-input",
-      placeholder: "Message (supports /commands, **bold**, `code`, links)…",
-      value: this.state.composerText,
-      onInput: (e) => {
-        this.state.composerText = e.target.value;
-        this.updateCommandAutocomplete(this.state.composerText);
-        this.renderCommandPopupOnly(popupHost);
-      },
-    });
-    const popupHost = el("div", {});
-    this.renderCommandPopupOnly(popupHost);
-
-    return el("div", { className: "composer-wrap" }, [
-      popupHost,
-      el(
-        "form",
-        {
-          className: "composer-form",
-          onSubmit: (e) => {
-            e.preventDefault();
-            this.submitComposer();
-          },
-        },
-        [input, el("button", { type: "submit", className: "primary" }, ["Send"])],
-      ),
     ]);
   }
 
@@ -3443,7 +3796,7 @@ export class CampfireApp {
               onClick: () => {
                 this.state.composerText = `${cmd.name} `;
                 this.state.commandMatches = [];
-                this.render();
+                this.render(RENDER_REGIONS.COMPOSER);
               },
             },
             [el("strong", {}, [cmd.name]), el("span", { className: "muted" }, [cmd.description])],
@@ -3453,134 +3806,93 @@ export class CampfireApp {
     );
   }
 
-  renderRightRail() {
+  _buildRightRailListItems() {
     const isGuest = Boolean(this.state.guestMode);
     const activeMembers = Array.isArray(this.state.channelMembersByChannel[this.state.activeChannelId])
       ? this.state.channelMembersByChannel[this.state.activeChannelId]
       : [];
-    const friendInput = el("input", {
-      type: "text",
-      placeholder: "username@domain",
-      value: this.state.friendHandleInput,
-      onInput: (e) => {
-        this.state.friendHandleInput = e.target.value;
-      },
-    });
-    return el("aside", { className: this.state.railOpen ? "right-rail open" : "right-rail" }, [
-      el("div", { className: "pane-header" }, [
-        el("span", { className: "pane-title" }, [isGuest ? "Channel Visitors" : "Home · Friends"]),
-        el(
-          "button",
-          {
-            className: "ghost mobile-only",
-            onClick: () => {
-              this.state.railOpen = false;
-              this.render();
-            },
-          },
-          ["✕"],
-        ),
-      ]),
-      el("div", { className: "rail-scroll" }, [
-        !isGuest ? el("div", { className: "section-label" }, ["Friends"]) : null,
-        !isGuest
-          ? el(
-              "form",
-              {
-                className: "friend-add-form",
-                onSubmit: (e) => {
-                  e.preventDefault();
-                  void this.sendFriendRequest(this.state.friendHandleInput);
-                },
-              },
-              [
-                friendInput,
-                el("button", { type: "submit", className: "compact-btn" }, ["Add"]),
-              ],
-            )
-          : null,
-        ...(!isGuest
-          ? this.state.friends.map((f) => {
-              const handle = formatCanonicalHandle(
-                f.handle || f.username,
-                f.home_domain || this.state.homeDomain,
-              );
-              const fDomain = sanitizePeerDomain(f.home_domain || extractHandleDomain(handle));
-              const fIsRemote = Boolean(f.is_remote || f.isRemote || isRemoteHandle(handle, this.state.homeDomain));
-              return el("div", { className: "nav-item" }, [
-                el("span", { className: "nav-item-main" }, [
-                  makeAvatarNode(f.username, null, "sm"),
-                  el("span", { className: "member-item-meta" }, [
-                    el("span", { className: "row-inline" }, [
-                      sanitizeRemoteDisplay(f.username, 64),
-                      fIsRemote && fDomain
-                        ? el("span", { className: "badge visitor" }, [formatVisitorBadge(fDomain)])
-                        : null,
-                      f.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
-                    ]),
-                    fIsRemote ? el("span", { className: "member-handle" }, [handle]) : null,
+    return [
+      ...(!isGuest
+        ? this.state.friends.map((f) => {
+            const handle = formatCanonicalHandle(
+              f.handle || f.username,
+              f.home_domain || this.state.homeDomain,
+            );
+            const fDomain = sanitizePeerDomain(f.home_domain || extractHandleDomain(handle));
+            const fIsRemote = Boolean(f.is_remote || f.isRemote || isRemoteHandle(handle, this.state.homeDomain));
+            return el("div", { className: "nav-item" }, [
+              el("span", { className: "nav-item-main" }, [
+                makeAvatarNode(f.username, null, "sm"),
+                el("span", { className: "member-item-meta" }, [
+                  el("span", { className: "row-inline" }, [
+                    sanitizeRemoteDisplay(f.username, 64),
+                    fIsRemote && fDomain
+                      ? el("span", { className: "badge visitor" }, [formatVisitorBadge(fDomain)])
+                      : null,
+                    f.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
                   ]),
+                  fIsRemote ? el("span", { className: "member-handle" }, [handle]) : null,
                 ]),
-                el("span", { className: "row-inline" }, [
-                  !f.isBot && f.status === "accepted"
-                    ? el(
-                        "button",
-                        {
-                          type: "button",
-                          className: "compact-btn",
-                          title: `Message ${handle}`,
-                          onClick: () => void this.startDmWithFriend(f),
-                        },
-                        ["DM"],
-                      )
-                    : null,
-                  el(
-                    "span",
-                    { className: f.presence === "online" ? "badge live" : "badge" },
-                    [
-                      f.status === "pending_in"
-                        ? "Pending"
-                        : f.status === "pending_out"
-                          ? "Sent"
-                          : f.presence,
-                    ],
-                  ),
-                ]),
-              ]);
-            })
-          : []),
-        activeMembers.length > 0
-          ? el("div", { className: "section-label" }, ["Visitors in Channel"])
-          : null,
-        ...activeMembers.map((m) => {
-          const mDomain = sanitizePeerDomain(m.home_domain || extractHandleDomain(m.handle));
-          return el("div", { className: "nav-item" }, [
-            el("span", { className: "nav-item-main" }, [
-              makeAvatarNode(m.display_name || m.username, null, "sm"),
-              el("span", { className: "member-item-meta" }, [
-                sanitizeRemoteDisplay(m.display_name || m.username, 64),
-                el("span", { className: "badge visitor" }, [formatVisitorBadge(mDomain)]),
               ]),
+              el("span", { className: "row-inline" }, [
+                !f.isBot && f.status === "accepted"
+                  ? el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "compact-btn",
+                        title: `Message ${handle}`,
+                        onClick: () => void this.startDmWithFriend(f),
+                      },
+                      ["DM"],
+                    )
+                  : null,
+                el(
+                  "span",
+                  { className: f.presence === "online" ? "badge live" : "badge" },
+                  [
+                    f.status === "pending_in"
+                      ? "Pending"
+                      : f.status === "pending_out"
+                        ? "Sent"
+                        : f.presence,
+                  ],
+                ),
+              ]),
+            ]);
+          })
+        : []),
+      activeMembers.length > 0
+        ? el("div", { className: "section-label" }, ["Visitors in Channel"])
+        : null,
+      ...activeMembers.map((m) => {
+        const mDomain = sanitizePeerDomain(m.home_domain || extractHandleDomain(m.handle));
+        return el("div", { className: "nav-item" }, [
+          el("span", { className: "nav-item-main" }, [
+            makeAvatarNode(m.display_name || m.username, null, "sm"),
+            el("span", { className: "member-item-meta" }, [
+              sanitizeRemoteDisplay(m.display_name || m.username, 64),
+              el("span", { className: "badge visitor" }, [formatVisitorBadge(mDomain)]),
             ]),
-          ]);
-        }),
-        el("div", { className: "section-label" }, ["Security & Appearance"]),
-        el("button", { className: "nav-item", onClick: () => this.openVerifyModal() }, [
-          "Safety Fingerprint",
-        ]),
-        el(
-          "button",
-          {
-            className: "nav-item",
-            onClick: () => {
-              this.state.modal = "themes";
-              this.render();
-            },
-          },
-          ["Theme Settings"],
-        ),
+          ]),
+        ]);
+      }),
+      el("div", { className: "section-label" }, ["Security & Appearance"]),
+      el("button", { className: "nav-item", onClick: () => this.openVerifyModal() }, [
+        "Safety Fingerprint",
       ]),
-    ]);
+      el(
+        "button",
+        {
+          className: "nav-item",
+          onClick: () => {
+            this.state.modal = "themes";
+            this.render(RENDER_REGIONS.MODAL);
+          },
+        },
+        ["Theme Settings"],
+      ),
+    ];
   }
 
   renderModal() {
@@ -3599,7 +3911,7 @@ export class CampfireApp {
       this.state.modal = null;
       this.state.aiMemoryModalAgent = null;
       this.state.themeImportError = "";
-      this.render();
+      this.render(RENDER_REGIONS.MODAL);
     };
 
     let body;
@@ -3660,7 +3972,7 @@ export class CampfireApp {
                 if (!this.state.demoMode && this.api.getAccessToken()) {
                   await this.api.deleteMyAvatar().catch(() => {});
                 }
-                this.render();
+                this.render(RENDER_REGIONS.PROFILE_FOOTER | RENDER_REGIONS.MESSAGES | RENDER_REGIONS.MODAL);
               },
             },
             ["Remove Avatar"],
@@ -3698,7 +4010,7 @@ export class CampfireApp {
                           next.add(f.id);
                         }
                         this.state.groupDraftMemberIds = Array.from(next);
-                        this.render();
+                        this.render(RENDER_REGIONS.MODAL);
                       },
                     }),
                     makeAvatarNode(f.username, null, "sm"),
@@ -3976,160 +4288,489 @@ export class CampfireApp {
     ]);
   }
 
-  renderWorkspace() {
+  _buildHeaderContent() {
     const ch = this.state.channels.find((c) => c.id === this.state.activeChannelId);
     const dm = this.state.dms.find((d) => d.channelId === this.state.activeChannelId);
     const headerTitle = ch ? `# ${ch.name}` : dm ? (dm.is_group ? dm.peer : `@ ${dm.peer}`) : "Campfire";
     const isAudioOrVideo = ch && (ch.kind === "campfire" || ch.kind === "video");
     const channelAiAgents = this._getChannelAiAgents(ch);
 
-    return el("div", { className: "workspace" }, [
-      this.renderSidebar(),
-      el("main", { className: "chat-main" }, [
-        el("div", { className: "pane-header" }, [
-          el("div", { className: "row-inline" }, [
-            el(
-              "button",
-              {
-                className: "ghost mobile-only",
-                onClick: () => {
-                  this.state.sidebarOpen = !this.state.sidebarOpen;
-                  this.render();
+    return el("div", { className: "pane-header" }, [
+      el("div", { className: "row-inline" }, [
+        el(
+          "button",
+          {
+            className: "ghost mobile-only",
+            onClick: () => {
+              this.state.sidebarOpen = !this.state.sidebarOpen;
+              this._syncDrawerClasses();
+            },
+          },
+          ["☰"],
+        ),
+        el("span", { className: "pane-title" }, [headerTitle]),
+        ...(!this.state.guestMode
+          ? channelAiAgents.map((agent) =>
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: agent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
+                  title: formatAiBoundaryTooltip(agent),
+                  "aria-label": `${formatAiChannelBadge(agent)} — open AI agent memory controls`,
+                  onClick: () => this.openAiAgentsModal(agent),
                 },
-              },
-              ["☰"],
-            ),
-            el("span", { className: "pane-title" }, [headerTitle]),
-            ...(!this.state.guestMode
-              ? channelAiAgents.map((agent) =>
-                  el(
-                    "button",
-                    {
-                      type: "button",
-                      className: agent.provider_type === "local" ? "badge ai-agent local" : "badge ai-agent",
-                      title: formatAiBoundaryTooltip(agent),
-                      "aria-label": `${formatAiChannelBadge(agent)} — open AI agent memory controls`,
-                      onClick: () => this.openAiAgentsModal(agent),
-                    },
-                    [formatAiChannelBadge(agent)],
-                  ),
-                )
-              : []),
-            !this.state.guestMode && ch?.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
-            ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
-            dm?.is_group
-              ? el("span", { className: "badge" }, [`${dm.memberCount || dm.participants?.length || 0} members`])
-              : null,
-          ]),
-          el("div", { className: "header-actions" }, [
-            dm?.is_group
-              ? el(
-                  "button",
-                  {
-                    type: "button",
-                    className: "ghost",
-                    onClick: () => {
-                      this.state.modal = "group_members";
-                      this.render();
-                    },
-                  },
-                  ["Members"],
-                )
-              : null,
-            dm?.is_group
-              ? el(
-                  "button",
-                  {
-                    type: "button",
-                    className: "danger",
-                    onClick: () => this.removeMemberOrLeaveGroupDm(dm, this.state.user?.id),
-                  },
-                  ["Leave"],
-                )
-              : null,
-            isAudioOrVideo
-              ? el(
-                  "button",
-                  { onClick: () => this.joinActiveCall(ch.kind === "video" ? "video" : "audio") },
-                  [ch.kind === "video" ? "Join 2D Video" : "Join Audio"],
-                )
-              : null,
-            el(
+                [formatAiChannelBadge(agent)],
+              ),
+            )
+          : []),
+        !this.state.guestMode && ch?.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
+        ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
+        dm?.is_group
+          ? el("span", { className: "badge" }, [`${dm.memberCount || dm.participants?.length || 0} members`])
+          : null,
+      ]),
+      el("div", { className: "header-actions" }, [
+        dm?.is_group
+          ? el(
               "button",
               {
                 type: "button",
-                className: this.state.toysOpen ? "primary" : "ghost",
-                onClick: () => {
-                  this.state.toysOpen = !this.state.toysOpen;
-                  this._syncToyTimerTick();
-                  this.render();
-                },
-              },
-              ["Toys"],
-            ),
-            !this.state.guestMode
-              ? el(
-                  "button",
-                  {
-                    type: "button",
-                    className: "ghost",
-                    "aria-label": "Explore Campsite",
-                    onClick: () => {
-                      void this.openCampsiteModal();
-                    },
-                  },
-                  ["Explore"],
-                )
-              : null,
-            el("button", { className: "ghost", onClick: () => this.openVerifyModal() }, ["Verify"]),
-            el(
-              "button",
-              {
                 className: "ghost",
                 onClick: () => {
-                  this.state.modal = "themes";
-                  this.render();
+                  this.state.modal = "group_members";
+                  this.render(RENDER_REGIONS.MODAL);
                 },
               },
-              ["Theme"],
-            ),
-            el(
+              ["Members"],
+            )
+          : null,
+        dm?.is_group
+          ? el(
               "button",
               {
-                className: "ghost mobile-only",
+                type: "button",
+                className: "danger",
+                onClick: () => this.removeMemberOrLeaveGroupDm(dm, this.state.user?.id),
+              },
+              ["Leave"],
+            )
+          : null,
+        isAudioOrVideo
+          ? el(
+              "button",
+              { onClick: () => this.joinActiveCall(ch.kind === "video" ? "video" : "audio") },
+              [ch.kind === "video" ? "Join 2D Video" : "Join Audio"],
+            )
+          : null,
+        el(
+          "button",
+          {
+            type: "button",
+            className: this.state.toysOpen ? "primary" : "ghost",
+            onClick: () => {
+              this.state.toysOpen = !this.state.toysOpen;
+              this._syncToyTimerTick();
+              this.render(RENDER_REGIONS.TOYS | RENDER_REGIONS.HEADER);
+            },
+          },
+          ["Toys"],
+        ),
+        !this.state.guestMode
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                "aria-label": "Explore Campsite",
                 onClick: () => {
-                  this.state.railOpen = !this.state.railOpen;
-                  this.render();
+                  void this.openCampsiteModal();
                 },
               },
-              [this.state.guestMode ? "Visitors" : "Friends"],
-            ),
-          ]),
-        ]),
-        this.renderCallBar(),
-        this.renderMessages(),
-        this.renderToysPanel(),
-        this.renderComposer(),
+              ["Explore"],
+            )
+          : null,
+        el("button", { className: "ghost", onClick: () => this.openVerifyModal() }, ["Verify"]),
+        el(
+          "button",
+          {
+            className: "ghost",
+            onClick: () => {
+              this.state.modal = "themes";
+              this.render(RENDER_REGIONS.MODAL);
+            },
+          },
+          ["Theme"],
+        ),
+        el(
+          "button",
+          {
+            className: "ghost mobile-only",
+            onClick: () => {
+              this.state.railOpen = !this.state.railOpen;
+              this._syncDrawerClasses();
+            },
+          },
+          [this.state.guestMode ? "Visitors" : "Friends"],
+        ),
       ]),
-      this.renderRightRail(),
     ]);
   }
 
-  render() {
-    this.root.setAttribute("data-view", this.state.view);
-    while (this.root.firstChild) this.root.removeChild(this.root.firstChild);
+  _ensureWorkspaceShell() {
+    if (this._shell.mountedView === "workspace" && this._shell.workspace) {
+      return false;
+    }
+    if (this._shell.virtualList) {
+      this._shell.virtualList.destroy();
+      this._shell.virtualList = null;
+    }
+
+    const sidebarTitleEl = el("span", { className: "pane-title" }, ["Campfire Server"]);
+    const sidebarScrollEl = el("div", { className: "sidebar-scroll" });
+    const profileFooterHost = el("div", { className: "profile-footer-host" });
+    const sidebarEl = el("aside", { className: this.state.sidebarOpen ? "sidebar open" : "sidebar" }, [
+      el("div", { className: "pane-header" }, [
+        sidebarTitleEl,
+        el(
+          "button",
+          {
+            className: "ghost mobile-only",
+            onClick: () => {
+              this.state.sidebarOpen = false;
+              this._syncDrawerClasses();
+            },
+          },
+          ["✕"],
+        ),
+      ]),
+      sidebarScrollEl,
+      profileFooterHost,
+    ]);
+
+    const headerHost = el("div", { className: "header-host" });
+    const callBarHost = el("div", { className: "call-bar-host" });
+    const messageListEl = el("div", { className: "message-list" });
+    const toysHost = el("div", { className: "toys-host" });
+
+    const composerPopupHost = el("div", {});
+    const composerInput = el("input", {
+      type: "text",
+      className: "composer-input",
+      placeholder: "Message (supports /commands, **bold**, `code`, links)…",
+      value: this.state.composerText,
+      onInput: (e) => {
+        this.state.composerText = e.target.value;
+        this.updateCommandAutocomplete(this.state.composerText);
+        this.renderCommandPopupOnly(composerPopupHost);
+      },
+    });
+    const composerWrap = el("div", { className: "composer-wrap" }, [
+      composerPopupHost,
+      el(
+        "form",
+        {
+          className: "composer-form",
+          onSubmit: (e) => {
+            e.preventDefault();
+            this.submitComposer();
+          },
+        },
+        [composerInput, el("button", { type: "submit", className: "primary" }, ["Send"])],
+      ),
+    ]);
+
+    const chatMainEl = el("main", { className: "chat-main" }, [
+      headerHost,
+      callBarHost,
+      messageListEl,
+      toysHost,
+      composerWrap,
+    ]);
+
+    const railTitleEl = el("span", { className: "pane-title" }, ["Home · Friends"]);
+    const railScrollEl = el("div", { className: "rail-scroll" });
+    const friendsLabelEl = el("div", { className: "section-label" }, ["Friends"]);
+    const friendAddInput = el("input", {
+      type: "text",
+      className: "friend-add-input",
+      placeholder: "username@domain",
+      value: this.state.friendHandleInput,
+      onInput: (e) => {
+        this.state.friendHandleInput = e.target.value;
+      },
+    });
+    const friendAddForm = el(
+      "form",
+      {
+        className: "friend-add-form",
+        onSubmit: (e) => {
+          e.preventDefault();
+          void this.sendFriendRequest(this.state.friendHandleInput);
+        },
+      },
+      [friendAddInput, el("button", { type: "submit", className: "compact-btn" }, ["Add"])],
+    );
+    const railListHost = el("div", { className: "rail-list-host" });
+    railScrollEl.appendChild(friendsLabelEl);
+    railScrollEl.appendChild(friendAddForm);
+    railScrollEl.appendChild(railListHost);
+
+    const rightRailEl = el("aside", { className: this.state.railOpen ? "right-rail open" : "right-rail" }, [
+      el("div", { className: "pane-header" }, [
+        railTitleEl,
+        el(
+          "button",
+          {
+            className: "ghost mobile-only",
+            onClick: () => {
+              this.state.railOpen = false;
+              this._syncDrawerClasses();
+            },
+          },
+          ["✕"],
+        ),
+      ]),
+      railScrollEl,
+    ]);
+
+    const workspaceEl = el("div", { className: "workspace" }, [
+      sidebarEl,
+      chatMainEl,
+      rightRailEl,
+    ]);
+
+    replaceChildrenSafe(this._shell.viewHost, [workspaceEl]);
+    this._shell.mountedView = "workspace";
+    this._shell.authView = null;
+    this._shell.authMode = null;
+    this._shell.virtualList = new VirtualMessageList(messageListEl, document);
+    this._shell.workspace = {
+      workspaceEl,
+      sidebarEl,
+      sidebarTitleEl,
+      sidebarScrollEl,
+      profileFooterHost,
+      headerHost,
+      callBarHost,
+      messageListEl,
+      toysHost,
+      composerPopupHost,
+      composerInput,
+      rightRailEl,
+      railTitleEl,
+      railScrollEl,
+      friendsLabelEl,
+      friendAddForm,
+      friendAddInput,
+      railListHost,
+    };
+    return true;
+  }
+
+  _teardownWorkspaceShell() {
+    this._stopToyTimerTick();
+    if (this._shell.virtualList) {
+      this._shell.virtualList.destroy();
+      this._shell.virtualList = null;
+    }
+    this._shell.workspace = null;
+    this._shell.campsiteRefs = null;
+    this._campsiteCanvas = null;
+    this._lastCampsiteNodes = [];
+    this._shell.toyTimerRefs = null;
+    this._shell.mountedView = null;
+  }
+
+  _syncDrawerClasses() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    const nextSidebar = this.state.sidebarOpen ? "sidebar open" : "sidebar";
+    if (ws.sidebarEl.className !== nextSidebar) {
+      ws.sidebarEl.className = nextSidebar;
+    }
+    const nextRail = this.state.railOpen ? "right-rail open" : "right-rail";
+    if (ws.rightRailEl.className !== nextRail) {
+      ws.rightRailEl.className = nextRail;
+    }
+  }
+
+  _patchBanners() {
     const pqBanner = this.renderPqBanner();
     const guestBanner = this.renderGuestBanner();
     const noticeBanner = this.renderNoticeBanner();
-    if (pqBanner) this.root.appendChild(pqBanner);
-    if (guestBanner) this.root.appendChild(guestBanner);
-    if (noticeBanner) this.root.appendChild(noticeBanner);
-    this.root.appendChild(
-      this.state.view === "workspace" ? this.renderWorkspace() : this.renderAuthView(),
+    replaceChildrenSafe(this._shell.bannersHost, [pqBanner, guestBanner, noticeBanner]);
+  }
+
+  _patchSidebar() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    const isGuest = Boolean(this.state.guestMode);
+    ws.sidebarTitleEl.textContent = isGuest && this.state.guestPeer
+      ? sanitizeRemoteDisplay(this.state.guestPeer.communityName || this.state.guestPeer.domain, 64)
+      : "Campfire Server";
+    const saved = saveScrollTop(ws.sidebarScrollEl);
+    replaceChildrenSafe(ws.sidebarScrollEl, this._buildSidebarNavItems());
+    restoreScrollTop(ws.sidebarScrollEl, saved);
+  }
+
+  _patchProfileFooter() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    replaceChildrenSafe(ws.profileFooterHost, [this._buildProfileFooter()]);
+  }
+
+  _patchHeader() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    replaceChildrenSafe(ws.headerHost, [this._buildHeaderContent()]);
+  }
+
+  _patchCallBar() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    const bar = this.renderCallBar();
+    replaceChildrenSafe(ws.callBarHost, bar ? [bar] : []);
+  }
+
+  _patchMessages() {
+    const ws = this._shell?.workspace;
+    const vl = this._shell?.virtualList;
+    if (!ws || !vl) return;
+    const chId = this.state.activeChannelId;
+    const activeChannel = this.state.channels.find((c) => c.id === chId) ?? null;
+    const messages = this.state.messagesByChannel[chId] ?? [];
+    const emptyEl = el("div", { className: "muted" }, ["No messages yet. Say hello or type /help."]);
+    vl.update({
+      channelId: chId || "",
+      items: messages,
+      getKey: (m, i) => (m && m.id !== undefined && m.id !== null && m.id !== "" ? String(m.id) : `idx:${i}`),
+      getSig: (m) => this._messageRowSig(m, activeChannel),
+      renderRow: (m) => this._buildMessageRow(m, activeChannel),
+      emptyEl,
+    });
+  }
+
+  _patchToys() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    const panel = this.renderToysPanel();
+    replaceChildrenSafe(ws.toysHost, panel ? [panel] : []);
+  }
+
+  _patchToysTimer() {
+    const refs = this._shell?.toyTimerRefs;
+    if (!this.state.toysOpen || !refs || refs.channelId !== this.state.activeChannelId) {
+      return;
+    }
+    const toys = this.getChannelToys(this.state.activeChannelId);
+    const timer = toys.timer;
+    const remaining = computeTimerRemainingMs(timer, Date.now());
+    if (timer.status !== refs.renderedStatus) {
+      this._patchToys();
+      return;
+    }
+    refs.displayEl.textContent = formatTimerMs(remaining);
+  }
+
+  _patchComposer() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    syncInputValue(ws.composerInput, this.state.composerText);
+    ws.composerInput.setAttribute(
+      "placeholder",
+      "Message (supports /commands, **bold**, `code`, links)…",
     );
+    ws.composerInput.disabled = false;
+    this.renderCommandPopupOnly(ws.composerPopupHost);
+  }
+
+  _patchRightRail() {
+    const ws = this._shell?.workspace;
+    if (!ws) return;
+    const isGuest = Boolean(this.state.guestMode);
+    ws.railTitleEl.textContent = isGuest ? "Channel Visitors" : "Home · Friends";
+    ws.friendsLabelEl.className = isGuest ? "section-label hidden" : "section-label";
+    ws.friendAddForm.className = isGuest ? "friend-add-form hidden" : "friend-add-form";
+    syncInputValue(ws.friendAddInput, this.state.friendHandleInput);
+    const saved = saveScrollTop(ws.railScrollEl);
+    replaceChildrenSafe(ws.railListHost, this._buildRightRailListItems());
+    restoreScrollTop(ws.railScrollEl, saved);
+  }
+
+  _patchModal() {
+    if (this.state.modal !== "campsite" || this.state.guestMode) {
+      this._shell.campsiteRefs = null;
+      this._campsiteCanvas = null;
+      this._lastCampsiteNodes = [];
+    }
     const modal = this.renderModal();
-    if (modal) this.root.appendChild(modal);
-    this._drawCampsiteCanvas();
+    if (!modal) {
+      this._shell.modalName = null;
+      this._shell.campsiteRefs = null;
+      this._campsiteCanvas = null;
+      this._lastCampsiteNodes = [];
+      replaceChildrenSafe(this._shell.modalHost, []);
+      return;
+    }
+    this._shell.modalName = this.state.modal;
+    replaceChildrenSafe(this._shell.modalHost, [modal]);
+  }
+
+  render(mask = RENDER_REGIONS.ALL) {
+    const effectiveMask = typeof mask === "number" ? mask : RENDER_REGIONS.ALL;
+    if (this.root.getAttribute?.("data-view") !== this.state.view) {
+      this.root.setAttribute("data-view", this.state.view);
+    }
+
+    if (effectiveMask & RENDER_REGIONS.BANNERS) {
+      this._patchBanners();
+    }
+
+    if (this.state.view === "workspace") {
+      const justMounted = this._ensureWorkspaceShell();
+      const wsMask = justMounted ? RENDER_REGIONS.ALL : effectiveMask;
+      this._syncDrawerClasses();
+      if (wsMask & RENDER_REGIONS.SIDEBAR) this._patchSidebar();
+      if (wsMask & RENDER_REGIONS.PROFILE_FOOTER) this._patchProfileFooter();
+      if (wsMask & RENDER_REGIONS.HEADER) this._patchHeader();
+      if (wsMask & RENDER_REGIONS.CALL_BAR) this._patchCallBar();
+      if (wsMask & RENDER_REGIONS.MESSAGES) this._patchMessages();
+      if (wsMask & RENDER_REGIONS.TOYS) {
+        this._patchToys();
+      } else if (wsMask & RENDER_REGIONS.TOYS_TIMER) {
+        this._patchToysTimer();
+      }
+      if (wsMask & RENDER_REGIONS.COMPOSER) this._patchComposer();
+      if (wsMask & RENDER_REGIONS.RIGHT_RAIL) this._patchRightRail();
+    } else {
+      if (this._shell.mountedView === "workspace") {
+        this._teardownWorkspaceShell();
+      }
+      const shouldRebuildAuth =
+        this._shell.mountedView !== "auth" ||
+        this._shell.authMode !== this.state.authMode ||
+        effectiveMask === RENDER_REGIONS.ALL;
+      if (shouldRebuildAuth) {
+        const authNode = this.renderAuthView();
+        replaceChildrenSafe(this._shell.viewHost, [authNode]);
+        this._shell.mountedView = "auth";
+        this._shell.authView = authNode;
+        this._shell.authMode = this.state.authMode;
+      }
+    }
+
+    if (effectiveMask & RENDER_REGIONS.MODAL) {
+      this._patchModal();
+    } else if (effectiveMask & RENDER_REGIONS.CAMPSITE_BODY) {
+      if (this.state.modal === "campsite" && !this.state.guestMode) {
+        if (this._shell.modalName === "campsite" && this._shell.campsiteRefs) {
+          this._patchCampsiteBody();
+        } else {
+          this._patchModal();
+        }
+      }
+    }
   }
 }
 

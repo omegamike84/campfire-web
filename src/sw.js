@@ -18,6 +18,7 @@ export const APP_SHELL_ASSETS = [
   "/src/crypto.js",
   "/src/cache.js",
   "/src/sanitize.js",
+  "/src/virtual_list.js",
   "/src/api.js",
   "/src/ws.js",
   "/src/livekit_adapter.js",
@@ -37,6 +38,7 @@ export function isAppShellAsset(urlOrPath, sameOrigin = "https://localhost") {
     return false;
   }
   if (parsed.origin !== new URL(sameOrigin).origin) return false;
+  if (parsed.search !== "") return false;
   return APP_SHELL_SET.has(parsed.pathname);
 }
 

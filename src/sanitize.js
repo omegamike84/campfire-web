@@ -1,10 +1,29 @@
 /**
  * Strict XSS defense, safe URL validator, HTML escaper, and safe Markdown AST/DOM renderer.
- * NEVER interpolate untrusted text, usernames, embed fields, or URLs into innerHTML.
+ * NEVER interpolate untrusted text, usernames, embed fields, or URLs into raw HTML DOM sinks.
  */
+
+export const MAX_MARKDOWN_CACHE_ENTRIES = 512;
+export const MAX_MARKDOWN_CACHE_ENTRY_CHARS = 8192;
+export const MAX_MARKDOWN_CACHE_TOTAL_CHARS = 512_000;
 
 const CONTROL_OR_WHITESPACE_RE = /[\u0000-\u001f\u007f\s]/;
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
+const markdownLineCache = new Map();
+let cacheTotalChars = 0;
+let cacheHits = 0;
+let cacheMisses = 0;
+
+function freezeMarkdownLines(lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const tokens = lines[i];
+    for (let j = 0; j < tokens.length; j += 1) {
+      Object.freeze(tokens[j]);
+    }
+    Object.freeze(tokens);
+  }
+  return Object.freeze(lines);
+}
 
 export function escapeHtml(input) {
   return String(input ?? "")
@@ -132,14 +151,67 @@ export function renderMarkdownHtml(input) {
 }
 
 /**
- * Safe DOM-node builder for message text (avoids innerHTML completely).
+ * Bounded LRU cache mapping raw message strings to parsed Markdown token lines.
+ */
+export function parseMarkdownLinesCached(input) {
+  const raw = String(input ?? "");
+  if (raw.length > MAX_MARKDOWN_CACHE_ENTRY_CHARS) {
+    cacheMisses += 1;
+    return freezeMarkdownLines(raw.split("\n").map((line) => parseMarkdownTokens(line)));
+  }
+  const cached = markdownLineCache.get(raw);
+  if (cached !== undefined) {
+    markdownLineCache.delete(raw);
+    markdownLineCache.set(raw, cached);
+    cacheHits += 1;
+    return cached.lines;
+  }
+  const parsed = freezeMarkdownLines(raw.split("\n").map((line) => parseMarkdownTokens(line)));
+  markdownLineCache.set(raw, { lines: parsed, len: raw.length });
+  cacheTotalChars += raw.length;
+  while (
+    markdownLineCache.size > MAX_MARKDOWN_CACHE_ENTRIES ||
+    cacheTotalChars > MAX_MARKDOWN_CACHE_TOTAL_CHARS
+  ) {
+    const oldestKey = markdownLineCache.keys().next().value;
+    const oldest = markdownLineCache.get(oldestKey);
+    markdownLineCache.delete(oldestKey);
+    if (oldest) {
+      cacheTotalChars = Math.max(0, cacheTotalChars - oldest.len);
+    }
+  }
+  cacheMisses += 1;
+  return parsed;
+}
+
+export function clearMarkdownCache() {
+  markdownLineCache.clear();
+  cacheTotalChars = 0;
+  cacheHits = 0;
+  cacheMisses = 0;
+}
+
+export function getMarkdownCacheStats() {
+  return {
+    size: markdownLineCache.size,
+    maxEntries: MAX_MARKDOWN_CACHE_ENTRIES,
+    totalChars: cacheTotalChars,
+    maxEntryChars: MAX_MARKDOWN_CACHE_ENTRY_CHARS,
+    maxTotalChars: MAX_MARKDOWN_CACHE_TOTAL_CHARS,
+    hits: cacheHits,
+    misses: cacheMisses,
+  };
+}
+
+/**
+ * Safe DOM-node builder for message text (uses explicit text/element DOM APIs only).
  */
 export function renderMarkdownToFragment(input, doc = globalThis.document) {
   const frag = doc.createDocumentFragment();
-  const lines = String(input ?? "").split("\n");
-  lines.forEach((line, idx) => {
+  const parsedLines = parseMarkdownLinesCached(input);
+  parsedLines.forEach((tokens, idx) => {
     if (idx > 0) frag.appendChild(doc.createElement("br"));
-    for (const tok of parseMarkdownTokens(line)) {
+    for (const tok of tokens) {
       if (tok.type === "code") {
         const el = doc.createElement("code");
         el.textContent = tok.value;
@@ -153,12 +225,17 @@ export function renderMarkdownToFragment(input, doc = globalThis.document) {
         el.textContent = tok.value;
         frag.appendChild(el);
       } else if (tok.type === "link") {
-        const a = doc.createElement("a");
-        a.setAttribute("href", tok.href);
-        a.setAttribute("target", "_blank");
-        a.setAttribute("rel", "noopener noreferrer nofollow");
-        a.textContent = tok.label;
-        frag.appendChild(a);
+        const safeHref = sanitizeUrl(tok.href);
+        if (!safeHref) {
+          frag.appendChild(doc.createTextNode(tok.label ?? ""));
+        } else {
+          const a = doc.createElement("a");
+          a.setAttribute("href", safeHref);
+          a.setAttribute("target", "_blank");
+          a.setAttribute("rel", "noopener noreferrer nofollow");
+          a.textContent = tok.label;
+          frag.appendChild(a);
+        }
       } else if (tok.type === "mention") {
         const span = doc.createElement("span");
         span.className = "mention";

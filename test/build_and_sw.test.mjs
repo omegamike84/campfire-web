@@ -24,6 +24,7 @@ test("dist/ contains built PWA app shell and all modules", () => {
     "src/crypto.js",
     "src/cache.js",
     "src/sanitize.js",
+    "src/virtual_list.js",
     "src/api.js",
     "src/ws.js",
     "src/livekit_adapter.js",

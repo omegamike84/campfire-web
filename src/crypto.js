@@ -10,6 +10,7 @@
 export const PQC_SUITE_VERSION = "mlkem768-mldsa65-aes256gcm-v1";
 export const AES_KEY_BYTES = 32;
 export const AES_IV_BYTES = 12;
+export const BASE64_CHUNK_BYTES = 0x8000;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -47,16 +48,79 @@ export function utf8Decode(bytes) {
 }
 
 export function toBase64(bytes) {
-  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  let bin = "";
-  for (let i = 0; i < arr.length; i += 1) {
-    bin += String.fromCharCode(arr[i]);
+  const arr =
+    bytes instanceof Uint8Array
+      ? bytes
+      : ArrayBuffer.isView(bytes)
+        ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        : new Uint8Array(bytes);
+  if (typeof btoa !== "function" && typeof Buffer !== "undefined") {
+    return Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength).toString("base64");
   }
-  return btoa(bin);
+  const chunks = [];
+  for (let i = 0; i < arr.length; i += BASE64_CHUNK_BYTES) {
+    chunks.push(String.fromCharCode.apply(null, arr.subarray(i, i + BASE64_CHUNK_BYTES)));
+  }
+  return btoa(chunks.join(""));
 }
 
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_STD_PADDED_RE = /^[A-Za-z0-9+/]+={1,2}$/;
+const BASE64_URL_PADDED_RE = /^[A-Za-z0-9\-_]+={1,2}$/;
+const BASE64_STD_UNPADDED_RE = /^[A-Za-z0-9+/]+$/;
+const BASE64_URL_UNPADDED_RE = /^[A-Za-z0-9\-_]+$/;
+
 export function fromBase64(b64) {
-  const normalized = String(b64).replaceAll("-", "+").replaceAll("_", "/");
+  if (typeof b64 !== "string") {
+    throw new TypeError("Base64 input must be a string.");
+  }
+  if (b64.length === 0) {
+    return new Uint8Array(0);
+  }
+  if (/\s/.test(b64)) {
+    throw new Error("Invalid base64 whitespace.");
+  }
+  const hasStd = b64.includes("+") || b64.includes("/");
+  const hasUrl = b64.includes("-") || b64.includes("_");
+  if (hasStd && hasUrl) {
+    throw new Error("Invalid base64: mixed standard and URL-safe alphabets.");
+  }
+  const hasPadding = b64.includes("=");
+  const rem = b64.length % 4;
+
+  if (hasPadding) {
+    const paddedRe = hasUrl ? BASE64_URL_PADDED_RE : BASE64_STD_PADDED_RE;
+    if (!paddedRe.test(b64) || rem !== 0) {
+      throw new Error("Invalid base64 padding or characters.");
+    }
+  } else {
+    const unpaddedRe = hasUrl ? BASE64_URL_UNPADDED_RE : BASE64_STD_UNPADDED_RE;
+    if (!unpaddedRe.test(b64) || rem === 1) {
+      throw new Error("Invalid base64 length or characters.");
+    }
+  }
+
+  let normalized = hasUrl ? b64.replaceAll("-", "+").replaceAll("_", "/") : b64;
+  if (!hasPadding) {
+    if (rem === 2) {
+      normalized += "==";
+    } else if (rem === 3) {
+      normalized += "=";
+    }
+  }
+
+  if (normalized.endsWith("==")) {
+    const val = BASE64_ALPHABET.indexOf(normalized[normalized.length - 3]);
+    if (val < 0 || (val & 0x0f) !== 0) {
+      throw new Error("Invalid base64: non-canonical trailing bits.");
+    }
+  } else if (normalized.endsWith("=")) {
+    const val = BASE64_ALPHABET.indexOf(normalized[normalized.length - 2]);
+    if (val < 0 || (val & 0x03) !== 0) {
+      throw new Error("Invalid base64: non-canonical trailing bits.");
+    }
+  }
+
   const bin = atob(normalized);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i += 1) {
