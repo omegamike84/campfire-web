@@ -957,6 +957,90 @@ export class CampfireApiClient {
     });
   }
 
+  // --- Phase 13: Tabletop OS (Ephemeral WASM Cartridges & Private Slices) ---
+  // Note: `tableId` MUST preserve exact case (e.g. "Table_hearth_01").
+  listTables(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/tables`);
+  }
+
+  openTable(channelId, tableId, payload = {}) {
+    const body = {
+      cartridge_id: payload?.cartridge_id ?? payload?.cartridgeId ?? "",
+      cartridge_sha384: payload?.cartridge_sha384 ?? payload?.cartridgeSha384 ?? "",
+      max_seats: payload?.max_seats ?? payload?.maxSeats ?? 4,
+    };
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/open`,
+      {
+        method: "POST",
+        body,
+      },
+    );
+  }
+
+  seatTable(channelId, tableId, payload = {}) {
+    const action = String(payload?.action ?? "").trim().toLowerCase();
+    if (action !== "join" && action !== "leave") {
+      throw new ApiError("Invalid table seat action (must be 'join' or 'leave').", {
+        code: "invalid_seat_action",
+      });
+    }
+    const body = {
+      action,
+      seat_index: payload?.seat_index ?? payload?.seatIndex ?? null,
+    };
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/seat`,
+      {
+        method: "POST",
+        body,
+      },
+    );
+  }
+
+  closeTable(channelId, tableId) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/close`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  postTableEnvelope(channelId, tableId, payload = {}) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/envelope`,
+      {
+        method: "POST",
+        body: payload ?? {},
+      },
+    );
+  }
+
+  postTableSlices(channelId, tableId, payload = {}) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/slices`,
+      {
+        method: "POST",
+        body: payload ?? {},
+      },
+    );
+  }
+
+  getTableSlices(channelId, tableId, { epoch = null, deviceId = null, device_id = null } = {}) {
+    const params = new URLSearchParams();
+    if (epoch !== null && epoch !== undefined && String(epoch).trim() !== "") {
+      params.set("epoch", String(epoch));
+    }
+    const resolvedDeviceId = device_id ?? deviceId;
+    if (resolvedDeviceId !== null && resolvedDeviceId !== undefined && String(resolvedDeviceId).trim() !== "") {
+      params.set("device_id", String(resolvedDeviceId));
+    }
+    const qs = params.toString();
+    const base = `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/slices`;
+    return this.request(qs ? `${base}?${qs}` : base);
+  }
+
   // --- Phase 10 Wave 2: "Campfire Lit" Gathering Rituals & Zero-Metadata WebPush ---
   getHearthStatus() {
     return this.request("/api/v1/hearth/status");

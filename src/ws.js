@@ -53,6 +53,12 @@ export const PHASE12_WS_EVENTS = Object.freeze([
   "activity_updated",
 ]);
 
+export const PHASE13_WS_EVENTS = Object.freeze([
+  "table_session_updated",
+  "table_state_updated",
+  "table_private_slice",
+]);
+
 const VALID_ROOM_POSTURES = new Set(["open", "listening", "heads_down"]);
 const VALID_ACTIVITY_VISIBILITIES = new Set(["friends_only", "all_communities"]);
 const ACTIVITY_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/g;
@@ -82,6 +88,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     ...PHASE10_WAVE3_WS_EVENTS,
     ...PHASE11_WAVE2_WS_EVENTS,
     ...PHASE12_WS_EVENTS,
+    ...PHASE13_WS_EVENTS,
   ]),
 );
 

@@ -30,6 +30,7 @@ export const APP_SHELL_ASSETS = [
   "/src/avatar_crop.js",
   "/src/toys.js",
   "/src/campsite.js",
+  "/src/wasm_cartridge_host.js",
 ];
 
 const APP_SHELL_SET = new Set(APP_SHELL_ASSETS);

@@ -112,6 +112,11 @@ import {
   validateToyEvent,
 } from "./toys.js";
 import { VirtualMessageList } from "./virtual_list.js";
+import {
+  resolveThemePalette,
+  verifyCfcartBytes,
+  WasmCartridgeHost,
+} from "./wasm_cartridge_host.js";
 import { buildPeerWsUrl, CampfireWsClient, extractWsPayload } from "./ws.js";
 
 export const RENDER_REGIONS = Object.freeze({
@@ -1022,6 +1027,154 @@ export function formatActivityBadgeText(activity) {
   return `Playing ${norm.title}`;
 }
 
+// --- Phase 13: Tabletop OS (First-Party Signed WASM Cartridges) ---
+export const FIRST_PARTY_CARTRIDGE_SIGNER_FP_SHA384 =
+  "5b111f593cdb2af66d3965b3797cd8aa3d255cef2d1c3021868d8ef52d2c64b45b7519af42f4ec0ee2627ada3b9fff6d";
+
+export const DEFAULT_TABLE_ID = "Table_hearth_01";
+
+export const TABLE_MIN_SEATS = 1;
+export const TABLE_MAX_SEATS = 8;
+
+export const FIRST_PARTY_CARTRIDGES = Object.freeze([
+  Object.freeze({
+    id: "deck_52",
+    name: "52-Card Deck Sandbox",
+    version: "1.0.0",
+    min_seats: 1,
+    max_seats: 8,
+    canvas_width: 320,
+    canvas_height: 240,
+    capabilities: Object.freeze(["canvas2d", "input", "sfx", "commit_reveal_rng", "private_seat_slice"]),
+    archive_sha384:
+      "e94a744abf08110f4f3daddfd43464d2d8524d1a4eba51d61d273eb2fdecc6c424f2c50538e155f0c9540a241b222a7e",
+    wasm_sha384:
+      "1d9bf78fa9f3c580c84e0973ccab6f7be8f2e718780aeeb5e10f92bea8e37a89802f9567bd759b8e0383d2f9471facc6",
+    url: "./cartridges/deck_52.cfcart",
+  }),
+  Object.freeze({
+    id: "liars_dice",
+    name: "Liar's Dice (Tavern Cup)",
+    version: "1.0.0",
+    min_seats: 2,
+    max_seats: 8,
+    canvas_width: 320,
+    canvas_height: 240,
+    capabilities: Object.freeze(["canvas2d", "input", "sfx", "commit_reveal_rng", "private_seat_slice"]),
+    archive_sha384:
+      "ddd0afb41e6eb6292b969e0461248f86ce1a8e64aa00ca7fa79700fcb835399cad6dcbb14bff161389294519f4bde118",
+    wasm_sha384:
+      "4a6106f0eadfd3b95e74b717cd571b35e6b23cbd85e418274aa9e63298bfd939c8c05d0f3e5672c41567be5a107a4062",
+    url: "./cartridges/liars_dice.cfcart",
+  }),
+  Object.freeze({
+    id: "tavern_chess",
+    name: "Tavern Chess & Checkers",
+    version: "1.0.0",
+    min_seats: 2,
+    max_seats: 2,
+    canvas_width: 320,
+    canvas_height: 240,
+    capabilities: Object.freeze(["canvas2d", "input", "sfx"]),
+    archive_sha384:
+      "664605d58c27fd1ea34758766c9d890042e2f1f70a1523e8905ece3d29811f335f46553177fc79e7f7cdd34106894f05",
+    wasm_sha384:
+      "22435ae340b611c0ca8d3d80c89d749cbcc9e177b26bd01178d27e1d17d6e35782428503a7af5e5602cac75a28f53efa",
+    url: "./cartridges/tavern_chess.cfcart",
+  }),
+  Object.freeze({
+    id: "hearth_battlemap",
+    name: "Tactical Hearth Battlemap",
+    version: "1.0.0",
+    min_seats: 1,
+    max_seats: 8,
+    canvas_width: 320,
+    canvas_height: 240,
+    capabilities: Object.freeze(["canvas2d", "input", "sfx", "private_seat_slice"]),
+    archive_sha384:
+      "8c7107d74e0ed4d766c2fa0f5084352aa477eec1523aa9d6ed2edb8d045277452ad55bf243e48c6741d941f29330297c",
+    wasm_sha384:
+      "83eded8366c5d885611d0c9215f90ed99324a610a906ed16884cf6b82bb9b5774ee20643cf162578006da7e54d98d494",
+    url: "./cartridges/hearth_battlemap.cfcart",
+  }),
+  Object.freeze({
+    id: "pixel_coaster",
+    name: "Shared 64x64 Pixel Coaster",
+    version: "1.0.0",
+    min_seats: 1,
+    max_seats: 8,
+    canvas_width: 256,
+    canvas_height: 256,
+    capabilities: Object.freeze(["canvas2d", "input", "sfx"]),
+    archive_sha384:
+      "4a834ac66e1955cec44fb979ca9aa213122ccc586aedf7aae1120625819ab506f42931710ae7ebfc16a9682337321225",
+    wasm_sha384:
+      "5fbbbf67310262a5817f68741e5d3667783df0ed16e38843c1a73904b09b54ed670199a2f2cf2a0ee2b5e9df3ee12f92",
+    url: "./cartridges/pixel_coaster.cfcart",
+  }),
+]);
+
+export function normalizeTableSession(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const tableId = String(raw.table_id ?? raw.id ?? "").trim();
+  if (!tableId || tableId === "__proto__" || tableId === "constructor" || tableId === "prototype") {
+    return null;
+  }
+  const seats = Object.create(null);
+  if (raw.seats && typeof raw.seats === "object" && !Array.isArray(raw.seats)) {
+    for (const [k, v] of Object.entries(raw.seats)) {
+      const idx = Number.parseInt(String(k), 10);
+      if (Number.isInteger(idx) && idx >= 0 && idx < TABLE_MAX_SEATS && v) {
+        seats[String(idx)] = String(v).trim().toLowerCase();
+      }
+    }
+  }
+  const maxSeatsNum = Number(raw.max_seats);
+  const maxSeats =
+    Number.isInteger(maxSeatsNum) && maxSeatsNum >= TABLE_MIN_SEATS && maxSeatsNum <= TABLE_MAX_SEATS
+      ? maxSeatsNum
+      : TABLE_MAX_SEATS;
+  const epochNum = Number(raw.table_epoch);
+  const seqNum = Number(raw.seq);
+  const rawRngStatus = String(raw.rng_status ?? "idle").trim().toLowerCase();
+  const rngStatus =
+    rawRngStatus === "commit_pending" || rawRngStatus === "revealed" || rawRngStatus === "verified"
+      ? rawRngStatus
+      : "idle";
+  return {
+    table_id: tableId,
+    table_epoch: Number.isInteger(epochNum) && epochNum >= 0 ? epochNum : 0,
+    cartridge_id: String(raw.cartridge_id ?? "").trim(),
+    cartridge_sha384: String(raw.cartridge_sha384 ?? "").trim().toLowerCase(),
+    max_seats: maxSeats,
+    host_user_id: raw.host_user_id ? String(raw.host_user_id).trim().toLowerCase() : null,
+    seats,
+    seq: Number.isInteger(seqNum) && seqNum >= 0 ? seqNum : 0,
+    open: raw.open !== false,
+    latest_envelope:
+      raw.latest_envelope && typeof raw.latest_envelope === "object" && !Array.isArray(raw.latest_envelope)
+        ? { ...raw.latest_envelope }
+        : null,
+    rng_status: rngStatus,
+  };
+}
+
+function getCartridgeMeta(cartridgeId) {
+  const id = String(cartridgeId ?? "").trim();
+  return FIRST_PARTY_CARTRIDGES.find((c) => c.id === id) ?? null;
+}
+
+function tableSliceKey(channelId, tableId) {
+  return `${String(channelId ?? "").trim().toLowerCase()}|${String(tableId ?? "").trim()}`;
+}
+
+function formatRngStatusLabel(status) {
+  if (status === "commit_pending") return "RNG: Commit Pending";
+  if (status === "revealed") return "RNG: Revealed";
+  if (status === "verified") return "RNG: Verified";
+  return "RNG: Idle";
+}
+
 const SLASH_COMMANDS = [
   { name: "/help", description: "List available commands" },
   { name: "/poll", description: "Create an encrypted poll (question | opt1 | opt2)" },
@@ -1465,7 +1618,21 @@ export class CampfireApp {
       cowatchStateByChannel: Object.create(null),
       activitiesByUser: Object.create(null),
       bardListenMode: "room_aux",
+      tablesByChannel: Object.create(null),
+      tabletopActiveTableId: DEFAULT_TABLE_ID,
+      tabletopActiveCartridgeId: null,
+      tabletopLoadedReport: null,
+      tabletopLoading: false,
+      tabletopError: "",
+      tabletopSecretPeek: false,
+      tabletopPrivateSliceBytes: null,
+      tabletopPrivateSliceByTable: Object.create(null),
+      tabletopRngStatus: "idle",
+      tabletopSfxCount: 0,
+      tabletopLastExportUrl: "",
     };
+    this._tabletopHost = null;
+    this._tabletopCanvas = null;
     this._traceObjectUrls = new Set();
     this._pendingWsPosture = null;
     this._campsiteCanvas = null;
@@ -2133,6 +2300,12 @@ export class CampfireApp {
       this._revokeAllTraceObjectUrls();
       this.state.tracesModalChannelId = "";
       this.state.tracesError = "";
+    }
+    if (this.state.modal === "tabletop") {
+      this._clearTabletopPrivateSlice();
+      this.state.tabletopSecretPeek = false;
+      this.state.tabletopError = "";
+      this._tabletopCanvas = null;
     }
     this.state.modal = null;
     this.state.aiMemoryModalAgent = null;
@@ -3220,6 +3393,32 @@ export class CampfireApp {
         this._setUserActivity(userId, payload.activity);
         this.render(RENDER_REGIONS.RIGHT_RAIL);
       }
+    } else if (frame.type === "table_session_updated") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      if (chId && payload.table) {
+        this._upsertTableSession(chId, payload.table);
+        this.render(
+          RENDER_REGIONS.HEADER | (this.state.modal === "tabletop" ? RENDER_REGIONS.MODAL : 0),
+        );
+      }
+    } else if (frame.type === "table_state_updated") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      const tableId = String(payload.table_id ?? "").trim();
+      if (chId && tableId) {
+        this._applyTableStateUpdate(chId, tableId, payload);
+        this.render(
+          RENDER_REGIONS.HEADER | (this.state.modal === "tabletop" ? RENDER_REGIONS.MODAL : 0),
+        );
+      }
+    } else if (frame.type === "table_private_slice") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      const tableId = String(payload.table_id ?? "").trim();
+      if (chId && tableId) {
+        this._applyTablePrivateSlice(chId, tableId, payload);
+        if (this.state.modal === "tabletop") {
+          this.render(RENDER_REGIONS.MODAL);
+        }
+      }
     } else if (frame.type === "error") {
       const pending = this._pendingWsPosture;
       if (pending) {
@@ -3340,6 +3539,777 @@ export class CampfireApp {
       delete next[chId];
     }
     this.state.cowatchStateByChannel = next;
+  }
+
+  // --- Phase 13: Tabletop OS State & Controller Methods ---
+  _getChannelTables(channelId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return [];
+    const container = this.state.tablesByChannel;
+    if (!container || typeof container !== "object" || !Object.hasOwn(container, chId)) {
+      return [];
+    }
+    const tableMap = container[chId];
+    if (!tableMap || typeof tableMap !== "object") return [];
+    const list = [];
+    for (const key of Object.keys(tableMap)) {
+      const entry = tableMap[key];
+      if (entry && entry.open !== false) list.push(entry);
+    }
+    return list.sort((a, b) => (a.table_id < b.table_id ? -1 : a.table_id > b.table_id ? 1 : 0));
+  }
+
+  _getTableSession(channelId, tableId = this.state.tabletopActiveTableId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const tid = String(tableId ?? "").trim();
+    if (!chId || !tid) return null;
+    const container = this.state.tablesByChannel;
+    if (!container || typeof container !== "object" || !Object.hasOwn(container, chId)) {
+      return null;
+    }
+    const tableMap = container[chId];
+    if (!tableMap || typeof tableMap !== "object" || !Object.hasOwn(tableMap, tid)) {
+      return null;
+    }
+    return tableMap[tid] ?? null;
+  }
+
+  _setChannelTables(channelId, rawTables) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return;
+    const tableMap = Object.create(null);
+    if (Array.isArray(rawTables)) {
+      for (const raw of rawTables) {
+        const normalized = normalizeTableSession(raw);
+        if (normalized && normalized.open) {
+          tableMap[normalized.table_id] = normalized;
+        }
+      }
+    }
+    const next = toNullProtoMap(this.state.tablesByChannel);
+    next[chId] = tableMap;
+    this.state.tablesByChannel = next;
+  }
+
+  _upsertTableSession(channelId, rawTable) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const normalized = normalizeTableSession(rawTable);
+    if (!chId || !normalized) return null;
+    const prevContainer = this.state.tablesByChannel;
+    const existingMap =
+      prevContainer && typeof prevContainer === "object" && Object.hasOwn(prevContainer, chId)
+        ? prevContainer[chId]
+        : null;
+    const nextMap = toNullProtoMap(existingMap);
+    if (!normalized.open) {
+      if (Object.hasOwn(nextMap, normalized.table_id)) {
+        delete nextMap[normalized.table_id];
+      }
+      this._clearTabletopPrivateSlice(chId, normalized.table_id);
+      if (this.state.tabletopActiveTableId === normalized.table_id) {
+        this.state.tabletopSecretPeek = false;
+        this.state.tabletopRngStatus = "idle";
+      }
+    } else {
+      const prev = Object.hasOwn(nextMap, normalized.table_id) ? nextMap[normalized.table_id] : null;
+      if (prev) {
+        if (!normalized.latest_envelope && prev.latest_envelope && normalized.table_epoch === prev.table_epoch) {
+          normalized.latest_envelope = prev.latest_envelope;
+        }
+        if (normalized.rng_status === "idle" && prev.rng_status && normalized.table_epoch === prev.table_epoch) {
+          normalized.rng_status = prev.rng_status;
+        }
+      }
+      nextMap[normalized.table_id] = normalized;
+    }
+    const next = toNullProtoMap(prevContainer);
+    next[chId] = nextMap;
+    this.state.tablesByChannel = next;
+    return normalized;
+  }
+
+  _applyTableStateUpdate(channelId, tableId, payload) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const tid = String(tableId ?? "").trim();
+    if (!chId || !tid || !payload || typeof payload !== "object") return;
+    const prev = this._getTableSession(chId, tid);
+    const kind = String(payload.envelope_kind ?? "").trim().toLowerCase();
+    let nextRngStatus = prev?.rng_status ?? "idle";
+    if (kind === "rng_commit" || kind === "commit") {
+      nextRngStatus = "commit_pending";
+    } else if (kind === "rng_reveal" || kind === "reveal") {
+      nextRngStatus = "revealed";
+    } else if (kind === "rng_verified" || kind === "verified") {
+      nextRngStatus = "verified";
+    }
+    const seqVal = Number(payload.seq);
+    const epochVal = Number(payload.table_epoch);
+    const updated = normalizeTableSession({
+      ...(prev ?? {
+        table_id: tid,
+        table_epoch: Number.isInteger(epochVal) && epochVal >= 0 ? epochVal : 0,
+        cartridge_id: this.state.tabletopActiveCartridgeId ?? "",
+        max_seats: TABLE_MAX_SEATS,
+        seats: Object.create(null),
+        open: true,
+      }),
+      table_id: tid,
+      table_epoch: Number.isInteger(epochVal) && epochVal >= 0 ? epochVal : (prev?.table_epoch ?? 0),
+      seq: Number.isInteger(seqVal) && seqVal >= 0 ? seqVal : (prev?.seq ?? 0),
+      latest_envelope: { ...payload },
+      rng_status: nextRngStatus,
+      open: true,
+    });
+    if (updated) {
+      this._upsertTableSession(chId, updated);
+      if (this.state.tabletopActiveTableId === tid) {
+        this.state.tabletopRngStatus = updated.rng_status;
+      }
+    }
+  }
+
+  _applyTablePrivateSlice(channelId, tableId, payload) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const tid = String(tableId ?? "").trim();
+    if (!chId || !tid || !payload || typeof payload !== "object") return;
+    const key = tableSliceKey(chId, tid);
+    const nextSlices = toNullProtoMap(this.state.tabletopPrivateSliceByTable);
+    nextSlices[key] = {
+      channel_id: chId,
+      table_id: tid,
+      table_epoch: Number(payload.table_epoch ?? 0),
+      seat_index: Number.isInteger(Number(payload.seat_index)) ? Number(payload.seat_index) : 0,
+      sender_device_id: String(payload.sender_device_id ?? ""),
+      recipient_device_id: String(payload.recipient_device_id ?? ""),
+      wrapped_slice_b64: String(payload.wrapped_slice_b64 ?? ""),
+      kem_ciphertext_b64: String(payload.kem_ciphertext_b64 ?? ""),
+      received_at: String(payload.created_at ?? new Date().toISOString()),
+    };
+    this.state.tabletopPrivateSliceByTable = nextSlices;
+
+    if (this.state.tabletopSecretPeek && this.state.tabletopActiveTableId === tid) {
+      const encoded = new TextEncoder().encode(String(payload.wrapped_slice_b64 ?? ""));
+      this.state.tabletopPrivateSliceBytes = encoded;
+      if (this._tabletopHost && typeof this._tabletopHost.setPrivateSlice === "function") {
+        try {
+          this._tabletopHost.setPrivateSlice(encoded);
+          this._tabletopHost.render();
+          this._renderTabletopCanvas();
+        } catch {
+          // Ignore oversized/unloaded host slice errors cleanly.
+        }
+      }
+    }
+  }
+
+  _clearTabletopPrivateSlice(channelId = null, tableId = null) {
+    if (this.state.tabletopPrivateSliceBytes instanceof Uint8Array) {
+      this.state.tabletopPrivateSliceBytes.fill(0);
+    }
+    this.state.tabletopPrivateSliceBytes = null;
+    if (channelId !== null && tableId !== null) {
+      const key = tableSliceKey(channelId, tableId);
+      const next = toNullProtoMap(this.state.tabletopPrivateSliceByTable);
+      if (Object.hasOwn(next, key)) {
+        delete next[key];
+      }
+      this.state.tabletopPrivateSliceByTable = next;
+    } else {
+      this.state.tabletopPrivateSliceByTable = Object.create(null);
+    }
+    if (this._tabletopHost && typeof this._tabletopHost.setPrivateSlice === "function") {
+      this._tabletopHost.setPrivateSlice(null);
+      if (this._tabletopHost.loaded) {
+        try {
+          this._tabletopHost.render();
+          this._renderTabletopCanvas();
+        } catch {
+          // Ignore render errors if host is tearing down.
+        }
+      }
+    }
+  }
+
+  _resetTabletopRuntime() {
+    this._clearTabletopPrivateSlice();
+    this._tabletopHost = null;
+    this._tabletopCanvas = null;
+    this.state.tabletopActiveCartridgeId = null;
+    this.state.tabletopLoadedReport = null;
+    this.state.tabletopLoading = false;
+    this.state.tabletopError = "";
+    this.state.tabletopSecretPeek = false;
+    this.state.tabletopRngStatus = "idle";
+    this.state.tabletopSfxCount = 0;
+    this.state.tabletopLastExportUrl = "";
+  }
+
+  _getMyTableSeat(channelId, tableId = this.state.tabletopActiveTableId) {
+    const session = this._getTableSession(channelId, tableId);
+    const myUid = String(this.state.user?.id ?? "").trim().toLowerCase();
+    if (!session || !myUid || !session.seats) return null;
+    for (const k of Object.keys(session.seats)) {
+      if (Object.hasOwn(session.seats, k) && session.seats[k] === myUid) {
+        const idx = Number.parseInt(k, 10);
+        return Number.isInteger(idx) ? idx : null;
+      }
+    }
+    return null;
+  }
+
+  async openTabletopModal(channelId = this.state.activeChannelId, tableId = null) {
+    const chId = String(channelId ?? this.state.activeChannelId ?? "").trim().toLowerCase();
+    if (!chId) return;
+    if (tableId) {
+      this.state.tabletopActiveTableId = String(tableId).trim() || DEFAULT_TABLE_ID;
+    } else {
+      const existing = this._getChannelTables(chId);
+      if (existing.length > 0 && !this._getTableSession(chId, this.state.tabletopActiveTableId)) {
+        this.state.tabletopActiveTableId = existing[0].table_id;
+      } else if (!this.state.tabletopActiveTableId) {
+        this.state.tabletopActiveTableId = DEFAULT_TABLE_ID;
+      }
+    }
+    this.state.tabletopError = "";
+    this.state.modal = "tabletop";
+    this.render(RENDER_REGIONS.MODAL | RENDER_REGIONS.HEADER);
+    if (!this.state.demoMode && typeof this.api?.listTables === "function") {
+      await this.refreshChannelTables(chId);
+    }
+  }
+
+  closeTabletopModal() {
+    if (this.state.modal === "tabletop") {
+      this._closeActiveModal({ restoreFocus: true });
+      return;
+    }
+    this._clearTabletopPrivateSlice();
+    this.state.tabletopSecretPeek = false;
+    this.state.tabletopError = "";
+    this._tabletopCanvas = null;
+  }
+
+  async refreshChannelTables(channelId = this.state.activeChannelId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId || this.state.demoMode || typeof this.api?.listTables !== "function") return [];
+    try {
+      const res = await this.api.listTables(chId);
+      const tables = Array.isArray(res) ? res : Array.isArray(res?.tables) ? res.tables : [];
+      this._setChannelTables(chId, tables);
+      const active = this._getTableSession(chId, this.state.tabletopActiveTableId);
+      if (active) {
+        this.state.tabletopRngStatus = active.rng_status ?? "idle";
+      }
+      this.render(
+        RENDER_REGIONS.HEADER | (this.state.modal === "tabletop" ? RENDER_REGIONS.MODAL : 0),
+      );
+      return this._getChannelTables(chId);
+    } catch (err) {
+      this.state.tabletopError = formatFederationError(err, "Failed to load open tables.");
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return [];
+    }
+  }
+
+  async launchTabletopCartridge(
+    cartridgeId,
+    {
+      channelId = this.state.activeChannelId,
+      tableId = this.state.tabletopActiveTableId || DEFAULT_TABLE_ID,
+      fetchImpl = null,
+      verifyOptions = {},
+    } = {},
+  ) {
+    const meta = getCartridgeMeta(cartridgeId);
+    if (!meta) {
+      this.state.tabletopError = `Unknown cartridge: ${String(cartridgeId ?? "")}`;
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const tid = String(tableId || DEFAULT_TABLE_ID).trim();
+    this.state.tabletopActiveTableId = tid;
+    this.state.tabletopLoading = true;
+    this.state.tabletopError = "";
+    this._clearTabletopPrivateSlice();
+    this.state.tabletopSecretPeek = false;
+    if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+
+    try {
+      const doFetch = fetchImpl ?? globalThis.fetch;
+      if (typeof doFetch !== "function") {
+        throw new Error("Fetch API unavailable to load cartridge bundle.");
+      }
+      const res = await doFetch(meta.url);
+      if (!res || !res.ok) {
+        throw new Error(`Failed to fetch ${meta.id}.cfcart (${res?.status ?? "network"})`);
+      }
+      const buf = await res.arrayBuffer();
+      const verified = await verifyCfcartBytes(new Uint8Array(buf), {
+        trustedSignerFpSha384: FIRST_PARTY_CARTRIDGE_SIGNER_FP_SHA384,
+        ...verifyOptions,
+      });
+
+      const host = new WasmCartridgeHost({
+        canvasWidth: meta.canvas_width,
+        canvasHeight: meta.canvas_height,
+      });
+      await host.load(verified.wasmBytes);
+
+      const mySeat = this._getMyTableSeat(chId, tid);
+      const localSeat = mySeat !== null && mySeat < meta.max_seats ? mySeat : 0;
+      const seatCount = Math.max(meta.min_seats, Math.min(meta.max_seats, meta.max_seats));
+      host.init(seatCount, localSeat);
+      const tick = host.render();
+      this._tabletopHost = host;
+      this.state.tabletopActiveCartridgeId = meta.id;
+      this.state.tabletopLoadedReport = verified;
+      this.state.tabletopSfxCount = tick?.sfxQueue?.length ?? 0;
+
+      if (chId && !this.state.demoMode && typeof this.api?.openTable === "function") {
+        try {
+          const opened = await this.api.openTable(chId, tid, {
+            cartridge_id: meta.id,
+            cartridge_sha384: verified.archiveSha384,
+            max_seats: meta.max_seats,
+          });
+          if (opened?.table) {
+            this._upsertTableSession(chId, opened.table);
+          }
+        } catch (openErr) {
+          if (openErr?.status === 409) {
+            await this.refreshChannelTables(chId);
+          } else {
+            this.state.tabletopError = formatFederationError(
+              openErr,
+              "Cartridge loaded locally; failed to open server table session.",
+            );
+          }
+        }
+      } else if (chId) {
+        this._upsertTableSession(chId, {
+          table_id: tid,
+          table_epoch: 1,
+          cartridge_id: meta.id,
+          cartridge_sha384: verified.archiveSha384,
+          max_seats: meta.max_seats,
+          host_user_id: this.state.user?.id ?? null,
+          seats: Object.create(null),
+          seq: 0,
+          open: true,
+        });
+      }
+
+      this.state.tabletopLoading = false;
+      this.render(
+        RENDER_REGIONS.HEADER | (this.state.modal === "tabletop" ? RENDER_REGIONS.MODAL : 0),
+      );
+      this._renderTabletopCanvas();
+      return true;
+    } catch (err) {
+      this.state.tabletopLoading = false;
+      this.state.tabletopError = err instanceof Error ? err.message : String(err);
+      if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+  }
+
+  async seatTableAction(
+    channelId,
+    tableId,
+    action,
+    seatIndex = null,
+  ) {
+    const chId = String(channelId ?? this.state.activeChannelId ?? "").trim().toLowerCase();
+    const tid = String(tableId ?? this.state.tabletopActiveTableId ?? DEFAULT_TABLE_ID).trim();
+    const normalizedAction = String(action ?? "").trim().toLowerCase();
+    if (!chId || !tid || (normalizedAction !== "join" && normalizedAction !== "leave")) {
+      return false;
+    }
+    this.state.tabletopError = "";
+    if (!this.state.demoMode && typeof this.api?.seatTable === "function") {
+      try {
+        const res = await this.api.seatTable(chId, tid, {
+          action: normalizedAction,
+          seat_index: seatIndex,
+        });
+        if (res?.table) {
+          this._upsertTableSession(chId, res.table);
+        }
+      } catch (err) {
+        this.state.tabletopError = formatFederationError(err, `Failed to ${normalizedAction} seat.`);
+        if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+        return false;
+      }
+    } else {
+      const existing = this._getTableSession(chId, tid);
+      if (existing) {
+        const nextSeats = toNullProtoMap(existing.seats);
+        const myUid = String(this.state.user?.id ?? "local-user").trim().toLowerCase();
+        if (normalizedAction === "join" && Number.isInteger(seatIndex)) {
+          for (const k of Object.keys(nextSeats)) {
+            if (nextSeats[k] === myUid) delete nextSeats[k];
+          }
+          nextSeats[String(seatIndex)] = myUid;
+        } else if (normalizedAction === "leave") {
+          for (const k of Object.keys(nextSeats)) {
+            if (nextSeats[k] === myUid || (Number.isInteger(seatIndex) && k === String(seatIndex))) {
+              delete nextSeats[k];
+            }
+          }
+        }
+        this._upsertTableSession(chId, { ...existing, seats: nextSeats });
+      }
+    }
+    if (normalizedAction === "leave") {
+      this._clearTabletopPrivateSlice(chId, tid);
+      this.state.tabletopSecretPeek = false;
+    }
+    this.render(
+      RENDER_REGIONS.HEADER | (this.state.modal === "tabletop" ? RENDER_REGIONS.MODAL : 0),
+    );
+    return true;
+  }
+
+  async closeActiveTable(
+    channelId = this.state.activeChannelId,
+    tableId = this.state.tabletopActiveTableId,
+  ) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const tid = String(tableId ?? "").trim();
+    if (!chId || !tid) return false;
+    if (!this.state.demoMode && typeof this.api?.closeTable === "function") {
+      try {
+        const res = await this.api.closeTable(chId, tid);
+        if (res?.table) {
+          this._upsertTableSession(chId, res.table);
+        } else {
+          this._upsertTableSession(chId, { table_id: tid, open: false });
+        }
+      } catch (err) {
+        this.state.tabletopError = formatFederationError(err, "Failed to close table.");
+        if (this.state.modal === "tabletop") this.render(RENDER_REGIONS.MODAL);
+        return false;
+      }
+    } else {
+      this._upsertTableSession(chId, { table_id: tid, open: false });
+    }
+    this._resetTabletopRuntime();
+    this.render(
+      RENDER_REGIONS.HEADER | (this.state.modal === "tabletop" ? RENDER_REGIONS.MODAL : 0),
+    );
+    return true;
+  }
+
+  toggleTabletopSecretPeek(nextValue = null) {
+    const target = nextValue === null ? !this.state.tabletopSecretPeek : Boolean(nextValue);
+    this.state.tabletopSecretPeek = target;
+    if (!target) {
+      // Strictly clear private slice bytes when Secret Hand Peek is toggled off.
+      this._clearTabletopPrivateSlice();
+    } else {
+      const chId = String(this.state.activeChannelId ?? "").trim().toLowerCase();
+      const tid = String(this.state.tabletopActiveTableId ?? "").trim();
+      const key = tableSliceKey(chId, tid);
+      const cached =
+        this.state.tabletopPrivateSliceByTable &&
+        Object.hasOwn(this.state.tabletopPrivateSliceByTable, key)
+          ? this.state.tabletopPrivateSliceByTable[key]
+          : null;
+      if (cached?.wrapped_slice_b64) {
+        const encoded = new TextEncoder().encode(String(cached.wrapped_slice_b64));
+        this.state.tabletopPrivateSliceBytes = encoded;
+        if (this._tabletopHost && typeof this._tabletopHost.setPrivateSlice === "function") {
+          try {
+            this._tabletopHost.setPrivateSlice(encoded);
+            this._tabletopHost.render();
+          } catch {
+            // Ignore unloaded/oversized slice.
+          }
+        }
+      }
+    }
+    if (this.state.modal === "tabletop") {
+      this.render(RENDER_REGIONS.MODAL);
+    }
+    return this.state.tabletopSecretPeek;
+  }
+
+  bridgeBattlemapRollDice(channelId = this.state.activeChannelId) {
+    const chId = String(channelId ?? this.state.activeChannelId ?? "").trim();
+    if (!chId) return null;
+    try {
+      const event = rollDice({ count: 1, sides: 20, modifier: 0 });
+      return this.applyChannelToyEvent(chId, event, { appendMessage: true });
+    } catch (err) {
+      this.setNotice("warning", err?.message || "Failed to roll battlemap dice.");
+      return null;
+    }
+  }
+
+  bridgeBattlemapNextTurn(channelId = this.state.activeChannelId) {
+    const chId = String(channelId ?? this.state.activeChannelId ?? "").trim();
+    if (!chId) return null;
+    try {
+      const tracker = this.getChannelToys(chId).turnTracker;
+      const event = buildAdvanceTurnEvent(tracker);
+      return this.applyChannelToyEvent(chId, event, { appendMessage: true });
+    } catch (err) {
+      this.setNotice("warning", err?.message || "Failed to advance battlemap turn.");
+      return null;
+    }
+  }
+
+  exportTabletopCanvasPng(canvas = this._tabletopCanvas) {
+    if (!canvas || typeof canvas.toDataURL !== "function") {
+      return { ok: false, error: "No active canvas to export." };
+    }
+    const dataUrl = canvas.toDataURL("image/png");
+    const filename = `${this.state.tabletopActiveCartridgeId || "pixel_coaster"}.png`;
+    this.state.tabletopLastExportUrl = dataUrl;
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const link = el("a", { href: dataUrl, download: filename });
+      if (typeof link.click === "function") {
+        link.click();
+      }
+    }
+    return { ok: true, dataUrl, filename };
+  }
+
+  _renderTabletopCanvas() {
+    const canvas = this._tabletopCanvas;
+    const host = this._tabletopHost;
+    if (!canvas || !host || !host.loaded || typeof canvas.getContext !== "function") return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const palette = resolveThemePalette();
+    host.renderToCanvas2d(ctx, palette, canvas.width, canvas.height);
+  }
+
+  handleTabletopCanvasPointerDown(event) {
+    const canvas = this._tabletopCanvas;
+    const host = this._tabletopHost;
+    if (!canvas || !host || !host.loaded) return;
+    const rect = canvas.getBoundingClientRect?.() ?? { left: 0, top: 0, width: canvas.width, height: canvas.height };
+    const relX = Number(event?.clientX ?? 0) - rect.left;
+    const relY = Number(event?.clientY ?? 0) - rect.top;
+    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+    const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(relX * scaleX)));
+    const y = Math.max(0, Math.min(canvas.height - 1, Math.floor(relY * scaleY)));
+    const mySeat = this._getMyTableSeat(this.state.activeChannelId, this.state.tabletopActiveTableId);
+    const localSeat = mySeat ?? 0;
+    const tick = host.onInput({ type: "pointer_down", x, y, seat: localSeat });
+    if (tick?.ok) {
+      host.render();
+      this.state.tabletopSfxCount = tick.sfxQueue?.length ?? 0;
+      this._renderTabletopCanvas();
+    }
+  }
+
+  renderTabletopModal(close) {
+    const chId = String(this.state.activeChannelId ?? "").trim().toLowerCase();
+    const tableId = this.state.tabletopActiveTableId || DEFAULT_TABLE_ID;
+    const openTables = this._getChannelTables(chId);
+    const session = this._getTableSession(chId, tableId);
+    const mySeat = this._getMyTableSeat(chId, tableId);
+    const isSpectator = mySeat === null;
+    const activeCartId = this.state.tabletopActiveCartridgeId || session?.cartridge_id || null;
+    const activeMeta = getCartridgeMeta(activeCartId) ?? FIRST_PARTY_CARTRIDGES[0];
+    const rngStatus = session?.rng_status ?? this.state.tabletopRngStatus ?? "idle";
+    const maxSeats = session?.max_seats ?? TABLE_MAX_SEATS;
+    const sliceKey = tableSliceKey(chId, tableId);
+    const cachedSlice =
+      this.state.tabletopPrivateSliceByTable &&
+      Object.hasOwn(this.state.tabletopPrivateSliceByTable, sliceKey)
+        ? this.state.tabletopPrivateSliceByTable[sliceKey]
+        : null;
+
+    const canvas = el("canvas", {
+      className: "tabletop-canvas",
+      width: String(activeMeta.canvas_width),
+      height: String(activeMeta.canvas_height),
+      "aria-label": `${activeMeta.name} canvas`,
+      onPointerDown: (e) => this.handleTabletopCanvasPointerDown(e),
+    });
+    this._tabletopCanvas = canvas;
+
+    const seatButtons = [];
+    for (let i = 0; i < TABLE_MAX_SEATS; i += 1) {
+      const seatKey = String(i);
+      const occupantUid =
+        session?.seats && Object.hasOwn(session.seats, seatKey) ? session.seats[seatKey] : null;
+      const isMine = mySeat === i;
+      const withinLimit = i < maxSeats;
+      const statusText = isMine
+        ? "You (leave)"
+        : occupantUid
+          ? this._resolveDisplayName(occupantUid)
+          : withinLimit
+            ? "Join"
+            : "Closed";
+      seatButtons.push(
+        el(
+          "button",
+          {
+            type: "button",
+            className: isMine
+              ? "tabletop-seat-btn mine"
+              : occupantUid
+                ? "tabletop-seat-btn occupied"
+                : "tabletop-seat-btn",
+            disabled: !session || !withinLimit || (Boolean(occupantUid) && !isMine),
+            onClick: () => {
+              void this.seatTableAction(chId, tableId, isMine ? "leave" : "join", i);
+            },
+          },
+          [
+            el("span", {}, [`Seat ${i + 1}`]),
+            el("span", { className: "tabletop-seat-sub" }, [statusText]),
+          ],
+        ),
+      );
+    }
+
+    return [
+      el("div", { className: "tabletop-status-bar" }, [
+        el("div", { className: "tabletop-badge-group" }, [
+          el("span", { className: "badge" }, [`Table: ${tableId}`]),
+          session
+            ? el("span", { className: "badge" }, [`Epoch ${session.table_epoch} · Seq ${session.seq}`])
+            : el("span", { className: "badge" }, ["No table open"]),
+          isSpectator
+            ? el("span", { className: "badge tabletop-spectator" }, ["Spectator"])
+            : el("span", { className: "badge tabletop-seated" }, [`Seated: Seat ${mySeat + 1}`]),
+          el("span", { className: `badge tabletop-rng tabletop-rng-${rngStatus}` }, [
+            formatRngStatusLabel(rngStatus),
+          ]),
+        ]),
+        el("div", { className: "row-inline" }, [
+          openTables.length > 1
+            ? el(
+                "select",
+                {
+                  "aria-label": "Select open table",
+                  onChange: (e) => {
+                    this.state.tabletopActiveTableId = e.target.value;
+                    this._clearTabletopPrivateSlice();
+                    this.state.tabletopSecretPeek = false;
+                    this.render(RENDER_REGIONS.MODAL);
+                  },
+                },
+                openTables.map((t) =>
+                  el(
+                    "option",
+                    { value: t.table_id, selected: t.table_id === tableId },
+                    [t.table_id],
+                  ),
+                ),
+              )
+            : null,
+          session
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "danger compact-btn",
+                  onClick: () => void this.closeActiveTable(chId, tableId),
+                },
+                ["Close Table"],
+              )
+            : null,
+        ]),
+      ]),
+      this.state.tabletopError
+        ? el("div", { className: "notice warning", role: "alert" }, [this.state.tabletopError])
+        : null,
+      el("div", { className: "section-label" }, ["Tavern Table Games (Signed First-Party WASM)"]),
+      el(
+        "div",
+        { className: "tabletop-launcher-grid" },
+        FIRST_PARTY_CARTRIDGES.map((cart) =>
+          el(
+            "button",
+            {
+              type: "button",
+              className:
+                this.state.tabletopActiveCartridgeId === cart.id
+                  ? "tabletop-cartridge-btn active"
+                  : "tabletop-cartridge-btn",
+              disabled: this.state.tabletopLoading,
+              onClick: () => {
+                void this.launchTabletopCartridge(cart.id, { channelId: chId, tableId });
+              },
+            },
+            [
+              el("span", { className: "tabletop-cartridge-title" }, [cart.name]),
+              el("span", { className: "tabletop-cartridge-meta" }, [
+                `${cart.min_seats}–${cart.max_seats} seats · ${cart.canvas_width}×${cart.canvas_height}`,
+              ]),
+            ],
+          ),
+        ),
+      ),
+      el("div", { className: "tabletop-stage" }, [
+        this.state.tabletopLoading
+          ? el("div", { className: "muted" }, ["Verifying PQ signature & loading cartridge..."])
+          : null,
+        canvas,
+        el("div", { className: "tabletop-controls-row" }, [
+          el("div", { className: "row-inline" }, [
+            el(
+              "button",
+              {
+                type: "button",
+                className: this.state.tabletopSecretPeek ? "primary compact-btn" : "ghost compact-btn",
+                "aria-pressed": String(this.state.tabletopSecretPeek),
+                onClick: () => this.toggleTabletopSecretPeek(),
+              },
+              [this.state.tabletopSecretPeek ? "Hide Secret Hand" : "Secret Hand Peek"],
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "ghost compact-btn",
+                onClick: () => this.bridgeBattlemapRollDice(chId),
+              },
+              ["Roll Dice"],
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "ghost compact-btn",
+                onClick: () => this.bridgeBattlemapNextTurn(chId),
+              },
+              ["Next Turn"],
+            ),
+          ]),
+          el("div", { className: "row-inline" }, [
+            el(
+              "button",
+              {
+                type: "button",
+                className: "ghost compact-btn",
+                onClick: () => this.exportTabletopCanvasPng(canvas),
+              },
+              ["Export PNG"],
+            ),
+            el("button", { type: "button", className: "ghost compact-btn", onClick: close }, ["Close"]),
+          ]),
+        ]),
+        this.state.tabletopSecretPeek
+          ? el("div", { className: "tabletop-secret-box", role: "region", "aria-label": "Secret Hand" }, [
+              this.state.tabletopPrivateSliceBytes
+                ? `Private slice loaded (${this.state.tabletopPrivateSliceBytes.byteLength} B · seat ${cachedSlice?.seat_index ?? mySeat ?? 0}).`
+                : "No private slice received yet for this seat.",
+            ])
+          : null,
+      ]),
+      el("div", { className: "section-label" }, ["Seats (1–8)"]),
+      el("div", { className: "tabletop-seats-grid" }, seatButtons),
+    ];
   }
 
   _getUserActivity(userId) {
@@ -3534,6 +4504,9 @@ export class CampfireApp {
     }
     if (Object.hasOwn(snapshot, "cowatch")) {
       this._setCowatchState(chId, snapshot.cowatch);
+    }
+    if (Object.hasOwn(snapshot, "tables")) {
+      this._setChannelTables(chId, snapshot.tables);
     }
     this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL);
   }
@@ -5456,6 +6429,7 @@ export class CampfireApp {
         cowatchStateByChannel: this.state.cowatchStateByChannel,
         activitiesByUser: this.state.activitiesByUser,
         bardListenMode: this.state.bardListenMode,
+        tablesByChannel: this.state.tablesByChannel,
         aiAgentsEnabled: this.state.aiAgentsEnabled,
         federationEnabled: this.state.federationEnabled,
         dmFederationPolicy: this.state.dmFederationPolicy,
@@ -5527,6 +6501,8 @@ export class CampfireApp {
       this.state.cowatchStateByChannel = Object.create(null);
       this.state.activitiesByUser = Object.create(null);
       this.state.bardListenMode = "room_aux";
+      this.state.tablesByChannel = Object.create(null);
+      this._resetTabletopRuntime();
       this._pendingWsPosture = null;
       this.state.modal = null;
       this.state.toysOpen = false;
@@ -5613,6 +6589,8 @@ export class CampfireApp {
       this.state.cowatchStateByChannel = toNullProtoMap(saved.cowatchStateByChannel);
       this.state.activitiesByUser = toNullProtoMap(saved.activitiesByUser);
       this.state.bardListenMode = normalizeBardListenMode(saved.bardListenMode);
+      this.state.tablesByChannel = cloneNestedNullProtoMap(saved.tablesByChannel);
+      this._resetTabletopRuntime();
       this.state.aiAgentsEnabled = saved.aiAgentsEnabled;
       this.state.federationEnabled = saved.federationEnabled;
       this.state.dmFederationPolicy = saved.dmFederationPolicy;
@@ -6265,6 +7243,8 @@ export class CampfireApp {
     this.state.cowatchStateByChannel = Object.create(null);
     this.state.activitiesByUser = Object.create(null);
     this.state.bardListenMode = "room_aux";
+    this.state.tablesByChannel = Object.create(null);
+    this._resetTabletopRuntime();
     this._pendingWsPosture = null;
     this.state.view = "auth";
     this.state.modal = null;
@@ -9978,6 +10958,10 @@ export class CampfireApp {
       title = "Explore Campsite";
       cardClass = "modal-card modal-card-wide";
       body = this.renderCampsiteModal(close);
+    } else if (this.state.modal === "tabletop") {
+      title = "Tabletop OS";
+      cardClass = "modal-card modal-card-wide tabletop-modal";
+      body = this.renderTabletopModal(close);
     } else if (this.state.modal === "themes") {
       title = "Theme Settings (13-Token Parity)";
       const allCustomIds = Object.keys(this.themeState.customThemes).sort();
@@ -10229,6 +11213,26 @@ export class CampfireApp {
             )
           : null,
         isCampfireRoom ? this._buildPostureSelector(ch.id) : null,
+        isCampfireRoom
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: this.state.modal === "tabletop" ? "primary" : "ghost",
+                "aria-label": "Tabletop OS",
+                title: "Open Tabletop OS (signed WASM table games)",
+                onClick: () => {
+                  void this.openTabletopModal(ch.id);
+                },
+              },
+              [
+                (() => {
+                  const openTables = this._getChannelTables(ch.id);
+                  return openTables.length > 0 ? `Tabletop (${openTables.length})` : "Tabletop";
+                })(),
+              ],
+            )
+          : null,
         isAudioOrVideo
           ? el(
               "button",
@@ -10905,6 +11909,9 @@ export class CampfireApp {
     }
     this._shell.modalName = this.state.modal;
     replaceChildrenSafe(this._shell.modalHost, [modal]);
+    if (this.state.modal === "tabletop") {
+      this._renderTabletopCanvas();
+    }
   }
 
   render(mask = RENDER_REGIONS.ALL) {
