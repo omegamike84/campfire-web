@@ -32,10 +32,13 @@ import {
   registerPqProvider,
   sha384Hex,
   toBase64,
+  utf8Decode,
+  utf8Encode,
   zeroBytes,
 } from "./crypto.js";
 import {
   decryptAndVerifyMessage,
+  deriveMek,
   derivePasswordKeys,
   encryptChannelMessage,
   encryptDeviceLabel,
@@ -48,6 +51,13 @@ import {
   wrapCekEnvelope,
 } from "./e2ee_protocol.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
+import {
+  decryptP2pSignal,
+  encryptP2pSignal,
+  formatByteSize,
+  P2P_DEFAULT_CHUNK_SIZE,
+  WebRtcP2pSession,
+} from "./p2p_file_transfer.js";
 import { createWorkerPqProvider } from "./pq_wasm_loader.js";
 import { clearMarkdownCache, renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
 import {
@@ -207,6 +217,22 @@ export function normalizeFederationPeer(raw) {
     allow_text_channels: Boolean(raw.allow_text_channels),
     allow_stream_broadcast: Boolean(raw.allow_stream_broadcast),
     max_concurrent_guests: Number(raw.max_concurrent_guests ?? 0),
+  };
+}
+
+export const P2P_IP_DISCLOSURE_NOTICE =
+  "Direct P2P shares your IP with this friend · 0 server disk/bandwidth";
+
+export function normalizeAttachmentSummary(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const attachmentId = raw.attachment_id || raw.id || "";
+  if (!attachmentId) return null;
+  const originRaw = typeof raw.origin_domain === "string" ? raw.origin_domain.trim().toLowerCase() : "";
+  return {
+    attachment_id: String(attachmentId),
+    ciphertext_byte_size: Math.max(0, Number(raw.ciphertext_byte_size ?? 0) || 0),
+    has_preview: Boolean(raw.has_preview || raw.origin_has_preview),
+    origin_domain: originRaw ? sanitizePeerDomain(originRaw) : null,
   };
 }
 
@@ -602,6 +628,9 @@ export class CampfireApp {
     });
     this.cache = null;
     this._toyTimerInterval = null;
+    this._p2pSessions = new Map();
+    this._rtcPeerConnectionImpl = null;
+    this._pendingFileInputDm = null;
 
     this.state = {
       view: "auth", // "auth" | "workspace"
@@ -633,6 +662,10 @@ export class CampfireApp {
       composerText: "",
       commandMatches: [],
       call: this.livekit.getState(),
+      incomingDmCall: null,
+      activeDmCall: null,
+      dmCallsByDmId: {},
+      p2pTransfers: [],
       sidebarOpen: false,
       railOpen: false,
       aiAgentsEnabled: false,
@@ -827,6 +860,8 @@ export class CampfireApp {
     this._destroyed = true;
     this._bumpSessionEpoch();
     this._stopToyTimerTick();
+    this._cancelAllP2pTransfers();
+    this._clearDmCallState();
     clearMarkdownCache();
     this._zeroE2eeState(this._e2ee);
     if (this._homeE2ee) {
@@ -1091,6 +1126,11 @@ export class CampfireApp {
           delete this.state.toysByChannel[id];
           this._shell?.virtualList?.clearChannel(id);
         }
+        this._cancelAllP2pTransfers({ dmIds: removedIds });
+        const callRemoved = this._clearDmCallState({ dmIds: removedIds });
+        if (callRemoved && this.state.call?.connected && removedIds.has(this.state.call.channelId)) {
+          void this.livekit.leave().catch(() => {});
+        }
         clearMarkdownCache();
         const activeChanged = removedIds.has(this.state.activeChannelId);
         if (activeChanged) {
@@ -1098,7 +1138,9 @@ export class CampfireApp {
         }
         this._syncToyTimerTick();
         this.render(
-          RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.BANNERS |
+            RENDER_REGIONS.CALL_BAR |
+            RENDER_REGIONS.SIDEBAR |
             RENDER_REGIONS.HEADER |
             RENDER_REGIONS.MESSAGES |
             RENDER_REGIONS.TOYS |
@@ -1107,6 +1149,16 @@ export class CampfireApp {
             (this.state.modal === "group_members" ? RENDER_REGIONS.MODAL : 0),
         );
       }
+    } else if (frame.type === "dm_call_ring") {
+      this._handleDmCallRingEvent(payload);
+    } else if (frame.type === "dm_call_accept") {
+      this._handleDmCallAcceptEvent(payload);
+    } else if (frame.type === "dm_call_decline") {
+      this._handleDmCallDeclineEvent(payload);
+    } else if (frame.type === "dm_call_end" || frame.type === "dm_call_timeout") {
+      this._handleDmCallEndEvent(payload, { isTimeout: frame.type === "dm_call_timeout" });
+    } else if (frame.type === "dm_p2p_signal") {
+      void this._handleIncomingP2pSignal(payload);
     } else if (frame.type === "jukebox_updated") {
       const chId = payload.channel_id || "__global__";
       const existing = this.state.jukeboxTracksByChannel[chId] ?? [];
@@ -1913,6 +1965,9 @@ export class CampfireApp {
       edited_at: rawMessage.edited_at ?? null,
       deleted_at: rawMessage.deleted_at ?? null,
       reactions: Array.isArray(rawMessage.reactions) ? rawMessage.reactions : [],
+      attachments: Array.isArray(rawMessage.attachments)
+        ? rawMessage.attachments.map(normalizeAttachmentSummary).filter(Boolean)
+        : [],
     };
     if (rawMessage.deleted_at) {
       return {
@@ -3048,6 +3103,12 @@ export class CampfireApp {
         return false;
       }
       this._bumpSessionEpoch();
+      this._cancelAllP2pTransfers();
+      if (this.state.activeDmCall && typeof homeApi.endDmCall === "function") {
+        void homeApi.endDmCall(this.state.activeDmCall.dm_id, this.state.activeDmCall.call_id).catch(() => {});
+      }
+      this._clearDmCallState();
+      await this.livekit.leave().catch(() => {});
       this._homeE2ee = this._e2ee;
       this._e2ee = createEmptyE2eeState();
       this._shell?.virtualList?.resetAll();
@@ -3672,13 +3733,19 @@ export class CampfireApp {
 
   async logout() {
     this._bumpSessionEpoch();
+    const activeCall = this.state.activeDmCall;
     try {
       if (!this.state.demoMode && this.api.getAccessToken()) {
+        if (activeCall?.dm_id && typeof this.api.endDmCall === "function") {
+          await this.api.endDmCall(activeCall.dm_id, activeCall.call_id).catch(() => {});
+        }
         await this.api.logout();
       }
     } catch {
       // Proceed with local wipe regardless of server reachability.
     }
+    this._cancelAllP2pTransfers();
+    this._clearDmCallState();
     this._stopToyTimerTick();
     this._shell?.virtualList?.resetAll();
     clearMarkdownCache();
@@ -3756,6 +3823,10 @@ export class CampfireApp {
     this._campsiteCanvas = null;
     this._lastCampsiteNodes = [];
     this.state.call = this.livekit.getState();
+    this.state.incomingDmCall = null;
+    this.state.activeDmCall = null;
+    this.state.dmCallsByDmId = {};
+    this.state.p2pTransfers = [];
     this.state.view = "auth";
     this.state.modal = null;
     this.state.demoMode = false;
@@ -4160,6 +4231,901 @@ export class CampfireApp {
     }
   }
 
+  // --- Phase 9.8: DM Calling (1:1 Local, Group DM & Federated 1:1) ---
+  _findDmByAnyId(id) {
+    if (!id) return null;
+    const key = String(id);
+    return this.state.dms.find((d) => String(d.id) === key || String(d.channelId) === key) ?? null;
+  }
+
+  _isDmMuted(dmId) {
+    const dm = this._findDmByAnyId(dmId);
+    return Boolean(dm && (dm.muted || dm.is_muted));
+  }
+
+  _getLatestDmCekAndEpoch(dmOrChannelId) {
+    const dm = this._findDmByAnyId(dmOrChannelId);
+    const candidates = new Set([String(dmOrChannelId)]);
+    if (dm?.id) candidates.add(String(dm.id));
+    if (dm?.channelId) candidates.add(String(dm.channelId));
+    for (const id of candidates) {
+      const epochMap = this._e2ee.cekKeyring.get(id);
+      if (epochMap instanceof Map && epochMap.size > 0) {
+        let bestEpoch = 0;
+        let bestCek = null;
+        for (const [ep, cek] of epochMap.entries()) {
+          if (ep > bestEpoch && cek instanceof Uint8Array && cek.byteLength === 32) {
+            bestEpoch = ep;
+            bestCek = cek;
+          }
+        }
+        if (bestCek) {
+          return { channelId: id, epoch: bestEpoch, cek: bestCek };
+        }
+      }
+    }
+    return null;
+  }
+
+  _clearDmCallState({ dmIds = null } = {}) {
+    let removed = false;
+    if (!dmIds) {
+      if (this.state.incomingDmCall || this.state.activeDmCall || Object.keys(this.state.dmCallsByDmId).length) {
+        removed = true;
+      }
+      this.state.incomingDmCall = null;
+      this.state.activeDmCall = null;
+      this.state.dmCallsByDmId = {};
+      return removed;
+    }
+    const idSet = dmIds instanceof Set ? dmIds : new Set([String(dmIds)]);
+    const nextMap = { ...this.state.dmCallsByDmId };
+    for (const k of Object.keys(nextMap)) {
+      if (idSet.has(k)) {
+        delete nextMap[k];
+        removed = true;
+      }
+    }
+    this.state.dmCallsByDmId = nextMap;
+    if (this.state.incomingDmCall && idSet.has(String(this.state.incomingDmCall.dm_id))) {
+      this.state.incomingDmCall = null;
+      removed = true;
+    }
+    if (this.state.activeDmCall && idSet.has(String(this.state.activeDmCall.dm_id))) {
+      this.state.activeDmCall = null;
+      removed = true;
+    }
+    return removed;
+  }
+
+  _handleDmCallRingEvent(payload) {
+    if (!payload?.dm_id || !payload?.call_id) return;
+    const dmId = String(payload.dm_id);
+    this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [dmId]: payload };
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    const isInitiator = Boolean(selfId && String(payload.initiator_id) === selfId);
+    if (isInitiator) {
+      this.state.activeDmCall = { ...payload, localMode: payload.call_type || "audio" };
+      this.render(RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+      return;
+    }
+    // Respect muted DMs: suppress incoming ring banner while tracking call state.
+    if (this._isDmMuted(dmId)) {
+      return;
+    }
+    this.state.incomingDmCall = { ...payload };
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.HEADER | RENDER_REGIONS.CALL_BAR);
+  }
+
+  _handleDmCallAcceptEvent(payload) {
+    if (!payload?.dm_id || !payload?.call_id) return;
+    const dmId = String(payload.dm_id);
+    this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [dmId]: payload };
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    const acceptedList = Array.isArray(payload.accepted_user_ids)
+      ? payload.accepted_user_ids.map(String)
+      : [];
+    if (
+      this.state.incomingDmCall &&
+      String(this.state.incomingDmCall.call_id) === String(payload.call_id) &&
+      selfId &&
+      acceptedList.includes(selfId)
+    ) {
+      this.state.incomingDmCall = null;
+    }
+    if (
+      this.state.activeDmCall &&
+      String(this.state.activeDmCall.call_id) === String(payload.call_id)
+    ) {
+      this.state.activeDmCall = { ...this.state.activeDmCall, ...payload, status: "active" };
+    }
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+  }
+
+  _handleDmCallDeclineEvent(payload) {
+    if (!payload?.dm_id) return;
+    const dmId = String(payload.dm_id);
+    if (payload.ended !== false) {
+      const next = { ...this.state.dmCallsByDmId };
+      delete next[dmId];
+      this.state.dmCallsByDmId = next;
+      if (this.state.incomingDmCall && String(this.state.incomingDmCall.dm_id) === dmId) {
+        this.state.incomingDmCall = null;
+      }
+      if (this.state.activeDmCall && String(this.state.activeDmCall.dm_id) === dmId) {
+        this.state.activeDmCall = null;
+        if (this.state.call?.connected && String(this.state.call.channelId) === dmId) {
+          void this.livekit.leave().catch(() => {});
+        }
+      }
+    } else {
+      this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [dmId]: payload };
+    }
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+  }
+
+  _handleDmCallEndEvent(payload, { isTimeout = false } = {}) {
+    if (!payload?.dm_id) return;
+    const dmId = String(payload.dm_id);
+    if (payload.ended !== false || isTimeout) {
+      const next = { ...this.state.dmCallsByDmId };
+      delete next[dmId];
+      this.state.dmCallsByDmId = next;
+      if (this.state.incomingDmCall && String(this.state.incomingDmCall.dm_id) === dmId) {
+        this.state.incomingDmCall = null;
+      }
+      if (this.state.activeDmCall && String(this.state.activeDmCall.dm_id) === dmId) {
+        this.state.activeDmCall = null;
+        if (this.state.call?.connected && String(this.state.call.channelId) === dmId) {
+          void this.livekit.leave().catch(() => {});
+        }
+      }
+      if (isTimeout) {
+        this.state.notice = { kind: "warning", text: "DM call timed out (no answer)." };
+      }
+    } else {
+      this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [dmId]: payload };
+    }
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+  }
+
+  async _joinDmCallMedia(call, mode = "audio", federatedJoin = null) {
+    if (!call?.dm_id) return { ok: false, reason: "invalid_call" };
+    if (!isPqAvailable()) {
+      this.setNotice(
+        "warning",
+        "PQ provider unavailable — cannot derive SFrame MEK for an E2EE DM call (fail-closed).",
+      );
+      return { ok: false, reason: "pq_unavailable" };
+    }
+    const dmId = String(call.dm_id);
+    const keyInfo = this._getLatestDmCekAndEpoch(dmId);
+    if (!keyInfo) {
+      this.setNotice("warning", "DM encryption key (CEK) not loaded yet — cannot start E2EE call.");
+      return { ok: false, reason: "missing_cek" };
+    }
+    let mek = null;
+    try {
+      mek = await deriveMek(keyInfo.cek, keyInfo.channelId, keyInfo.epoch);
+      let joinRes;
+      if (federatedJoin?.passport && federatedJoin?.host_api_base_url) {
+        const hostBaseUrl = enforceSecurePeerUrl(federatedJoin.host_api_base_url, {
+          label: "Remote DM call host URL",
+        });
+        const exchanged = await this.api.exchangeGuestPassport(federatedJoin.passport, hostBaseUrl);
+        if (!exchanged?.access_token) {
+          throw new Error("Remote call passport exchange did not return a guest access token.");
+        }
+        joinRes = await this.api.joinChannelAtHost(
+          hostBaseUrl,
+          federatedJoin.dm_id || dmId,
+          exchanged.access_token,
+          {},
+        );
+      } else {
+        joinRes = await this.api.joinRoom(dmId);
+      }
+      const lkRes = await this.livekit.join({
+        channelId: dmId,
+        livekitUrl: joinRes?.livekit_url || "",
+        token: joinRes?.token || "",
+        roomName: joinRes?.room_name || dmId,
+        mode: mode === "video" ? "video" : "audio",
+        sframeKeyBytes: mek,
+      });
+      if (!lkRes?.ok) {
+        this.setNotice("warning", formatFederationError(lkRes?.message || lkRes, "Unable to join DM call media."));
+      }
+      return lkRes;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to join DM call media."));
+      return { ok: false, reason: "join_failed" };
+    } finally {
+      if (mek) zeroBytes(mek);
+    }
+  }
+
+  async startDmCall(dm, callType = "audio") {
+    if (!dm?.id || this.state.demoMode || this.state.guestMode) return null;
+    const mode = callType === "video" ? "video" : "audio";
+    try {
+      const call = await this.api.ringDmCall(dm.id, mode);
+      if (call?.dm_id) {
+        this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [String(call.dm_id)]: call };
+        this.state.activeDmCall = { ...call, localMode: mode };
+        this.render(RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+        await this._joinDmCallMedia(call, mode, null);
+      }
+      return call;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to start DM call."));
+      return null;
+    }
+  }
+
+  async acceptDmCall(call = this.state.incomingDmCall, chosenMode = null) {
+    if (!call?.dm_id || !call?.call_id) return null;
+    const mode = chosenMode === "video" ? "video" : chosenMode === "audio" ? "audio" : (call.call_type === "video" ? "video" : "audio");
+    try {
+      const res = await this.api.acceptDmCall(call.dm_id, call.call_id);
+      const nextCall = res?.call ?? { ...call, status: "active" };
+      const fedJoin = res?.federated_join ?? null;
+      this.state.incomingDmCall = null;
+      this.state.dmCallsByDmId = { ...this.state.dmCallsByDmId, [String(nextCall.dm_id)]: nextCall };
+      this.state.activeDmCall = { ...nextCall, localMode: mode, isFederatedJoin: Boolean(fedJoin) };
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+      await this._joinDmCallMedia(nextCall, mode, fedJoin);
+      return res;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to accept DM call."));
+      return null;
+    }
+  }
+
+  async declineDmCall(call = this.state.incomingDmCall, reason = "declined") {
+    if (!call?.dm_id || !call?.call_id) return null;
+    try {
+      const res = await this.api.declineDmCall(call.dm_id, call.call_id, reason);
+      const dmId = String(call.dm_id);
+      this.state.incomingDmCall = null;
+      if (res?.ended !== false) {
+        this._clearDmCallState({ dmIds: new Set([dmId]) });
+      }
+      this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+      return res;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to decline DM call."));
+      return null;
+    }
+  }
+
+  async endDmCall(call = this.state.activeDmCall) {
+    const target = call ?? this.state.activeDmCall;
+    await this.livekit.leave().catch(() => {});
+    if (target?.dm_id) {
+      const dmId = String(target.dm_id);
+      try {
+        if (!this.state.demoMode && this.api.getAccessToken()) {
+          await this.api.endDmCall(dmId, target.call_id ?? null);
+        }
+      } catch {
+        // Always clean up local call UI even if remote end fails.
+      }
+      this._clearDmCallState({ dmIds: new Set([dmId]) });
+    } else {
+      this._clearDmCallState();
+    }
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.CALL_BAR | RENDER_REGIONS.HEADER);
+  }
+
+  // --- Phase 9.8: E2EE WebRTC P2P File Transfers (`campfire-p2p-file-v1`) ---
+  _revokeTransferUrl(url) {
+    if (url && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors.
+      }
+    }
+  }
+
+  _upsertP2pTransfer(entry) {
+    const idx = this.state.p2pTransfers.findIndex((t) => t.transferId === entry.transferId);
+    if (idx >= 0) {
+      const prev = this.state.p2pTransfers[idx];
+      if (prev.downloadUrl && prev.downloadUrl !== entry.downloadUrl) {
+        this._revokeTransferUrl(prev.downloadUrl);
+      }
+      this.state.p2pTransfers = this.state.p2pTransfers.map((t, i) => (i === idx ? { ...t, ...entry } : t));
+    } else {
+      this.state.p2pTransfers = [...this.state.p2pTransfers, entry];
+    }
+    this.render(RENDER_REGIONS.CALL_BAR);
+  }
+
+  _updateP2pTransfer(transferId, patch) {
+    const id = String(transferId).toLowerCase();
+    const idx = this.state.p2pTransfers.findIndex((t) => t.transferId === id);
+    if (idx < 0) return;
+    const prev = this.state.p2pTransfers[idx];
+    if (patch.downloadUrl && prev.downloadUrl && prev.downloadUrl !== patch.downloadUrl) {
+      this._revokeTransferUrl(prev.downloadUrl);
+    }
+    this.state.p2pTransfers = this.state.p2pTransfers.map((t, i) => (i === idx ? { ...t, ...patch } : t));
+    this.render(RENDER_REGIONS.CALL_BAR);
+  }
+
+  _cancelAllP2pTransfers({ dmIds = null } = {}) {
+    const idSet = dmIds ? (dmIds instanceof Set ? dmIds : new Set([String(dmIds)])) : null;
+    for (const [txId, ctx] of [...this._p2pSessions.entries()]) {
+      if (idSet && !idSet.has(String(ctx.dmId)) && !idSet.has(String(ctx.channelId || ""))) {
+        continue;
+      }
+      try {
+        ctx.session?.cancel?.();
+      } catch {
+        // Ignore cancel errors.
+      }
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      if (ctx.objectUrl) this._revokeTransferUrl(ctx.objectUrl);
+      this._p2pSessions.delete(txId);
+    }
+    if (idSet) {
+      this.state.p2pTransfers = this.state.p2pTransfers.filter((t) => {
+        const drop = idSet.has(String(t.dmId)) || idSet.has(String(t.channelId || ""));
+        if (drop && t.downloadUrl) this._revokeTransferUrl(t.downloadUrl);
+        return !drop;
+      });
+    } else {
+      for (const t of this.state.p2pTransfers) {
+        if (t.downloadUrl) this._revokeTransferUrl(t.downloadUrl);
+      }
+      this.state.p2pTransfers = [];
+    }
+  }
+
+  _findPeerUserIdForDm(dm) {
+    if (!dm || dm.is_group) return null;
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    const participants = Array.isArray(dm.participants) ? dm.participants : [];
+    const peer = participants.find((p) => p?.id && (!selfId || String(p.id) !== selfId));
+    return peer?.id ? String(peer.id) : null;
+  }
+
+  async _fetchIceServersSafe() {
+    if (!this.api || typeof this.api.getIceServers !== "function") return [];
+    try {
+      const res = await this.api.getIceServers();
+      return Array.isArray(res?.ice_servers) ? res.ice_servers : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async _sendEncryptedP2pSignal({
+    dmId,
+    channelId,
+    transferId,
+    targetUserId,
+    targetDeviceId = null,
+    signalType,
+    epoch,
+    payloadObj,
+  }) {
+    if (!this._e2ee.ikSigPriv || !this._e2ee.deviceId) {
+      throw new Error("Local PQ identity key is required to send P2P signals.");
+    }
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    if (!selfId) throw new Error("Authenticated user identity is required for P2P signaling.");
+    const cek = this._getCek(channelId || dmId, epoch) ?? this._getCek(dmId, epoch);
+    if (!cek) {
+      throw new Error("Missing DM CEK for P2P signaling.");
+    }
+    const plaintext = utf8Encode(JSON.stringify(payloadObj ?? {}));
+    let enc;
+    try {
+      enc = await encryptP2pSignal({
+        cek,
+        dmId,
+        transferId,
+        senderUserId: selfId,
+        epoch,
+        plaintext,
+        senderIkSigPriv: this._e2ee.ikSigPriv,
+      });
+    } finally {
+      zeroBytes(plaintext);
+    }
+    const body = {
+      transfer_id: transferId,
+      target_user_id: targetUserId,
+      signal_type: signalType,
+      epoch,
+      sender_device_id: this._e2ee.deviceId,
+      nonce: toBase64(enc.nonce),
+      ciphertext: toBase64(enc.ciphertext),
+      sender_sig: toBase64(enc.senderSig),
+    };
+    if (targetDeviceId) body.target_device_id = targetDeviceId;
+    return this.api.sendP2pSignal(dmId, body);
+  }
+
+  async initiateP2pFileTransfer(dm, fileOrMeta) {
+    if (!dm?.id || dm.is_group) {
+      this.setNotice("warning", "Direct P2P file transfers are only supported in 1:1 DMs.");
+      return null;
+    }
+    const peerUserId = this._findPeerUserIdForDm(dm);
+    if (!peerUserId) {
+      this.setNotice("warning", "Could not resolve friend peer for direct P2P transfer.");
+      return null;
+    }
+    const keyInfo = this._getLatestDmCekAndEpoch(dm.id);
+    if (!keyInfo || !this._e2ee.ikSigPriv || !this._e2ee.deviceId) {
+      this.setNotice("warning", "PQ keys / DM CEK not ready for direct P2P transfer.");
+      return null;
+    }
+    let bytes;
+    let filename;
+    let mime;
+    if (fileOrMeta?.bytes instanceof Uint8Array) {
+      bytes = fileOrMeta.bytes.slice();
+      filename = String(fileOrMeta.name || "file").slice(0, 255);
+      mime = String(fileOrMeta.type || "application/octet-stream");
+    } else if (typeof fileOrMeta?.arrayBuffer === "function") {
+      bytes = new Uint8Array(await fileOrMeta.arrayBuffer());
+      filename = String(fileOrMeta.name || "file").slice(0, 255);
+      mime = String(fileOrMeta.type || "application/octet-stream");
+    } else {
+      throw new Error("Invalid file input for P2P transfer.");
+    }
+    const transferId = generateClientUuid().toLowerCase();
+    const fileKey = await generateAesKeyBytes();
+    const expectedSha = await sha384Hex(bytes);
+    const iceServers = await this._fetchIceServersSafe();
+    const ctx = {
+      transferId,
+      dmId: String(dm.id),
+      channelId: keyInfo.channelId,
+      epoch: keyInfo.epoch,
+      peerUserId,
+      peerDeviceId: null,
+      fileKey,
+      sourceBytes: bytes,
+      sizeBytes: bytes.byteLength,
+      filename,
+      mime,
+      chunkSize: P2P_DEFAULT_CHUNK_SIZE,
+      expectedSha384: expectedSha,
+      iceServers,
+      session: null,
+      objectUrl: null,
+    };
+    ctx.session = new WebRtcP2pSession({
+      role: "sender",
+      transferId,
+      fileKey,
+      sizeBytes: bytes.byteLength,
+      chunkSize: P2P_DEFAULT_CHUNK_SIZE,
+      iceServers,
+      RTCPeerConnectionImpl: this._rtcPeerConnectionImpl,
+      onIceCandidate: (candidate) => {
+        void this._sendEncryptedP2pSignal({
+          dmId: ctx.dmId,
+          channelId: ctx.channelId,
+          transferId,
+          targetUserId: ctx.peerUserId,
+          targetDeviceId: ctx.peerDeviceId,
+          signalType: "ice_candidate",
+          epoch: ctx.epoch,
+          payloadObj: { candidate },
+        }).catch(() => {});
+      },
+      onProgress: ({ bytesTransferred, totalBytes }) => {
+        const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesTransferred / totalBytes) * 100)) : 100;
+        this._updateP2pTransfer(transferId, { bytesTransferred, progress: pct });
+      },
+      onComplete: ({ sha384 }) => {
+        if (ctx.fileKey) zeroBytes(ctx.fileKey);
+        if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+        ctx.sourceBytes = null;
+        this._updateP2pTransfer(transferId, { status: "completed", progress: 100, sha384 });
+      },
+      onError: (err) => {
+        if (ctx.fileKey) zeroBytes(ctx.fileKey);
+        if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+        ctx.sourceBytes = null;
+        this._updateP2pTransfer(transferId, {
+          status: "error",
+          error: err?.message || "Direct P2P transfer failed.",
+        });
+      },
+    });
+    this._p2pSessions.set(transferId, ctx);
+    this._upsertP2pTransfer({
+      transferId,
+      dmId: ctx.dmId,
+      channelId: ctx.channelId,
+      direction: "outgoing",
+      filename,
+      sizeBytes: bytes.byteLength,
+      mime,
+      status: "offered",
+      bytesTransferred: 0,
+      progress: 0,
+      privacyNotice: P2P_IP_DISCLOSURE_NOTICE,
+      downloadUrl: null,
+      error: null,
+    });
+    try {
+      await this._sendEncryptedP2pSignal({
+        dmId: ctx.dmId,
+        channelId: ctx.channelId,
+        transferId,
+        targetUserId: ctx.peerUserId,
+        signalType: "offer",
+        epoch: ctx.epoch,
+        payloadObj: {
+          transfer_id: transferId,
+          filename,
+          size_bytes: bytes.byteLength,
+          sha384: expectedSha,
+          file_key_b64: toBase64(fileKey),
+          mime,
+          chunk_size: P2P_DEFAULT_CHUNK_SIZE,
+        },
+      });
+    } catch (err) {
+      ctx.session.cancel();
+      zeroBytes(ctx.fileKey);
+      zeroBytes(ctx.sourceBytes);
+      ctx.sourceBytes = null;
+      this._updateP2pTransfer(transferId, {
+        status: "error",
+        error: formatFederationError(err, "Failed sending P2P offer."),
+      });
+    }
+    return transferId;
+  }
+
+  async acceptP2pTransfer(transferId) {
+    const id = String(transferId).toLowerCase();
+    const ctx = this._p2pSessions.get(id);
+    if (!ctx) return;
+    try {
+      await this._sendEncryptedP2pSignal({
+        dmId: ctx.dmId,
+        channelId: ctx.channelId,
+        transferId: id,
+        targetUserId: ctx.peerUserId,
+        targetDeviceId: ctx.peerDeviceId,
+        signalType: "accept",
+        epoch: ctx.epoch,
+        payloadObj: { transfer_id: id },
+      });
+      this._updateP2pTransfer(id, { status: "connecting" });
+    } catch (err) {
+      this.cancelP2pTransfer(id, { notifyPeer: false });
+      this._updateP2pTransfer(id, {
+        status: "error",
+        error: formatFederationError(err, "Failed accepting P2P transfer."),
+      });
+    }
+  }
+
+  async declineP2pTransfer(transferId) {
+    const id = String(transferId).toLowerCase();
+    const ctx = this._p2pSessions.get(id);
+    if (ctx) {
+      try {
+        await this._sendEncryptedP2pSignal({
+          dmId: ctx.dmId,
+          channelId: ctx.channelId,
+          transferId: id,
+          targetUserId: ctx.peerUserId,
+          targetDeviceId: ctx.peerDeviceId,
+          signalType: "decline",
+          epoch: ctx.epoch,
+          payloadObj: { transfer_id: id },
+        });
+      } catch {
+        // Proceed with local zeroing regardless.
+      }
+      ctx.session?.cancel?.();
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      this._p2pSessions.delete(id);
+    }
+    this._updateP2pTransfer(id, { status: "declined" });
+  }
+
+  async cancelP2pTransfer(transferId, { notifyPeer = true } = {}) {
+    const id = String(transferId).toLowerCase();
+    const ctx = this._p2pSessions.get(id);
+    if (ctx) {
+      if (notifyPeer && this.api?.getAccessToken?.()) {
+        void this._sendEncryptedP2pSignal({
+          dmId: ctx.dmId,
+          channelId: ctx.channelId,
+          transferId: id,
+          targetUserId: ctx.peerUserId,
+          targetDeviceId: ctx.peerDeviceId,
+          signalType: "cancel",
+          epoch: ctx.epoch,
+          payloadObj: { transfer_id: id },
+        }).catch(() => {});
+      }
+      ctx.session?.cancel?.();
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      if (ctx.objectUrl) this._revokeTransferUrl(ctx.objectUrl);
+      this._p2pSessions.delete(id);
+    }
+    this._updateP2pTransfer(id, { status: "cancelled" });
+  }
+
+  dismissP2pTransfer(transferId) {
+    const id = String(transferId).toLowerCase();
+    const ctx = this._p2pSessions.get(id);
+    if (ctx) {
+      ctx.session?.cancel?.();
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      if (ctx.objectUrl) this._revokeTransferUrl(ctx.objectUrl);
+      this._p2pSessions.delete(id);
+    }
+    const existing = this.state.p2pTransfers.find((t) => t.transferId === id);
+    if (existing?.downloadUrl) this._revokeTransferUrl(existing.downloadUrl);
+    this.state.p2pTransfers = this.state.p2pTransfers.filter((t) => t.transferId !== id);
+    this.render(RENDER_REGIONS.CALL_BAR);
+  }
+
+  async _handleIncomingP2pSignal(event) {
+    if (!event || typeof event !== "object") return;
+    const dmId = event.dm_id ? String(event.dm_id) : "";
+    const transferId = event.transfer_id ? String(event.transfer_id).toLowerCase() : "";
+    const senderUserId = event.sender_user_id ? String(event.sender_user_id) : "";
+    const senderDeviceId = event.sender_device_id ? String(event.sender_device_id) : "";
+    const signalType = event.signal_type ? String(event.signal_type) : "";
+    const epoch = Number(event.epoch);
+    if (!dmId || !transferId || !senderUserId || !senderDeviceId || !signalType || !Number.isInteger(epoch) || epoch < 1) {
+      return;
+    }
+    const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+    if (selfId && senderUserId === selfId) return;
+
+    const dm = this._findDmByAnyId(dmId);
+    const channelId = dm?.channelId || dmId;
+    const cek = this._getCek(channelId, epoch) ?? this._getCek(dmId, epoch);
+    const senderEntry = this._e2ee.peerKeysByDeviceId.get(senderDeviceId);
+    if (!cek || !senderEntry?.ikSigPub) return;
+    if (senderEntry.userId && String(senderEntry.userId) !== senderUserId) return;
+
+    // Fail-closed: decryptP2pSignal verifies Hybrid PQ sender_sig BEFORE AES-256-GCM decrypt.
+    let decryptedObj;
+    let ptBytes = null;
+    try {
+      ptBytes = await decryptP2pSignal({
+        cek,
+        dmId,
+        transferId,
+        senderUserId,
+        epoch,
+        nonce: fromBase64(event.nonce || ""),
+        ciphertext: fromBase64(event.ciphertext || ""),
+        senderSig: fromBase64(event.sender_sig || ""),
+        senderIkSigPub: senderEntry.ikSigPub,
+      });
+      decryptedObj = JSON.parse(utf8Decode(ptBytes));
+    } catch {
+      this.setNotice("warning", "Rejected invalid or unverified P2P file signaling frame.");
+      return;
+    } finally {
+      if (ptBytes) zeroBytes(ptBytes);
+    }
+
+    if (signalType === "offer") {
+      if (
+        !decryptedObj?.filename ||
+        !decryptedObj?.file_key_b64 ||
+        !decryptedObj?.sha384 ||
+        !Number.isInteger(decryptedObj?.size_bytes) ||
+        decryptedObj.size_bytes < 0
+      ) {
+        return;
+      }
+      const fileKey = fromBase64(decryptedObj.file_key_b64);
+      if (fileKey.byteLength !== 32) {
+        zeroBytes(fileKey);
+        return;
+      }
+      const iceServers = await this._fetchIceServersSafe();
+      const ctx = {
+        transferId,
+        dmId,
+        channelId,
+        epoch,
+        peerUserId: senderUserId,
+        peerDeviceId: senderDeviceId,
+        fileKey,
+        sourceBytes: null,
+        sizeBytes: decryptedObj.size_bytes,
+        filename: String(decryptedObj.filename).slice(0, 255),
+        mime: String(decryptedObj.mime || "application/octet-stream"),
+        chunkSize: Number(decryptedObj.chunk_size || P2P_DEFAULT_CHUNK_SIZE),
+        expectedSha384: String(decryptedObj.sha384).toLowerCase(),
+        iceServers,
+        session: null,
+        objectUrl: null,
+      };
+      this._p2pSessions.set(transferId, ctx);
+      this._upsertP2pTransfer({
+        transferId,
+        dmId,
+        channelId,
+        direction: "incoming",
+        filename: ctx.filename,
+        sizeBytes: ctx.sizeBytes,
+        mime: ctx.mime,
+        status: "offered",
+        bytesTransferred: 0,
+        progress: 0,
+        privacyNotice: P2P_IP_DISCLOSURE_NOTICE,
+        downloadUrl: null,
+        error: null,
+      });
+      return;
+    }
+
+    const ctx = this._p2pSessions.get(transferId);
+    if (!ctx) return;
+    if (ctx.peerUserId !== senderUserId) return;
+    if (!ctx.peerDeviceId) ctx.peerDeviceId = senderDeviceId;
+
+    if (signalType === "accept" && ctx.session?.role === "sender") {
+      try {
+        const sdpOffer = await ctx.session.createOffer();
+        await this._sendEncryptedP2pSignal({
+          dmId: ctx.dmId,
+          channelId: ctx.channelId,
+          transferId,
+          targetUserId: ctx.peerUserId,
+          targetDeviceId: ctx.peerDeviceId,
+          signalType: "sdp_offer",
+          epoch: ctx.epoch,
+          payloadObj: { sdp: sdpOffer },
+        });
+        this._updateP2pTransfer(transferId, { status: "connecting" });
+      } catch (err) {
+        await this.cancelP2pTransfer(transferId, { notifyPeer: true });
+        this._updateP2pTransfer(transferId, {
+          status: "error",
+          error: err?.message || "Failed negotiating P2P offer.",
+        });
+      }
+    } else if (signalType === "sdp_offer" && !ctx.session && decryptedObj?.sdp) {
+      ctx.session = new WebRtcP2pSession({
+        role: "receiver",
+        transferId,
+        fileKey: ctx.fileKey,
+        sizeBytes: ctx.sizeBytes,
+        expectedSha384: ctx.expectedSha384,
+        chunkSize: ctx.chunkSize,
+        iceServers: ctx.iceServers,
+        RTCPeerConnectionImpl: this._rtcPeerConnectionImpl,
+        onIceCandidate: (candidate) => {
+          void this._sendEncryptedP2pSignal({
+            dmId: ctx.dmId,
+            channelId: ctx.channelId,
+            transferId,
+            targetUserId: ctx.peerUserId,
+            targetDeviceId: ctx.peerDeviceId,
+            signalType: "ice_candidate",
+            epoch: ctx.epoch,
+            payloadObj: { candidate },
+          }).catch(() => {});
+        },
+        onProgress: ({ bytesTransferred, totalBytes }) => {
+          const pct = totalBytes > 0 ? Math.min(100, Math.round((bytesTransferred / totalBytes) * 100)) : 100;
+          this._updateP2pTransfer(transferId, {
+            status: "transferring",
+            bytesTransferred,
+            progress: pct,
+          });
+        },
+        onComplete: ({ bytes, sha384 }) => {
+          if (ctx.fileKey) zeroBytes(ctx.fileKey);
+          let downloadUrl = null;
+          if (typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+            const blob = new Blob([bytes], { type: ctx.mime || "application/octet-stream" });
+            downloadUrl = URL.createObjectURL(blob);
+            ctx.objectUrl = downloadUrl;
+          }
+          this._updateP2pTransfer(transferId, {
+            status: "completed",
+            progress: 100,
+            bytesTransferred: ctx.sizeBytes,
+            sha384,
+            downloadUrl,
+          });
+        },
+        onError: (err) => {
+          if (ctx.fileKey) zeroBytes(ctx.fileKey);
+          this._updateP2pTransfer(transferId, {
+            status: "error",
+            error: err?.message || "Direct P2P receive failed.",
+          });
+        },
+      });
+      try {
+        const sdpAnswer = await ctx.session.handleOffer(decryptedObj.sdp);
+        await this._sendEncryptedP2pSignal({
+          dmId: ctx.dmId,
+          channelId: ctx.channelId,
+          transferId,
+          targetUserId: ctx.peerUserId,
+          targetDeviceId: ctx.peerDeviceId,
+          signalType: "sdp_answer",
+          epoch: ctx.epoch,
+          payloadObj: { sdp: sdpAnswer },
+        });
+      } catch (err) {
+        await this.cancelP2pTransfer(transferId, { notifyPeer: true });
+        this._updateP2pTransfer(transferId, {
+          status: "error",
+          error: err?.message || "Failed negotiating P2P answer.",
+        });
+      }
+    } else if (signalType === "sdp_answer" && ctx.session?.role === "sender" && decryptedObj?.sdp) {
+      await ctx.session.handleAnswer(decryptedObj.sdp);
+      if (ctx.sourceBytes) {
+        this._updateP2pTransfer(transferId, { status: "transferring" });
+        void ctx.session.sendData(ctx.sourceBytes);
+      }
+    } else if (signalType === "ice_candidate" && ctx.session && decryptedObj?.candidate) {
+      await ctx.session.addIceCandidate(decryptedObj.candidate).catch(() => {});
+    } else if (signalType === "decline") {
+      ctx.session?.cancel?.();
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      this._p2pSessions.delete(transferId);
+      this._updateP2pTransfer(transferId, { status: "declined" });
+    } else if (signalType === "cancel") {
+      ctx.session?.cancel?.();
+      if (ctx.fileKey) zeroBytes(ctx.fileKey);
+      if (ctx.sourceBytes) zeroBytes(ctx.sourceBytes);
+      if (ctx.objectUrl) this._revokeTransferUrl(ctx.objectUrl);
+      this._p2pSessions.delete(transferId);
+      this._updateP2pTransfer(transferId, { status: "cancelled" });
+    }
+  }
+
+  async downloadDmAttachment(channelId, attachment) {
+    if (!attachment?.attachment_id) return null;
+    try {
+      const buf = await this.api.downloadAttachment(attachment.attachment_id);
+      if (
+        typeof Blob !== "undefined" &&
+        typeof URL !== "undefined" &&
+        typeof URL.createObjectURL === "function" &&
+        typeof document !== "undefined"
+      ) {
+        const blob = new Blob([buf], { type: "application/octet-stream" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${attachment.attachment_id}.enc`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+      return buf;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to download attachment."));
+      return null;
+    }
+  }
+
   setThemePreset(presetId) {
     this.themeState.preset = presetId;
     applyThemeToDocument(presetId, this.themeState);
@@ -4226,6 +5192,48 @@ export class CampfireApp {
         },
         ["Return Home"],
       ),
+    ]);
+  }
+
+  renderIncomingDmCallBanner() {
+    const call = this.state.incomingDmCall;
+    if (!call || this._isDmMuted(call.dm_id)) return null;
+    const caller = sanitizeRemoteDisplay(call.initiator_handle || "Friend", 64);
+    const kindLabel = call.call_type === "video" ? "Video" : "Voice";
+    return el("div", { className: "banner dm-call-ring", role: "alert" }, [
+      el("div", { className: "guest-banner-main" }, [
+        el("span", { className: "badge live" }, [`Incoming ${kindLabel} Call`]),
+        el("span", {}, [`${caller}${call.is_federated ? " (Federated)" : ""}`]),
+      ]),
+      el("div", { className: "call-bar-actions" }, [
+        el(
+          "button",
+          {
+            type: "button",
+            className: "primary compact-btn",
+            onClick: () => void this.acceptDmCall(call, "audio"),
+          },
+          ["Accept (Audio)"],
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "compact-btn",
+            onClick: () => void this.acceptDmCall(call, "video"),
+          },
+          ["Accept (Video)"],
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "danger compact-btn",
+            onClick: () => void this.declineDmCall(call),
+          },
+          ["Decline"],
+        ),
+      ]),
     ]);
   }
 
@@ -4542,24 +5550,138 @@ export class CampfireApp {
     ]);
   }
 
-  renderCallBar() {
-    if (!this.state.call?.connected) return null;
-    return el("div", { className: "call-bar" }, [
-      el("span", {}, [
-        `Active ${this.state.call.mode === "video" ? "2D Video" : "Audio Campfire"} · SFrame E2EE`,
-      ]),
-      el("div", { className: "call-bar-actions" }, [
-        el("button", { onClick: () => this.livekit.toggleMute() }, [
-          this.state.call.muted ? "Unmute" : "Mute",
+  renderP2pTransferCard(tx) {
+    const isTerminal = tx.status === "completed" || tx.status === "error" || tx.status === "declined" || tx.status === "cancelled";
+    const pct = Math.min(100, Math.max(0, Number(tx.progress ?? 0)));
+    return el("div", { className: `p2p-card ${tx.status}` }, [
+      el("div", { className: "p2p-card-head" }, [
+        el("span", { className: "p2p-card-title" }, [
+          `${tx.direction === "incoming" ? "Incoming" : "Sending"}: ${sanitizeRemoteDisplay(tx.filename, 120)} (${formatByteSize(tx.sizeBytes)})`,
         ]),
-        this.state.call.mode === "video"
-          ? el("button", { onClick: () => this.livekit.toggleCamera() }, [
-              this.state.call.cameraEnabled ? "Camera Off" : "Camera On",
-            ])
+        el("span", { className: "badge" }, [tx.status]),
+      ]),
+      el("div", { className: "p2p-privacy-notice" }, [
+        tx.privacyNotice || P2P_IP_DISCLOSURE_NOTICE,
+      ]),
+      tx.status === "transferring" || tx.status === "connecting" || tx.status === "completed"
+        ? el("progress", {
+            className: "p2p-progress",
+            value: String(pct),
+            max: "100",
+            "aria-label": `${tx.filename} transfer progress`,
+          })
+        : null,
+      tx.error ? el("div", { className: "muted" }, [String(tx.error)]) : null,
+      el("div", { className: "call-bar-actions" }, [
+        tx.direction === "incoming" && tx.status === "offered"
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "primary compact-btn",
+                onClick: () => void this.acceptP2pTransfer(tx.transferId),
+              },
+              ["Accept"],
+            )
           : null,
-        el("button", { className: "danger", onClick: () => this.livekit.leave() }, ["Leave Call"]),
+        tx.direction === "incoming" && tx.status === "offered"
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "danger compact-btn",
+                onClick: () => void this.declineP2pTransfer(tx.transferId),
+              },
+              ["Decline"],
+            )
+          : null,
+        !isTerminal
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "danger compact-btn",
+                onClick: () => void this.cancelP2pTransfer(tx.transferId),
+              },
+              ["Cancel"],
+            )
+          : null,
+        tx.status === "completed" && tx.downloadUrl
+          ? el(
+              "a",
+              {
+                href: tx.downloadUrl,
+                download: tx.filename,
+                className: "badge live",
+              },
+              ["Download Verified File"],
+            )
+          : null,
+        isTerminal
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost compact-btn",
+                onClick: () => this.dismissP2pTransfer(tx.transferId),
+              },
+              ["Dismiss"],
+            )
+          : null,
       ]),
     ]);
+  }
+
+  renderCallBar() {
+    const activeDmCall = this.state.activeDmCall;
+    const isConnected = Boolean(this.state.call?.connected);
+    const callBar =
+      isConnected || activeDmCall
+        ? el("div", { className: "call-bar" }, [
+            el("span", {}, [
+              activeDmCall
+                ? `${activeDmCall.status === "ringing" ? "Ringing" : "Active"} DM ${
+                    (activeDmCall.localMode || activeDmCall.call_type) === "video" ? "Video" : "Voice"
+                  } Call${activeDmCall.isFederatedJoin ? " (Federated)" : ""} · SFrame E2EE`
+                : `Active ${this.state.call.mode === "video" ? "2D Video" : "Audio Campfire"} · SFrame E2EE`,
+            ]),
+            el("div", { className: "call-bar-actions" }, [
+              isConnected
+                ? el("button", { onClick: () => this.livekit.toggleMute() }, [
+                    this.state.call.muted ? "Unmute" : "Mute",
+                  ])
+                : null,
+              isConnected && this.state.call.mode === "video"
+                ? el("button", { onClick: () => this.livekit.toggleCamera() }, [
+                    this.state.call.cameraEnabled ? "Camera Off" : "Camera On",
+                  ])
+                : null,
+              el(
+                "button",
+                {
+                  className: "danger",
+                  onClick: () => (activeDmCall ? void this.endDmCall(activeDmCall) : this.livekit.leave()),
+                },
+                [activeDmCall ? (activeDmCall.status === "ringing" ? "Cancel Call" : "End Call") : "Leave Call"],
+              ),
+            ]),
+          ])
+        : null;
+
+    const transfers = Array.isArray(this.state.p2pTransfers) ? this.state.p2pTransfers : [];
+    const transfersNode =
+      transfers.length > 0
+        ? el(
+            "div",
+            { className: "p2p-transfers-stack" },
+            transfers.map((tx) => this.renderP2pTransferCard(tx)),
+          )
+        : null;
+
+    if (!callBar && !transfersNode) return null;
+    if (callBar && !transfersNode) return callBar;
+    if (!callBar && transfersNode) return transfersNode;
+    return el("div", {}, [callBar, transfersNode]);
   }
 
   renderEmbed(embed) {
@@ -4698,6 +5820,12 @@ export class CampfireApp {
       Array.isArray(m.reactions) && m.reactions.length
         ? m.reactions.map((r) => `${r.emoji}:${r.count}`).join(",")
         : "";
+    const attachmentsSig =
+      Array.isArray(m.attachments) && m.attachments.length
+        ? m.attachments
+            .map((a) => `${a.attachment_id}:${a.ciphertext_byte_size}:${a.origin_domain || ""}`)
+            .join(",")
+        : "";
     return JSON.stringify([
       m.id ?? "",
       m.edited_at ?? "",
@@ -4718,6 +5846,7 @@ export class CampfireApp {
       embedSig,
       pollSig,
       reactionsSig,
+      attachmentsSig,
     ]);
   }
 
@@ -4767,6 +5896,29 @@ export class CampfireApp {
           : null,
         m.embed ? this.renderEmbed(m.embed) : null,
         m.poll ? this.renderPoll(m.poll, channelId, msgId) : null,
+        Array.isArray(m.attachments) && m.attachments.length
+          ? el(
+              "div",
+              { className: "attachments-row" },
+              m.attachments.map((att) =>
+                el("div", { className: "attachment-chip" }, [
+                  el("span", {}, [`📎 ${formatByteSize(att.ciphertext_byte_size)}`]),
+                  att.origin_domain
+                    ? el("span", { className: "badge visitor" }, [att.origin_domain])
+                    : null,
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "compact-btn",
+                      onClick: () => void this.downloadDmAttachment(channelId, att),
+                    },
+                    ["Download"],
+                  ),
+                ]),
+              ),
+            )
+          : null,
         Array.isArray(m.reactions) && m.reactions.length
           ? el(
               "div",
@@ -5688,6 +6840,58 @@ export class CampfireApp {
           : null,
       ]),
       el("div", { className: "header-actions" }, [
+        dm && !this.state.guestMode && !this.state.demoMode
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                title: "Start E2EE Voice Call",
+                onClick: () => void this.startDmCall(dm, "audio"),
+              },
+              ["Voice Call"],
+            )
+          : null,
+        dm && !this.state.guestMode && !this.state.demoMode
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                title: "Start E2EE Video Call",
+                onClick: () => void this.startDmCall(dm, "video"),
+              },
+              ["Video Call"],
+            )
+          : null,
+        dm && !this.state.guestMode && !this.state.demoMode
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                disabled: Boolean(dm.is_group),
+                title: dm.is_group
+                  ? "Direct P2P file transfer is available in 1:1 DMs"
+                  : P2P_IP_DISCLOSURE_NOTICE,
+                onClick: () => {
+                  if (dm.is_group || typeof document === "undefined") return;
+                  const input = el("input", {
+                    type: "file",
+                    className: "p2p-file-input-hidden",
+                    onChange: (e) => {
+                      const file = e?.target?.files?.[0];
+                      if (file) {
+                        void this.initiateP2pFileTransfer(dm, file);
+                      }
+                    },
+                  });
+                  input.click?.();
+                },
+              },
+              ["Send File Direct"],
+            )
+          : null,
         dm?.is_group
           ? el(
               "button",
@@ -5956,8 +7160,9 @@ export class CampfireApp {
   _patchBanners() {
     const pqBanner = this.renderPqBanner();
     const guestBanner = this.renderGuestBanner();
+    const dmCallBanner = this.renderIncomingDmCallBanner();
     const noticeBanner = this.renderNoticeBanner();
-    replaceChildrenSafe(this._shell.bannersHost, [pqBanner, guestBanner, noticeBanner]);
+    replaceChildrenSafe(this._shell.bannersHost, [pqBanner, guestBanner, dmCallBanner, noticeBanner]);
   }
 
   _patchSidebar() {

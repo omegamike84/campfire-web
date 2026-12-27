@@ -32,6 +32,7 @@ test("dist/ contains built PWA app shell and all modules", () => {
     "src/api.js",
     "src/ws.js",
     "src/livekit_adapter.js",
+    "src/p2p_file_transfer.js",
     "src/avatar_crop.js",
     "src/toys.js",
     "src/campsite.js",

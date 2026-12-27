@@ -27,6 +27,15 @@ export const PHASE8_WS_EVENTS = Object.freeze([
   "peer_suspended",
 ]);
 
+export const PHASE98_WS_EVENTS = Object.freeze([
+  "dm_call_ring",
+  "dm_call_accept",
+  "dm_call_decline",
+  "dm_call_end",
+  "dm_call_timeout",
+  "dm_p2p_signal",
+]);
+
 export const KNOWN_WS_EVENTS = Object.freeze(
   new Set([
     "auth_ok",
@@ -45,6 +54,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     ...PHASE6_WS_EVENTS,
     ...PHASE7_WS_EVENTS,
     ...PHASE8_WS_EVENTS,
+    ...PHASE98_WS_EVENTS,
   ]),
 );
 

@@ -634,6 +634,122 @@ button.badge.ai-agent:hover:not(:disabled) {
   gap: 0.4rem;
 }
 
+/* Phase 9.8 — Incoming DM Call Banner, P2P Transfer Cards & Attachments */
+.banner.dm-call-ring {
+  background: var(--cf-bg-elevated);
+  border-bottom: 2px solid var(--cf-accent);
+  color: var(--cf-text-primary);
+  flex-wrap: wrap;
+}
+
+.p2p-transfers-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.45rem 0.85rem;
+  background: var(--cf-bg-surface);
+  border-bottom: 1px solid var(--cf-border);
+}
+
+.p2p-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.6rem 0.75rem;
+  background: var(--cf-bg-elevated);
+  border: 1px solid var(--cf-border);
+  border-left: 3px solid var(--cf-accent);
+  border-radius: var(--cf-radius-sm);
+}
+
+.p2p-card.completed {
+  border-left-color: var(--cf-success);
+}
+
+.p2p-card.error,
+.p2p-card.declined,
+.p2p-card.cancelled {
+  border-left-color: var(--cf-danger);
+}
+
+.p2p-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.p2p-card-title {
+  font-weight: 600;
+  color: var(--cf-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.p2p-privacy-notice {
+  font-size: 0.82em;
+  color: var(--cf-warning);
+}
+
+.p2p-progress {
+  width: 100%;
+  height: 8px;
+  border: 1px solid var(--cf-border);
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--cf-code-bg);
+  accent-color: var(--cf-accent);
+}
+
+.p2p-progress::-webkit-progress-bar {
+  background: var(--cf-code-bg);
+  border-radius: 999px;
+}
+
+.p2p-progress::-webkit-progress-value {
+  background: var(--cf-accent);
+  border-radius: 999px;
+}
+
+.p2p-progress::-moz-progress-bar {
+  background: var(--cf-accent);
+  border-radius: 999px;
+}
+
+.p2p-card.completed .p2p-progress {
+  accent-color: var(--cf-success);
+}
+
+.p2p-card.completed .p2p-progress::-webkit-progress-value {
+  background: var(--cf-success);
+}
+
+.p2p-card.completed .p2p-progress::-moz-progress-bar {
+  background: var(--cf-success);
+}
+
+.attachments-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.35rem;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.3rem 0.55rem;
+  background: var(--cf-bg-elevated);
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  font-size: 0.84em;
+}
+
+.p2p-file-input-hidden {
+  display: none;
+}
+
 /* Center Chat Pane */
 .chat-main {
   display: flex;

@@ -24,6 +24,7 @@ const SRC_ASSETS = [
   "api.js",
   "ws.js",
   "livekit_adapter.js",
+  "p2p_file_transfer.js",
   "avatar_crop.js",
   "toys.js",
   "campsite.js",

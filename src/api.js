@@ -661,6 +661,59 @@ export class CampfireApiClient {
     return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/keys`);
   }
 
+  // --- Phase 9.8 DM Calling & E2EE P2P File Signaling ---
+  getDmCall(dmId) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/call`);
+  }
+
+  ringDmCall(dmId, callType = "audio") {
+    const normalized = callType === "video" ? "video" : "audio";
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/call/ring`, {
+      method: "POST",
+      body: { call_type: normalized },
+    });
+  }
+
+  acceptDmCall(dmId, callId) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/call/accept`, {
+      method: "POST",
+      body: { call_id: String(callId) },
+    });
+  }
+
+  declineDmCall(dmId, callId, reason = null) {
+    const body = { call_id: String(callId) };
+    if (reason !== null && reason !== undefined && String(reason).trim() !== "") {
+      body.reason = String(reason).trim().slice(0, 64);
+    }
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/call/decline`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  endDmCall(dmId, callId = null) {
+    const body = {};
+    if (callId !== null && callId !== undefined && String(callId).trim() !== "") {
+      body.call_id = String(callId);
+    }
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/call/end`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  getIceServers() {
+    return this.request("/api/v1/p2p/ice-servers");
+  }
+
+  sendP2pSignal(dmId, payload) {
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/p2p-signal`, {
+      method: "POST",
+      body: payload,
+    });
+  }
+
   // --- Custom Rooms & Jukebox (Zero-Plaintext Encrypted Assets) ---
   listCustomRooms() {
     return this.request("/api/v1/custom-rooms");
@@ -791,6 +844,16 @@ export class CampfireApiClient {
     });
   }
 
+  downloadAttachment(attachmentId) {
+    return this.downloadEncryptedAttachment(attachmentId);
+  }
+
+  downloadAttachmentPreview(attachmentId) {
+    return this.request(`/api/v1/attachments/${encodeURIComponent(attachmentId)}/preview`, {
+      responseType: "arrayBuffer",
+    });
+  }
+
   // --- Opt-In AI Agents (User Privacy Controls) ---
   viewMyAiMemories(botId, { refresh = false } = {}) {
     const base = `/api/v1/ai-agents/${encodeURIComponent(botId)}/memories/me`;
@@ -808,6 +871,27 @@ export class CampfireApiClient {
     return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/join`, {
       method: "POST",
       body: {},
+    });
+  }
+
+  /**
+   * Join a channel/DM call hosted on a federated remote server using ONLY an
+   * explicitly provided guest access token. Strictly enforces HTTPS (or loopback
+   * HTTP) and credentials: "omit" so home tokens/cookies never leave origin.
+   */
+  joinChannelAtHost(hostBaseUrl, channelId, guestAccessToken, body = {}) {
+    const safeBase = enforceSecurePeerUrl(hostBaseUrl, { label: "Remote call host URL" });
+    if (typeof guestAccessToken !== "string" || !guestAccessToken.trim()) {
+      throw new ApiError("A scoped guest access token is required to join a remote host call.", {
+        code: "guest_token_required",
+      });
+    }
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/join`, {
+      method: "POST",
+      body: body ?? {},
+      baseUrl: safeBase,
+      credentials: "omit",
+      accessToken: guestAccessToken.trim(),
     });
   }
 
