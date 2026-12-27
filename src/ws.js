@@ -53,6 +53,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
   new Set([
     "auth_ok",
     "pong",
+    "room_snapshot",
     "presence_update",
     "occupancy_update",
     "channel_updated",

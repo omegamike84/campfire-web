@@ -531,6 +531,7 @@ button.badge.ai-agent:hover:not(:disabled) {
 .posture-selector {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.25rem;
   padding: 0.15rem;
   border: 1px solid var(--cf-border);
@@ -553,6 +554,11 @@ button.badge.ai-agent:hover:not(:disabled) {
   background: var(--cf-bg-elevated);
   border-color: var(--cf-border);
   color: var(--cf-text-primary);
+}
+
+.posture-btn:focus-visible {
+  outline: 2px solid var(--cf-accent);
+  outline-offset: 1px;
 }
 
 .posture-btn.active {
@@ -599,6 +605,11 @@ button.badge.ai-agent:hover:not(:disabled) {
   border-color: var(--cf-success);
   background: var(--cf-code-bg);
   color: var(--cf-success);
+}
+
+.badge.booth:focus-visible {
+  outline: 2px solid var(--cf-accent);
+  outline-offset: 1px;
 }
 
 .bridged-author-name {
