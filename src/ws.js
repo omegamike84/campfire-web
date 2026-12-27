@@ -42,6 +42,13 @@ export const PHASE10_WAVE3_WS_EVENTS = Object.freeze([
   "ember_warmth_updated",
 ]);
 
+export const PHASE11_WAVE2_WS_EVENTS = Object.freeze([
+  "booth_state_changed",
+  "posture_updated",
+]);
+
+const VALID_ROOM_POSTURES = new Set(["open", "listening", "heads_down"]);
+
 export const KNOWN_WS_EVENTS = Object.freeze(
   new Set([
     "auth_ok",
@@ -62,6 +69,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     ...PHASE8_WS_EVENTS,
     ...PHASE98_WS_EVENTS,
     ...PHASE10_WAVE3_WS_EVENTS,
+    ...PHASE11_WAVE2_WS_EVENTS,
   ]),
 );
 
@@ -271,6 +279,23 @@ export class CampfireWsClient {
     if (this._ws && this._ws.readyState === 1 && this._authenticated) {
       this._ws.send(JSON.stringify({ type: "presence", status }));
     }
+  }
+
+  sendPosture(channelId, posture) {
+    if (!channelId) return false;
+    const normalizedPosture = String(posture ?? "").trim().toLowerCase();
+    if (!VALID_ROOM_POSTURES.has(normalizedPosture)) return false;
+    if (this._ws && this._ws.readyState === 1 && this._authenticated) {
+      this._ws.send(
+        JSON.stringify({
+          type: "set_posture",
+          channel_id: String(channelId),
+          posture: normalizedPosture,
+        }),
+      );
+      return true;
+    }
+    return false;
   }
 
   subscribeChannel(channelId) {

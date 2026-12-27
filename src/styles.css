@@ -527,6 +527,80 @@ button.badge.ai-agent:hover:not(:disabled) {
   color: var(--cf-accent);
 }
 
+/* Phase 11 Wave 2: Graduated Presence Postures & PQ E2EE Booth Badges */
+.posture-selector {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem;
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  background: var(--cf-bg-base);
+}
+
+.posture-btn {
+  padding: 0.2rem 0.5rem;
+  font-size: 0.76em;
+  line-height: 1.25;
+  border: 1px solid transparent;
+  border-radius: var(--cf-radius-sm);
+  background: transparent;
+  color: var(--cf-text-muted);
+  white-space: nowrap;
+}
+
+.posture-btn:hover:not(:disabled) {
+  background: var(--cf-bg-elevated);
+  border-color: var(--cf-border);
+  color: var(--cf-text-primary);
+}
+
+.posture-btn.active {
+  background: var(--cf-bg-elevated);
+  border-color: var(--cf-accent);
+  color: var(--cf-text-primary);
+  font-weight: 600;
+}
+
+.posture-btn.active.posture-open {
+  border-color: var(--cf-success);
+  color: var(--cf-success);
+}
+
+.posture-btn.active.posture-listening {
+  border-color: var(--cf-accent);
+  color: var(--cf-accent);
+}
+
+.posture-btn.active.posture-heads_down {
+  border-color: var(--cf-warning);
+  color: var(--cf-warning);
+}
+
+.badge.posture-open {
+  border-color: var(--cf-success);
+  background: var(--cf-bg-elevated);
+  color: var(--cf-success);
+}
+
+.badge.posture-listening {
+  border-color: var(--cf-accent);
+  background: var(--cf-bg-elevated);
+  color: var(--cf-accent);
+}
+
+.badge.posture-heads_down {
+  border-color: var(--cf-warning);
+  background: var(--cf-bg-elevated);
+  color: var(--cf-warning);
+}
+
+.badge.booth {
+  border-color: var(--cf-success);
+  background: var(--cf-code-bg);
+  color: var(--cf-success);
+}
+
 .bridged-author-name {
   color: var(--cf-text-muted);
   font-size: 0.86em;

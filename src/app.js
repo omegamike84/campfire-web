@@ -780,6 +780,66 @@ export function formatAiBoundaryTooltip(agent) {
   return `${norm.display_name} (${kindLabel}: ${norm.provider_label}) — ${AI_AGENT_BOUNDARY_TOOLTIP}`;
 }
 
+// --- Phase 11 Wave 2: Graduated Presence Postures & PQ E2EE Booth Parity ---
+export const VALID_POSTURES = Object.freeze(["open", "listening", "heads_down"]);
+
+const POSTURE_LABELS = Object.freeze({
+  open: "Open to Chat",
+  listening: "Listening by the Fire",
+  heads_down: "Heads-Down / Coding",
+});
+
+const POSTURE_PILL_LABELS = Object.freeze({
+  open: "Open to Chat",
+  listening: "Listening",
+  heads_down: "Heads-Down",
+});
+
+export function normalizePosture(raw) {
+  if (typeof raw !== "string") return "open";
+  const cleaned = raw.trim().toLowerCase();
+  return VALID_POSTURES.includes(cleaned) ? cleaned : "open";
+}
+
+export function formatPostureLabel(posture) {
+  const norm = normalizePosture(posture);
+  return POSTURE_LABELS[norm] || POSTURE_LABELS.open;
+}
+
+export function normalizeBoothSummary(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const boothId = sanitizeRemoteDisplay(raw.booth_id ?? raw.boothId ?? "", 64);
+  if (!boothId) return null;
+  const rawEpoch = raw.booth_epoch ?? raw.epoch ?? 0;
+  const epoch =
+    Number.isFinite(Number(rawEpoch)) && Number(rawEpoch) >= 0 ? Math.trunc(Number(rawEpoch)) : 0;
+  const rawOccupants = Array.isArray(raw.occupant_ids ?? raw.occupantIds)
+    ? (raw.occupant_ids ?? raw.occupantIds)
+    : [];
+  const seen = new Set();
+  const occupantIds = [];
+  for (const uid of rawOccupants) {
+    const norm = String(uid ?? "").trim().toLowerCase();
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    occupantIds.push(norm);
+  }
+  occupantIds.sort();
+  const rawLeader = raw.key_leader_user_id ?? raw.keyLeaderUserId ?? null;
+  const keyLeader =
+    typeof rawLeader === "string" && rawLeader.trim()
+      ? rawLeader.trim().toLowerCase()
+      : occupantIds.length > 0
+        ? occupantIds[0]
+        : null;
+  return {
+    booth_id: boothId,
+    epoch,
+    occupant_ids: occupantIds,
+    key_leader_user_id: keyLeader,
+  };
+}
+
 const SLASH_COMMANDS = [
   { name: "/help", description: "List available commands" },
   { name: "/poll", description: "Create an encrypted poll (question | opt1 | opt2)" },
@@ -1217,6 +1277,8 @@ export class CampfireApp {
       traceDraftBody: "",
       traceDraftTtlHours: "168",
       traceDraftSurfaceId: "default",
+      boothsByChannel: {},
+      occupantPosturesByChannel: {},
     };
     this._traceObjectUrls = new Set();
     this._campsiteCanvas = null;
@@ -2904,6 +2966,160 @@ export class CampfireApp {
             (this.state.modal === "traces" ? RENDER_REGIONS.MODAL : 0),
         );
       }
+    } else if (frame.type === "room_snapshot") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      if (chId) {
+        this.applyRoomSnapshot(chId, payload);
+      }
+    } else if (frame.type === "booth_state_changed") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      const summary = normalizeBoothSummary(payload);
+      if (chId && summary) {
+        const prevMap = { ...(this.state.boothsByChannel?.[chId] || {}) };
+        if (summary.occupant_ids.length > 0) {
+          prevMap[summary.booth_id] = summary;
+        } else {
+          delete prevMap[summary.booth_id];
+        }
+        this.state.boothsByChannel = {
+          ...this.state.boothsByChannel,
+          [chId]: prevMap,
+        };
+        this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL);
+      }
+    } else if (frame.type === "posture_updated") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      const userId = String(payload.user_id ?? "").trim().toLowerCase();
+      if (chId && userId) {
+        const posture = normalizePosture(payload.posture);
+        const prevPostures = { ...(this.state.occupantPosturesByChannel?.[chId] || {}) };
+        prevPostures[userId] = posture;
+        this.state.occupantPosturesByChannel = {
+          ...this.state.occupantPosturesByChannel,
+          [chId]: prevPostures,
+        };
+        this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL);
+      }
+    }
+  }
+
+  _getActiveBooths(channelId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return [];
+    const map = this.state.boothsByChannel?.[chId];
+    if (!map || typeof map !== "object") return [];
+    return Object.values(map).filter(
+      (b) => b && Array.isArray(b.occupant_ids) && b.occupant_ids.length > 0,
+    );
+  }
+
+  _getUserActiveBooth(channelId, userId) {
+    const uid = String(userId ?? "").trim().toLowerCase();
+    if (!uid) return null;
+    for (const booth of this._getActiveBooths(channelId)) {
+      if (booth.occupant_ids.includes(uid)) return booth;
+    }
+    return null;
+  }
+
+  _getOccupantPosture(channelId, userId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const uid = String(userId ?? "").trim().toLowerCase();
+    if (!chId || !uid) return "open";
+    const map = this.state.occupantPosturesByChannel?.[chId];
+    if (!map || typeof map !== "object") return "open";
+    return normalizePosture(map[uid]);
+  }
+
+  applyRoomSnapshot(channelId, snapshot) {
+    const chId = String(channelId ?? snapshot?.channel_id ?? "").trim().toLowerCase();
+    if (!chId || !snapshot || typeof snapshot !== "object") return;
+    const boothMap = {};
+    if (Array.isArray(snapshot.booths)) {
+      for (const rawBooth of snapshot.booths) {
+        const summary = normalizeBoothSummary(rawBooth);
+        if (summary && summary.occupant_ids.length > 0) {
+          boothMap[summary.booth_id] = summary;
+        }
+      }
+    }
+    const postureMap = {};
+    if (Array.isArray(snapshot.occupants)) {
+      for (const occ of snapshot.occupants) {
+        if (!occ || typeof occ !== "object") continue;
+        const uid = String(occ.user_id ?? occ.id ?? "").trim().toLowerCase();
+        if (!uid) continue;
+        postureMap[uid] = normalizePosture(occ.posture);
+        const occBoothId = sanitizeRemoteDisplay(occ.booth_id ?? occ.boothId ?? "", 64);
+        if (occBoothId) {
+          const existing = boothMap[occBoothId] ?? {
+            booth_id: occBoothId,
+            epoch: 0,
+            occupant_ids: [],
+            key_leader_user_id: null,
+          };
+          if (!existing.occupant_ids.includes(uid)) {
+            existing.occupant_ids = [...existing.occupant_ids, uid].sort();
+            if (!existing.key_leader_user_id) {
+              existing.key_leader_user_id = existing.occupant_ids[0] ?? null;
+            }
+            boothMap[occBoothId] = existing;
+          }
+        }
+      }
+    }
+    this.state.boothsByChannel = {
+      ...this.state.boothsByChannel,
+      [chId]: boothMap,
+    };
+    this.state.occupantPosturesByChannel = {
+      ...this.state.occupantPosturesByChannel,
+      [chId]: postureMap,
+    };
+    this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL);
+  }
+
+  async setRoomPosture(channelId, posture) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const rawPosture = String(posture ?? "").trim().toLowerCase();
+    if (!chId || !VALID_POSTURES.includes(rawPosture)) return false;
+    const myUid = String(this.state.user?.id ?? "").trim().toLowerCase();
+    const prevPostures = { ...(this.state.occupantPosturesByChannel?.[chId] || {}) };
+    const prevVal = prevPostures[myUid];
+    if (myUid) {
+      prevPostures[myUid] = rawPosture;
+      this.state.occupantPosturesByChannel = {
+        ...this.state.occupantPosturesByChannel,
+        [chId]: prevPostures,
+      };
+      this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL);
+    }
+    const sentViaWs =
+      typeof this.ws?.sendPosture === "function"
+        ? this.ws.sendPosture(channelId, rawPosture)
+        : false;
+    if (sentViaWs) return true;
+    if (this.state.demoMode || !this.api?.getAccessToken?.()) return true;
+    if (typeof this.api?.setRoomPosture !== "function") return false;
+    try {
+      await this.api.setRoomPosture(channelId, rawPosture);
+      return true;
+    } catch (err) {
+      if (myUid) {
+        const reverted = { ...(this.state.occupantPosturesByChannel?.[chId] || {}) };
+        if (prevVal === undefined) {
+          delete reverted[myUid];
+        } else {
+          reverted[myUid] = prevVal;
+        }
+        this.state.occupantPosturesByChannel = {
+          ...this.state.occupantPosturesByChannel,
+          [chId]: reverted,
+        };
+        this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL);
+      }
+      this.setNotice("warning", formatFederationError(err, "Failed to update presence posture."));
+      return false;
     }
   }
 
@@ -4763,6 +4979,8 @@ export class CampfireApp {
         messagesByChannel: this.state.messagesByChannel,
         toysByChannel: this.state.toysByChannel,
         channelMembersByChannel: this.state.channelMembersByChannel,
+        boothsByChannel: this.state.boothsByChannel,
+        occupantPosturesByChannel: this.state.occupantPosturesByChannel,
         aiAgentsEnabled: this.state.aiAgentsEnabled,
         federationEnabled: this.state.federationEnabled,
         dmFederationPolicy: this.state.dmFederationPolicy,
@@ -4828,6 +5046,8 @@ export class CampfireApp {
       this.state.messagesByChannel = {};
       this.state.toysByChannel = {};
       this.state.channelMembersByChannel = {};
+      this.state.boothsByChannel = {};
+      this.state.occupantPosturesByChannel = {};
       this.state.modal = null;
       this.state.toysOpen = false;
       this._stopToyTimerTick();
@@ -4907,6 +5127,8 @@ export class CampfireApp {
       this.state.messagesByChannel = saved.messagesByChannel;
       this.state.toysByChannel = saved.toysByChannel;
       this.state.channelMembersByChannel = saved.channelMembersByChannel;
+      this.state.boothsByChannel = saved.boothsByChannel || {};
+      this.state.occupantPosturesByChannel = saved.occupantPosturesByChannel || {};
       this.state.aiAgentsEnabled = saved.aiAgentsEnabled;
       this.state.federationEnabled = saved.federationEnabled;
       this.state.dmFederationPolicy = saved.dmFederationPolicy;
@@ -5535,6 +5757,8 @@ export class CampfireApp {
     this.state.traceDraftBody = "";
     this.state.traceDraftTtlHours = "168";
     this.state.traceDraftSurfaceId = "default";
+    this.state.boothsByChannel = {};
+    this.state.occupantPosturesByChannel = {};
     this.state.view = "auth";
     this.state.modal = null;
     this.state.demoMode = false;
@@ -6143,6 +6367,9 @@ export class CampfireApp {
         );
       } else {
         joinRes = await this.api.joinRoom(dmId);
+      }
+      if (joinRes?.room_snapshot) {
+        this.applyRoomSnapshot(dmId, joinRes.room_snapshot);
       }
       const lkRes = await this.livekit.join({
         channelId: dmId,
@@ -8269,8 +8496,78 @@ export class CampfireApp {
     );
   }
 
+  _buildOccupantBadges(channelId, userId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const uid = String(userId ?? "").trim().toLowerCase();
+    if (!chId || !uid) return [];
+    const badges = [];
+    const activeBooth = this._getUserActiveBooth(chId, uid);
+    if (activeBooth) {
+      badges.push(
+        el(
+          "span",
+          {
+            className: "badge booth",
+            title: `In PQ E2EE booth: ${activeBooth.booth_id} (epoch ${activeBooth.epoch})`,
+          },
+          ["[PQ E2EE Booth]"],
+        ),
+      );
+    }
+    const posture = this._getOccupantPosture(chId, uid);
+    if (posture === "listening" || posture === "heads_down") {
+      badges.push(
+        el(
+          "span",
+          {
+            className: `badge posture-${posture}`,
+            title: formatPostureLabel(posture),
+          },
+          [POSTURE_PILL_LABELS[posture]],
+        ),
+      );
+    }
+    return badges;
+  }
+
+  _buildPostureSelector(channelId) {
+    const normChId = String(channelId ?? "").trim().toLowerCase();
+    const myUid = String(this.state.user?.id ?? "").trim().toLowerCase();
+    const currentPosture = this._getOccupantPosture(normChId, myUid);
+    const options = [
+      { value: "open", label: "Open to Chat" },
+      { value: "listening", label: "Listening" },
+      { value: "heads_down", label: "Heads-Down" },
+    ];
+    return el(
+      "div",
+      {
+        className: "posture-selector",
+        role: "group",
+        "aria-label": "Presence posture",
+      },
+      options.map((opt) => {
+        const active = currentPosture === opt.value;
+        return el(
+          "button",
+          {
+            type: "button",
+            className: active
+              ? `posture-btn active posture-${opt.value}`
+              : `posture-btn posture-${opt.value}`,
+            "aria-pressed": active ? "true" : "false",
+            title: formatPostureLabel(opt.value),
+            onClick: () => void this.setRoomPosture(channelId, opt.value),
+          },
+          [opt.label],
+        );
+      }),
+    );
+  }
+
   _buildRightRailListItems() {
     const isGuest = Boolean(this.state.guestMode);
+    const activeChId = String(this.state.activeChannelId ?? "").trim().toLowerCase();
     const activeMembers = Array.isArray(this.state.channelMembersByChannel[this.state.activeChannelId])
       ? this.state.channelMembersByChannel[this.state.activeChannelId]
       : [];
@@ -8283,6 +8580,7 @@ export class CampfireApp {
             );
             const fDomain = sanitizePeerDomain(f.home_domain || extractHandleDomain(handle));
             const fIsRemote = Boolean(f.is_remote || f.isRemote || isRemoteHandle(handle, this.state.homeDomain));
+            const occBadges = this._buildOccupantBadges(activeChId, f.id || f.user_id);
             return el("div", { className: "nav-item" }, [
               el("span", { className: "nav-item-main" }, [
                 makeAvatarNode(f.username, null, "sm"),
@@ -8293,6 +8591,7 @@ export class CampfireApp {
                       ? el("span", { className: "badge visitor" }, [formatVisitorBadge(fDomain)])
                       : null,
                     f.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
+                    ...occBadges,
                   ]),
                   fIsRemote ? el("span", { className: "member-handle" }, [handle]) : null,
                 ]),
@@ -8330,12 +8629,16 @@ export class CampfireApp {
         : null,
       ...activeMembers.map((m) => {
         const mDomain = sanitizePeerDomain(m.home_domain || extractHandleDomain(m.handle));
+        const occBadges = this._buildOccupantBadges(activeChId, m.id || m.user_id);
         return el("div", { className: "nav-item" }, [
           el("span", { className: "nav-item-main" }, [
             makeAvatarNode(m.display_name || m.username, null, "sm"),
             el("span", { className: "member-item-meta" }, [
-              sanitizeRemoteDisplay(m.display_name || m.username, 64),
-              el("span", { className: "badge visitor" }, [formatVisitorBadge(mDomain)]),
+              el("span", { className: "row-inline" }, [
+                sanitizeRemoteDisplay(m.display_name || m.username, 64),
+                el("span", { className: "badge visitor" }, [formatVisitorBadge(mDomain)]),
+                ...occBadges,
+              ]),
             ]),
           ]),
         ]);
@@ -9218,8 +9521,10 @@ export class CampfireApp {
   _buildHeaderContent() {
     const ch = this.state.channels.find((c) => c.id === this.state.activeChannelId);
     const dm = this.state.dms.find((d) => d.channelId === this.state.activeChannelId);
+    const activeBooths = ch ? this._getActiveBooths(ch.id) : [];
     const headerTitle = ch ? `# ${ch.name}` : dm ? (dm.is_group ? dm.peer : `@ ${dm.peer}`) : "Campfire";
     const isAudioOrVideo = ch && (ch.kind === "campfire" || ch.kind === "video");
+    const isCampfireRoom = Boolean(ch && ch.kind === "campfire");
     const channelAiAgents = this._getChannelAiAgents(ch);
     const activeBridges = this._getChannelActiveBridges(ch);
     const bridgeBadgeText = formatBridgeHeaderBadgeText(activeBridges);
@@ -9278,6 +9583,19 @@ export class CampfireApp {
             [`Ember: ${formatEmberTierLabel(tier)}`],
           );
         })(),
+        activeBooths.length > 0
+          ? el(
+              "span",
+              {
+                className: "badge booth",
+                title:
+                  activeBooths.length === 1
+                    ? `Active PQ E2EE booth: ${activeBooths[0].booth_id} (epoch ${activeBooths[0].epoch}, ${activeBooths[0].occupant_ids.length} occupant${activeBooths[0].occupant_ids.length === 1 ? "" : "s"})`
+                    : `${activeBooths.length} active PQ E2EE booths`,
+              },
+              ["[PQ E2EE Booth]"],
+            )
+          : null,
         ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
         dm?.is_group
           ? el("span", { className: "badge" }, [`${dm.memberCount || dm.participants?.length || 0} members`])
@@ -9361,6 +9679,7 @@ export class CampfireApp {
               ["Leave"],
             )
           : null,
+        isCampfireRoom ? this._buildPostureSelector(ch.id) : null,
         isAudioOrVideo
           ? el(
               "button",

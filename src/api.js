@@ -902,6 +902,19 @@ export class CampfireApiClient {
     });
   }
 
+  setRoomPosture(channelId, posture) {
+    const normalized = String(posture ?? "").trim().toLowerCase();
+    if (normalized !== "open" && normalized !== "listening" && normalized !== "heads_down") {
+      throw new ApiError("Invalid posture (must be one of: open, listening, heads_down).", {
+        code: "invalid_posture",
+      });
+    }
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/posture`, {
+      method: "PUT",
+      body: { posture: normalized },
+    });
+  }
+
   // --- Phase 10 Wave 2: "Campfire Lit" Gathering Rituals & Zero-Metadata WebPush ---
   getHearthStatus() {
     return this.request("/api/v1/hearth/status");
