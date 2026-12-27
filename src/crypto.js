@@ -198,17 +198,70 @@ export async function aesGcmDecrypt(keyOrBytes, iv, ciphertext, aad = null) {
   return new Uint8Array(ptBuf);
 }
 
+export function zeroBytes(buf) {
+  if (buf instanceof Uint8Array) {
+    buf.fill(0);
+    return;
+  }
+  if (ArrayBuffer.isView(buf)) {
+    new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).fill(0);
+  }
+}
+
+function concatBytes(...parts) {
+  let total = 0;
+  for (const part of parts) {
+    total += part.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+
+const SHA384_HASH_BYTES = 48;
+
 export async function hkdfSha384(ikm, salt, info, lengthBytes = 32) {
+  if (!Number.isInteger(lengthBytes) || lengthBytes < 0) {
+    throw new RangeError("HKDF-SHA384 lengthBytes must be a non-negative integer.");
+  }
+  const blocks = Math.ceil(lengthBytes / SHA384_HASH_BYTES);
+  if (blocks > 255) {
+    throw new RangeError("HKDF-SHA384 output length exceeds RFC 5869 maximum.");
+  }
+  if (lengthBytes === 0) {
+    return new Uint8Array(0);
+  }
+
   const ikmBytes = typeof ikm === "string" ? utf8Encode(ikm) : ikm;
-  const saltBytes = typeof salt === "string" ? utf8Encode(salt) : salt;
+  const rawSalt = typeof salt === "string" ? utf8Encode(salt) : salt;
   const infoBytes = typeof info === "string" ? utf8Encode(info) : info;
-  const baseKey = await getSubtle().importKey("raw", ikmBytes, "HKDF", false, ["deriveBits"]);
-  const bits = await getSubtle().deriveBits(
-    { name: "HKDF", hash: "SHA-384", salt: saltBytes, info: infoBytes },
-    baseKey,
-    lengthBytes * 8,
-  );
-  return new Uint8Array(bits);
+  // RFC 5869 Section 2.2: empty/absent salt defaults to HashLen (48) zero bytes.
+  const effectiveSalt = !rawSalt || rawSalt.byteLength === 0 ? new Uint8Array(SHA384_HASH_BYTES) : rawSalt;
+
+  // Implemented directly via HMAC-SHA384 (Extract + Expand) so info > 1024 B
+  // (e.g. 2336 B hybrid KEM combiner info) works identically in Node 24 & browsers.
+  const prk = await hmacSha384(effectiveSalt, ikmBytes);
+  const okm = new Uint8Array(blocks * SHA384_HASH_BYTES);
+  let prev = new Uint8Array(0);
+  try {
+    for (let i = 1; i <= blocks; i += 1) {
+      const stepInput = concatBytes(prev, infoBytes, Uint8Array.of(i));
+      const next = await hmacSha384(prk, stepInput);
+      zeroBytes(stepInput);
+      zeroBytes(prev);
+      okm.set(next, (i - 1) * SHA384_HASH_BYTES);
+      prev = next;
+    }
+    return okm.slice(0, lengthBytes);
+  } finally {
+    zeroBytes(prk);
+    zeroBytes(prev);
+    zeroBytes(okm);
+  }
 }
 
 export async function hmacSha384(keyBytes, message) {
@@ -305,8 +358,12 @@ export async function pqKemEncapsulate(recipientPub) {
   return requirePqProvider().kemEncapsulate(recipientPub);
 }
 
-export async function pqKemDecapsulate(ciphertext, secretKey) {
-  return requirePqProvider().kemDecapsulate(ciphertext, secretKey);
+export async function pqKemDecapsulate(ciphertext, secretKey, recipientPub = null) {
+  const provider = requirePqProvider();
+  if (recipientPub !== null && recipientPub !== undefined) {
+    return provider.kemDecapsulate(ciphertext, secretKey, recipientPub);
+  }
+  return provider.kemDecapsulate(ciphertext, secretKey);
 }
 
 export async function pqSigKeypair() {
@@ -319,6 +376,16 @@ export async function pqSigSign(message, secretKey) {
 
 export async function pqSigVerify(message, signature, publicKey) {
   return requirePqProvider().sigVerify(message, signature, publicKey);
+}
+
+export async function pqArgon2id(passwordBytes, saltBytes, params = {}) {
+  const provider = requirePqProvider();
+  if (typeof provider.argon2id !== "function") {
+    throw new PqProviderUnavailableError(
+      "Active post-quantum provider does not implement Argon2id KDF.",
+    );
+  }
+  return provider.argon2id(passwordBytes, saltBytes, params);
 }
 
 export async function computeSafetyFingerprint(localPubBytes, remotePubBytes) {

@@ -6,6 +6,8 @@
  * - First frame sent after open is strictly: {"type":"auth","token":"<jwt>"}.
  */
 
+import { isLoopbackHost } from "./api.js";
+
 export const PHASE6_WS_EVENTS = Object.freeze([
   "dm_members_updated",
   "dm_removed",
@@ -70,8 +72,13 @@ export function buildWsUrl(locationLike = globalThis.location, path = "/api/v1/w
 
 export function buildPeerWsUrl(peerBaseUrl, path = "/api/v1/ws") {
   const parsed = new URL(String(peerBaseUrl || ""));
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error("Peer WebSocket URL must use http: or https: base URL.");
+  if (
+    parsed.protocol !== "https:" &&
+    !(parsed.protocol === "http:" && isLoopbackHost(parsed.hostname))
+  ) {
+    throw new Error(
+      "Peer WebSocket URL must use https: (http: is only allowed for loopback hosts: 127.0.0.1, ::1, localhost).",
+    );
   }
   const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
   const url = new URL(path, `${proto}//${parsed.host}`);
@@ -87,6 +94,7 @@ export class CampfireWsClient {
     onEvent = () => {},
     onStatus = () => {},
     onClose = () => {},
+    onUnauthorized = null,
     WebSocketImpl = null,
     heartbeatMs = 25000,
     maxReconnectDelayMs = 15000,
@@ -96,6 +104,7 @@ export class CampfireWsClient {
     this._onEvent = onEvent;
     this._onStatus = onStatus;
     this._onClose = onClose;
+    this._onUnauthorized = typeof onUnauthorized === "function" ? onUnauthorized : null;
     this._WebSocket = WebSocketImpl ?? globalThis.WebSocket;
     this._heartbeatMs = heartbeatMs;
     this._maxReconnectDelayMs = maxReconnectDelayMs;
@@ -105,14 +114,20 @@ export class CampfireWsClient {
     this._attempt = 0;
     this._manualClose = false;
     this._authenticated = false;
+    this._refreshAttempted = false;
+    this._pendingToken = null;
+    this._connEpoch = 0;
   }
 
   connect() {
+    this._connEpoch += 1;
+    const epoch = this._connEpoch;
     if (!this._WebSocket) {
       this._onStatus("unavailable");
       return;
     }
-    const token = typeof this._getToken === "function" ? this._getToken() : null;
+    const token =
+      this._pendingToken ?? (typeof this._getToken === "function" ? this._getToken() : null);
     if (!token) {
       this._onStatus("signed_out");
       return;
@@ -129,12 +144,17 @@ export class CampfireWsClient {
     this._ws = ws;
 
     ws.addEventListener("open", () => {
+      if (epoch !== this._connEpoch) return;
       this._attempt = 0;
+      const authToken =
+        this._pendingToken ?? (typeof this._getToken === "function" ? this._getToken() : null);
+      this._pendingToken = null;
       // Strict first-frame authentication.
-      ws.send(JSON.stringify({ type: "auth", token: this._getToken() }));
+      ws.send(JSON.stringify({ type: "auth", token: authToken }));
     });
 
     ws.addEventListener("message", (event) => {
+      if (epoch !== this._connEpoch) return;
       let frame;
       try {
         frame = JSON.parse(String(event.data));
@@ -144,6 +164,7 @@ export class CampfireWsClient {
       if (!frame || typeof frame !== "object") return;
       if (frame.type === "auth_ok") {
         this._authenticated = true;
+        this._refreshAttempted = false;
         this._onStatus("connected");
         this._startHeartbeat();
       }
@@ -153,6 +174,7 @@ export class CampfireWsClient {
     });
 
     ws.addEventListener("close", (event) => {
+      if (epoch !== this._connEpoch) return;
       this._authenticated = false;
       this._clearTimers();
       this._ws = null;
@@ -161,6 +183,26 @@ export class CampfireWsClient {
         return;
       }
       if (event?.code === 4401) {
+        if (typeof this._onUnauthorized === "function" && !this._refreshAttempted) {
+          this._refreshAttempted = true;
+          Promise.resolve(this._onUnauthorized())
+            .then((nextToken) => {
+              if (this._manualClose || epoch !== this._connEpoch) return;
+              if (typeof nextToken === "string" && nextToken) {
+                this._pendingToken = nextToken;
+                this.connect();
+              } else {
+                this._onStatus("unauthorized");
+                this._onClose(event);
+              }
+            })
+            .catch(() => {
+              if (this._manualClose || epoch !== this._connEpoch) return;
+              this._onStatus("unauthorized");
+              this._onClose(event);
+            });
+          return;
+        }
         this._onStatus("unauthorized");
         this._onClose(event);
         return;
@@ -175,6 +217,7 @@ export class CampfireWsClient {
     });
 
     ws.addEventListener("error", () => {
+      if (epoch !== this._connEpoch) return;
       this._onStatus("error");
     });
   }
@@ -214,14 +257,20 @@ export class CampfireWsClient {
   }
 
   reauth(newToken) {
+    if (!this._authenticated) return false;
     if (this._ws && this._ws.readyState === 1) {
       this._ws.send(JSON.stringify({ type: "reauth", token: newToken }));
+      return true;
     }
+    return false;
   }
 
   disconnect() {
+    this._connEpoch += 1;
     this._manualClose = true;
     this._authenticated = false;
+    this._refreshAttempted = false;
+    this._pendingToken = null;
     this._clearTimers();
     if (this._ws) {
       try {

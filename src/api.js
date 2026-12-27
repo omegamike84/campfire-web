@@ -53,22 +53,47 @@ export function constantTimeEqual(a, b) {
 }
 
 export class ApiError extends Error {
-  constructor(message, { status = 0, code = "api_error", detail = null } = {}) {
+  constructor(message, { status = 0, code = "api_error", detail = null, mfaRequired = false } = {}) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.detail = detail;
+    this.mfaRequired = Boolean(mfaRequired);
   }
 }
 
 export class CampfireApiClient {
-  constructor({ baseUrl = "", fetchImpl = null, credentials = "same-origin" } = {}) {
+  constructor({
+    baseUrl = "",
+    fetchImpl = null,
+    credentials = "same-origin",
+    onTokensRefreshed = null,
+  } = {}) {
     this._baseUrl = baseUrl ? baseUrl.replace(/\/+$/, "") : "";
     this._fetch = fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
     this._credentials = credentials;
     this._accessToken = null;
     this._refreshToken = null;
+    this._refreshInFlight = null;
+    this._tokenEpoch = 0;
+    this.onTokensRefreshed = typeof onTokensRefreshed === "function" ? onTokensRefreshed : null;
+  }
+
+  get accessToken() {
+    return this._accessToken;
+  }
+
+  set accessToken(value) {
+    this._accessToken = value ?? null;
+  }
+
+  get refreshToken() {
+    return this._refreshToken;
+  }
+
+  set refreshToken(value) {
+    this._refreshToken = value ?? null;
   }
 
   getBaseUrl() {
@@ -103,8 +128,63 @@ export class CampfireApiClient {
   }
 
   clearTokens() {
+    this._tokenEpoch += 1;
     this._accessToken = null;
     this._refreshToken = null;
+    this._refreshInFlight = null;
+  }
+
+  _shouldSkipAutoRefresh(path) {
+    const cleanPath = String(path || "").split("?")[0];
+    return (
+      cleanPath.startsWith("/api/v1/auth/login") ||
+      cleanPath === "/api/v1/auth/register" ||
+      cleanPath === "/api/v1/auth/refresh"
+    );
+  }
+
+  async refreshAccessToken() {
+    if (this._refreshInFlight) return this._refreshInFlight;
+    const rt = this._refreshToken;
+    if (!rt) {
+      throw new ApiError("No refresh token available.", {
+        status: 401,
+        code: "no_refresh_token",
+      });
+    }
+    const epoch = this._tokenEpoch;
+    const promise = (async () => {
+      const data = await this.request("/api/v1/auth/refresh", {
+        method: "POST",
+        body: { refresh_token: rt },
+        auth: false,
+        _retry: true,
+      });
+      if (epoch !== this._tokenEpoch) {
+        return null;
+      }
+      const nextAccess = data?.access_token ?? null;
+      const nextRefresh = data?.refresh_token ?? rt;
+      if (!nextAccess) {
+        throw new ApiError("Token refresh did not return an access token.", {
+          status: 401,
+          code: "refresh_failed",
+        });
+      }
+      this.setTokens({ accessToken: nextAccess, refreshToken: nextRefresh });
+      if (typeof this.onTokensRefreshed === "function") {
+        this.onTokensRefreshed({ accessToken: nextAccess, refreshToken: nextRefresh });
+      }
+      return data;
+    })();
+    this._refreshInFlight = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this._refreshInFlight === promise) {
+        this._refreshInFlight = null;
+      }
+    }
   }
 
   _url(path, baseUrlOverride = null) {
@@ -132,6 +212,7 @@ export class CampfireApiClient {
       baseUrl = null,
       credentials = null,
       accessToken = undefined,
+      _retry = false,
     } = {},
   ) {
     const hasOverride = baseUrl !== null && baseUrl !== undefined && String(baseUrl).trim() !== "";
@@ -166,22 +247,66 @@ export class CampfireApiClient {
     if (res.status === 204) return null;
 
     if (!res.ok) {
+      let errJson = null;
       let detail = null;
       let code = "api_error";
       let msg = `Request failed (${res.status})`;
+      let mfaRequired = false;
       try {
-        const errJson = await res.json();
-        detail = errJson.detail ?? errJson;
-        if (typeof detail === "string") {
-          msg = detail;
-          if (ERROR_SLUG_RE.test(detail)) {
-            code = detail;
+        errJson = await res.json();
+        if (errJson && typeof errJson === "object") {
+          mfaRequired = Boolean(errJson.mfa_required);
+          detail = errJson.mfa_required ? errJson : (errJson.detail ?? errJson);
+          const rawMsg = errJson.detail;
+          if (typeof rawMsg === "string") {
+            msg = rawMsg;
+            if (ERROR_SLUG_RE.test(rawMsg)) {
+              code = rawMsg;
+            }
           }
         }
       } catch {
         // Ignore non-JSON error body.
       }
-      throw new ApiError(msg, { status: res.status, code, detail });
+      const canAutoRefresh =
+        res.status === 401 &&
+        !_retry &&
+        auth &&
+        accessToken === undefined &&
+        !isPeerOverride &&
+        Boolean(this._refreshToken) &&
+        !mfaRequired &&
+        !this._shouldSkipAutoRefresh(path);
+      if (canAutoRefresh) {
+        const epoch = this._tokenEpoch;
+        let refreshData;
+        try {
+          refreshData = await this.refreshAccessToken();
+        } catch (refreshErr) {
+          throw new ApiError(msg, {
+            status: res.status,
+            code,
+            detail: detail ?? refreshErr?.detail ?? null,
+            mfaRequired,
+          });
+        }
+        if (!refreshData || epoch !== this._tokenEpoch) {
+          throw new ApiError(msg, { status: res.status, code, detail, mfaRequired });
+        }
+        return this.request(path, {
+          method,
+          body,
+          headers,
+          auth,
+          rawBody,
+          responseType,
+          baseUrl,
+          credentials,
+          accessToken: undefined,
+          _retry: true,
+        });
+      }
+      throw new ApiError(msg, { status: res.status, code, detail, mfaRequired });
     }
 
     if (responseType === "blob") return res.blob();
@@ -344,6 +469,10 @@ export class CampfireApiClient {
   }
 
   // --- Keys / Devices ---
+  registerDevice(payload) {
+    return this.request("/api/v1/keys/devices", { method: "POST", body: payload });
+  }
+
   listMyDevices() {
     return this.request("/api/v1/keys/devices/me");
   }
@@ -352,9 +481,79 @@ export class CampfireApiClient {
     return this.request(`/api/v1/users/${encodeURIComponent(userId)}/keys`);
   }
 
+  listChannelKeys(channelId, { paginated = true, limit = 200, afterDeviceId = null } = {}) {
+    const params = new URLSearchParams();
+    if (paginated) params.set("paginated", "true");
+    if (limit !== null && limit !== undefined) {
+      params.set("limit", String(Math.min(200, Math.max(1, Number(limit) || 200))));
+    }
+    if (afterDeviceId) params.set("after_device_id", String(afterDeviceId));
+    const qs = params.toString();
+    const base = `/api/v1/channels/${encodeURIComponent(channelId)}/keys`;
+    return this.request(qs ? `${base}?${qs}` : base);
+  }
+
+  async listAllChannelKeys(channelId, { limit = 200, maxPages = 50 } = {}) {
+    const allItems = [];
+    let afterDeviceId = null;
+    for (let page = 0; page < maxPages; page += 1) {
+      const res = await this.listChannelKeys(channelId, {
+        paginated: true,
+        limit,
+        afterDeviceId,
+      });
+      if (Array.isArray(res)) {
+        allItems.push(...res);
+        return allItems;
+      }
+      const items = Array.isArray(res?.items) ? res.items : [];
+      allItems.push(...items);
+      if (res?.has_more !== true || !res?.next_cursor || items.length === 0) {
+        if (res?.has_more === true && page === maxPages - 1) {
+          throw new Error(
+            `Channel key listing exceeded maxPages (${maxPages}) with has_more=true; refusing to truncate devices.`,
+          );
+        }
+        return allItems;
+      }
+      if (page === maxPages - 1) {
+        throw new Error(
+          `Channel key listing exceeded maxPages (${maxPages}) with has_more=true; refusing to truncate devices.`,
+        );
+      }
+      afterDeviceId = res.next_cursor;
+    }
+    return allItems;
+  }
+
+  listChannelEpochs(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/epochs`);
+  }
+
+  createChannelEpoch(channelId, payload) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/epochs`, {
+      method: "POST",
+      body: payload,
+    });
+  }
+
+  uploadEnvelopes(channelId, payload) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/envelopes`, {
+      method: "POST",
+      body: payload,
+    });
+  }
+
   // --- Users & Avatars ---
-  listUsers() {
-    return this.request("/api/v1/users");
+  listUsers({ paginated = true, limit = 200, afterId = null } = {}) {
+    const params = new URLSearchParams();
+    if (paginated) params.set("paginated", "true");
+    if (limit !== null && limit !== undefined) {
+      params.set("limit", String(Math.min(200, Math.max(1, Number(limit) || 200))));
+    }
+    if (afterId) params.set("after_id", String(afterId));
+    const qs = params.toString();
+    return this.request(qs ? `/api/v1/users?${qs}` : "/api/v1/users");
   }
 
   uploadMyAvatar(imageBase64) {
@@ -492,8 +691,15 @@ export class CampfireApiClient {
     };
   }
 
-  getMyEnvelopes(channelId) {
-    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/envelopes/me`);
+  getMyEnvelopes(channelId, { deviceId = null, epoch = null, sinceEpoch = null, limit = null } = {}) {
+    const params = new URLSearchParams();
+    if (deviceId) params.set("device_id", String(deviceId));
+    if (epoch !== null && epoch !== undefined) params.set("epoch", String(epoch));
+    if (sinceEpoch !== null && sinceEpoch !== undefined) params.set("since_epoch", String(sinceEpoch));
+    if (limit !== null && limit !== undefined) params.set("limit", String(limit));
+    const qs = params.toString();
+    const base = `/api/v1/channels/${encodeURIComponent(channelId)}/envelopes/me`;
+    return this.request(qs ? `${base}?${qs}` : base);
   }
 
   listReadStates() {
@@ -519,6 +725,13 @@ export class CampfireApiClient {
       method: "POST",
       body: envelope,
     });
+  }
+
+  editMessage(channelId, messageId, payload) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
+      { method: "PATCH", body: payload },
+    );
   }
 
   deleteMessage(channelId, messageId) {

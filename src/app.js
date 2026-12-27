@@ -25,10 +25,30 @@ import {
   generateAesKeyBytes,
   getPqStatus,
   isPqAvailable,
+  pqKemKeypair,
+  pqSigKeypair,
   PQC_SUITE_VERSION,
   pqSigVerify,
+  registerPqProvider,
+  sha384Hex,
+  toBase64,
+  zeroBytes,
 } from "./crypto.js";
+import {
+  decryptAndVerifyMessage,
+  derivePasswordKeys,
+  encryptChannelMessage,
+  encryptDeviceLabel,
+  encryptMessageEdit,
+  signDeviceSelfSig,
+  unwrapCekEnvelope,
+  unwrapVault,
+  VAULT_AAD_PASSWORD,
+  verifyDeviceSelfSig,
+  wrapCekEnvelope,
+} from "./e2ee_protocol.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
+import { createWorkerPqProvider } from "./pq_wasm_loader.js";
 import { clearMarkdownCache, renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
 import {
   applyThemeToDocument,
@@ -89,6 +109,10 @@ const MAX_GROUP_DM_PICK = 15;
 const MAX_AI_MEMORY_EVENTS = 20;
 const MAX_AI_MEMORY_JSON_CHARS = 16384;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+const HYBRID_KEM_PUB_LEN = 1216;
+const HYBRID_KEM_PRIV_LEN = 2432;
+const HYBRID_SIG_PRIV_LEN = 4064;
+const HYDRATE_COOLDOWN_MS = 5000;
 
 export const FEDERATION_ERROR_MESSAGES = Object.freeze({
   friend_acceptance_required:
@@ -476,6 +500,43 @@ function safeSigJson(value) {
   }
 }
 
+function createEmptyE2eeState() {
+  return {
+    deviceId: null,
+    vaultDeviceId: null,
+    ikSigPub: null,
+    ikSigPriv: null,
+    dkKemPub: null,
+    dkKemPriv: null,
+    vaultDkKemPriv: null,
+    vaultKey: null,
+    cekKeyring: new Map(),
+    peerKeysByDeviceId: new Map(),
+    peerKeysByUserId: new Map(),
+    tofuFingerprints: new Map(),
+  };
+}
+
+function generateClientUuid() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function formatMessageTime(isoOrDate) {
+  if (!isoOrDate) return "";
+  const s = String(isoOrDate);
+  if (s.length >= 16 && s[10] === "T") return s.slice(11, 16);
+  if (/^\d{2}:\d{2}$/.test(s)) return s;
+  return "";
+}
+
 function makeAvatarNode(name, avatarDataUrl = null, sizeClass = "") {
   const cls = sizeClass ? `avatar ${sizeClass}` : "avatar";
   if (avatarDataUrl) {
@@ -493,6 +554,14 @@ export class CampfireApp {
     applyThemeToDocument(this.themeState.preset, this.themeState);
 
     this.api = new CampfireApiClient();
+    this.api.onTokensRefreshed = ({ accessToken }) => {
+      if (accessToken) {
+        this.state.accessToken = accessToken;
+        if (this.ws && typeof this.ws.reauth === "function") {
+          this.ws.reauth(accessToken);
+        }
+      }
+    };
     this.ws = new CampfireWsClient({
       getToken: () => this.api.getAccessToken(),
       onEvent: (frame) => this.handleWsEvent(frame),
@@ -505,8 +574,26 @@ export class CampfireApp {
           this.handleGuestEvicted(event?.reason || "forbidden");
         }
       },
+      onUnauthorized: async () => {
+        if (!this.api.getRefreshToken?.()) return null;
+        try {
+          const refreshed = await this.api.refreshAccessToken();
+          return refreshed?.access_token ?? this.api.getAccessToken?.() ?? null;
+        } catch {
+          return null;
+        }
+      },
     });
     this._homeSession = null;
+    this._e2ee = createEmptyE2eeState();
+    this._homeE2ee = null;
+    this._pqWorkerProvider = null;
+    this._pqInitPromise = null;
+    this._sessionEpoch = 0;
+    this._channelRefreshSeq = new Map();
+    this._hydrateInflight = new Map();
+    this._hydrateLastTs = new Map();
+    this._destroyed = false;
     this.livekit = new LiveKitAdapter({
       onState: (lkState) => {
         this.state.call = lkState;
@@ -519,6 +606,9 @@ export class CampfireApp {
     this.state = {
       view: "auth", // "auth" | "workspace"
       authMode: "login", // "login" | "register"
+      authUsername: "",
+      mfaRequired: false,
+      accessToken: null,
       notice: null, // { kind: "warning"|"danger"|"success", text }
       wsStatus: "closed",
       user: null,
@@ -595,7 +685,10 @@ export class CampfireApp {
       modalHost,
       mountedView: null,
       authView: null,
+      authRefs: null,
       authMode: null,
+      authPqAvailable: isPqAvailable(),
+      authMfaRequired: false,
       workspace: null,
       modalName: null,
       campsiteRefs: null,
@@ -604,12 +697,150 @@ export class CampfireApp {
     };
 
     this.registerServiceWorker();
+    if (
+      !isPqAvailable() &&
+      typeof globalThis.Worker === "function" &&
+      typeof globalThis.WebAssembly === "object"
+    ) {
+      this._pqInitPromise = this.initBrowserPqWorker();
+    }
     this.render(RENDER_REGIONS.ALL);
   }
 
+  async initBrowserPqWorker(options = {}) {
+    if (this._destroyed) return false;
+    if (isPqAvailable()) return true;
+    try {
+      const provider = await createWorkerPqProvider(options);
+      if (this._destroyed) {
+        if (provider && typeof provider.terminate === "function") {
+          try {
+            provider.terminate();
+          } catch {
+            // Ignore worker termination errors.
+          }
+        }
+        return false;
+      }
+      this._pqWorkerProvider = provider;
+      registerPqProvider(provider);
+      const mask =
+        this.state.view === "auth"
+          ? RENDER_REGIONS.BANNERS | RENDER_REGIONS.ALL
+          : RENDER_REGIONS.BANNERS;
+      this.render(mask);
+      if (this.state.modal === "campsite" && !this.state.demoMode) {
+        void this.refreshCampsiteDirectory();
+      }
+      return true;
+    } catch (err) {
+      if (!this._destroyed) {
+        this.setNotice(
+          "danger",
+          err?.message
+            ? `Failed to initialize PQ crypto worker: ${err.message}`
+            : "Failed to initialize post-quantum crypto worker (fail-closed).",
+        );
+      }
+      return false;
+    }
+  }
+
+  _zeroE2eeState(target = this._e2ee) {
+    if (!target) return;
+    zeroBytes(target.ikSigPriv);
+    zeroBytes(target.dkKemPriv);
+    zeroBytes(target.vaultDkKemPriv);
+    zeroBytes(target.vaultKey);
+    if (target.cekKeyring instanceof Map) {
+      for (const epochMap of target.cekKeyring.values()) {
+        if (epochMap instanceof Map) {
+          for (const cek of epochMap.values()) {
+            zeroBytes(cek);
+          }
+          epochMap.clear();
+        }
+      }
+      target.cekKeyring.clear();
+    }
+    target.peerKeysByDeviceId?.clear?.();
+    target.peerKeysByUserId?.clear?.();
+    target.tofuFingerprints?.clear?.();
+    target.deviceId = null;
+    target.vaultDeviceId = null;
+    target.ikSigPub = null;
+    target.ikSigPriv = null;
+    target.dkKemPub = null;
+    target.dkKemPriv = null;
+    target.vaultDkKemPriv = null;
+    target.vaultKey = null;
+  }
+
+  _bumpSessionEpoch() {
+    this._sessionEpoch += 1;
+    this._channelRefreshSeq.clear();
+    this._hydrateInflight.clear();
+    this._hydrateLastTs.clear();
+    return this._sessionEpoch;
+  }
+
+  _setCek(channelId, epoch, cek32) {
+    const chId = String(channelId || "");
+    const ep = Number(epoch);
+    if (!chId || !Number.isInteger(ep) || ep < 1) return;
+    if (!(cek32 instanceof Uint8Array) || cek32.byteLength !== 32) {
+      throw new Error("CEK must be 32 bytes");
+    }
+    let epochMap = this._e2ee.cekKeyring.get(chId);
+    if (!epochMap) {
+      epochMap = new Map();
+      this._e2ee.cekKeyring.set(chId, epochMap);
+    }
+    const existing = epochMap.get(ep);
+    if (existing) zeroBytes(existing);
+    epochMap.set(ep, new Uint8Array(cek32));
+  }
+
+  _getCek(channelId, epoch) {
+    const chId = String(channelId || "");
+    const ep = Number(epoch);
+    if (!chId || !Number.isInteger(ep) || ep < 1) return null;
+    return this._e2ee.cekKeyring.get(chId)?.get(ep) ?? null;
+  }
+
+  _getLatestCek(channelId) {
+    const chId = String(channelId || "");
+    const epochMap = this._e2ee.cekKeyring.get(chId);
+    if (!epochMap || epochMap.size === 0) return null;
+    let bestEpoch = -1;
+    let bestCek = null;
+    for (const [ep, cek] of epochMap.entries()) {
+      if (ep > bestEpoch) {
+        bestEpoch = ep;
+        bestCek = cek;
+      }
+    }
+    return bestCek ? { epoch: bestEpoch, cek: bestCek } : null;
+  }
+
   destroy() {
+    this._destroyed = true;
+    this._bumpSessionEpoch();
     this._stopToyTimerTick();
     clearMarkdownCache();
+    this._zeroE2eeState(this._e2ee);
+    if (this._homeE2ee) {
+      this._zeroE2eeState(this._homeE2ee);
+      this._homeE2ee = null;
+    }
+    if (this._pqWorkerProvider && typeof this._pqWorkerProvider.terminate === "function") {
+      try {
+        this._pqWorkerProvider.terminate();
+      } catch {
+        // Ignore worker termination errors.
+      }
+      this._pqWorkerProvider = null;
+    }
     if (this._shell?.virtualList) {
       this._shell.virtualList.destroy();
       this._shell.virtualList = null;
@@ -914,6 +1145,42 @@ export class CampfireApp {
             ? RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MESSAGES
             : RENDER_REGIONS.SIDEBAR,
         );
+      }
+    } else if (frame.type === "message_created") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      if (chId && !this.state.demoMode) {
+        void this._handleIncomingWsMessageCreated(chId, payload);
+      }
+    } else if (frame.type === "message_updated") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      if (chId && !this.state.demoMode) {
+        void this._handleIncomingWsMessageUpdated(chId, payload);
+      }
+    } else if (frame.type === "message_deleted") {
+      const chId = payload.channel_id ? String(payload.channel_id) : "";
+      const msgId = payload.id || payload.message_id ? String(payload.id || payload.message_id) : "";
+      if (chId && msgId) {
+        const list = this.state.messagesByChannel[chId] ?? [];
+        const idx = list.findIndex((m) => m && String(m.id) === msgId);
+        if (idx >= 0) {
+          const next = list.map((m, i) =>
+            i === idx
+              ? {
+                  ...m,
+                  deleted: true,
+                  deleted_at: payload.deleted_at || new Date().toISOString(),
+                  text: "[Message deleted]",
+                  embed: null,
+                  poll: null,
+                  toyEvent: null,
+                }
+              : m,
+          );
+          this.state.messagesByChannel = { ...this.state.messagesByChannel, [chId]: next };
+          if (chId === this.state.activeChannelId) {
+            this.render(RENDER_REGIONS.MESSAGES);
+          }
+        }
       }
     } else if (frame.type === "server_settings_updated") {
       if (typeof payload.ai_agents_enabled === "boolean") {
@@ -1322,6 +1589,12 @@ export class CampfireApp {
     if (dm) dm.unread = 0;
     if (this.state.guestMode && ch) {
       await this.enterGuestChannel(channelId);
+    } else if (
+      !this.state.demoMode &&
+      !this.state.guestMode &&
+      (this.state.accessToken || this.api.getAccessToken?.())
+    ) {
+      void this._refreshChannelEnvelopesAndMessages(channelId);
     }
     this._syncToyTimerTick();
     this.render(
@@ -1334,25 +1607,600 @@ export class CampfireApp {
     );
   }
 
-  async _refreshChannelEnvelopesAndMessages(channelId) {
-    if (!channelId || !this.api || typeof this.api.getMyEnvelopes !== "function") return;
+  _resolveAuthorInfo(rawMessage) {
+    const authorId = rawMessage?.author_id ? String(rawMessage.author_id) : "";
+    const senderDeviceId = rawMessage?.sender_device_id ? String(rawMessage.sender_device_id) : "";
+    const userObj = authorId ? this.state.usersById?.[authorId] : null;
+    const keyEntry = senderDeviceId ? this._e2ee.peerKeysByDeviceId.get(senderDeviceId) : null;
+    const fallbackName = rawMessage?.author_username || rawMessage?.author || "member";
+    return {
+      authorId,
+      author: sanitizeRemoteDisplay(
+        userObj?.username || userObj?.display_name || keyEntry?.username || fallbackName,
+        64,
+      ),
+      isBot: Boolean(userObj?.is_bot ?? keyEntry?.isBot ?? rawMessage?.is_bot),
+      home_domain: sanitizePeerDomain(
+        userObj?.home_domain || keyEntry?.homeDomain || rawMessage?.home_domain || rawMessage?.author_home_domain,
+      ),
+      is_remote: Boolean(userObj?.is_remote ?? rawMessage?.is_remote),
+      is_guest: Boolean(keyEntry?.isGuest ?? rawMessage?.is_guest),
+    };
+  }
+
+  async _hydrateChannelKeysAndCek(channelId, { force = false } = {}) {
+    if (!channelId || !this.api || typeof this.api.listAllChannelKeys !== "function") return;
+    if (!this._e2ee.deviceId || !this._e2ee.dkKemPriv) return;
+    const chId = String(channelId);
+    const existingInflight = this._hydrateInflight.get(chId);
+    if (existingInflight) return existingInflight;
+    const lastTs = this._hydrateLastTs.get(chId) ?? 0;
+    if (!force && lastTs > 0 && Date.now() - lastTs < HYDRATE_COOLDOWN_MS) {
+      return;
+    }
+
+    const sessionEpoch = this._sessionEpoch;
+    const promise = (async () => {
+      const rawKeys = await this.api.listAllChannelKeys(chId);
+      if (sessionEpoch !== this._sessionEpoch) return;
+      const nextByDevice = new Map();
+      const nextByUser = new Map();
+      let tofuMismatchDetected = false;
+
+      for (const item of Array.isArray(rawKeys) ? rawKeys : []) {
+        if (!item || !item.device_id || !item.ik_sig_pub || !item.dk_kem_pub || !item.device_self_sig) {
+          continue;
+        }
+        const devId = String(item.device_id);
+        const userId = String(item.user_id || "");
+        let ikSigPub;
+        let dkKemPub;
+        let selfSig;
+        try {
+          ikSigPub = fromBase64(item.ik_sig_pub);
+          dkKemPub = fromBase64(item.dk_kem_pub);
+          selfSig = fromBase64(item.device_self_sig);
+        } catch {
+          continue;
+        }
+        const sigOk = await verifyDeviceSelfSig(devId, ikSigPub, dkKemPub, selfSig);
+        if (sessionEpoch !== this._sessionEpoch) return;
+        if (!sigOk) continue;
+
+        const fp = await sha384Hex(ikSigPub);
+        if (sessionEpoch !== this._sessionEpoch) return;
+        const pinned = this._e2ee.tofuFingerprints.get(devId);
+        if (pinned && pinned !== fp) {
+          tofuMismatchDetected = true;
+          continue;
+        }
+        if (!pinned) {
+          this._e2ee.tofuFingerprints.set(devId, fp);
+        }
+
+        const entry = {
+          userId,
+          username: sanitizeRemoteDisplay(item.username || "member", 64),
+          deviceId: devId,
+          ikSigPub,
+          dkKemPub,
+          homeDomain: sanitizePeerDomain(item.home_domain || ""),
+          isBot: Boolean(item.is_bot),
+          isGuest: Boolean(item.is_guest),
+          fingerprint: fp,
+        };
+        nextByDevice.set(devId, entry);
+        if (userId) {
+          const list = nextByUser.get(userId) ?? [];
+          list.push(entry);
+          nextByUser.set(userId, list);
+        }
+      }
+
+      // Ensure our own active device stays resolvable locally even before server list refresh.
+      if (this._e2ee.deviceId && this._e2ee.ikSigPub && this._e2ee.dkKemPub && !nextByDevice.has(this._e2ee.deviceId)) {
+        const ownFp = await sha384Hex(this._e2ee.ikSigPub);
+        if (sessionEpoch !== this._sessionEpoch) return;
+        const selfEntry = {
+          userId: String(this.state.user?.id || ""),
+          username: sanitizeRemoteDisplay(this.state.user?.username || "you", 64),
+          deviceId: this._e2ee.deviceId,
+          ikSigPub: this._e2ee.ikSigPub,
+          dkKemPub: this._e2ee.dkKemPub,
+          homeDomain: sanitizePeerDomain(this.state.homeDomain || ""),
+          isBot: false,
+          isGuest: Boolean(this.state.guestMode),
+          fingerprint: ownFp,
+        };
+        nextByDevice.set(this._e2ee.deviceId, selfEntry);
+        if (selfEntry.userId) {
+          const list = nextByUser.get(selfEntry.userId) ?? [];
+          list.push(selfEntry);
+          nextByUser.set(selfEntry.userId, list);
+        }
+      }
+
+      if (sessionEpoch !== this._sessionEpoch) return;
+      this._e2ee.peerKeysByDeviceId = nextByDevice;
+      this._e2ee.peerKeysByUserId = nextByUser;
+      if (tofuMismatchDetected) {
+        this.setNotice(
+          "warning",
+          "Warning: One or more peer device identity keys changed (TOFU fingerprint mismatch) and were rejected.",
+        );
+      }
+
+      if (typeof this.api.getMyEnvelopes !== "function") return;
+      const deviceTargets = [
+        {
+          deviceId: this._e2ee.deviceId,
+          privKey: this._e2ee.dkKemPriv,
+          pubKey: this._e2ee.dkKemPub,
+        },
+      ];
+      if (
+        this._e2ee.vaultDeviceId &&
+        this._e2ee.vaultDeviceId !== this._e2ee.deviceId &&
+        this._e2ee.vaultDkKemPriv
+      ) {
+        deviceTargets.push({
+          deviceId: this._e2ee.vaultDeviceId,
+          privKey: this._e2ee.vaultDkKemPriv,
+          pubKey: null,
+        });
+      }
+
+      for (const target of deviceTargets) {
+        const envs = await this.api
+          .getMyEnvelopes(chId, { deviceId: target.deviceId })
+          .catch(() => []);
+        if (sessionEpoch !== this._sessionEpoch) return;
+        if (!Array.isArray(envs)) continue;
+        for (const env of envs) {
+          if (!env || !env.sender_device_id || !env.epoch) continue;
+          const senderEntry = this._e2ee.peerKeysByDeviceId.get(String(env.sender_device_id));
+          if (!senderEntry?.ikSigPub) continue;
+          let cek = null;
+          try {
+            cek = await unwrapCekEnvelope({
+              envelope: env,
+              channelId: chId,
+              recipientDeviceId: target.deviceId,
+              recipientDkKemPriv: target.privKey,
+              recipientDkKemPub: target.pubKey,
+              senderIkSigPub: senderEntry.ikSigPub,
+            });
+            if (sessionEpoch !== this._sessionEpoch) {
+              zeroBytes(cek);
+              return;
+            }
+            if (cek instanceof Uint8Array && cek.byteLength === 32) {
+              this._setCek(chId, Number(env.epoch), cek);
+            }
+          } catch {
+            // Fail closed on invalid envelope signature, KEM failure, or invalid CEK length.
+          } finally {
+            zeroBytes(cek);
+          }
+        }
+      }
+    })();
+
+    this._hydrateInflight.set(chId, promise);
     try {
-      await this.api.getMyEnvelopes(channelId).catch(() => null);
-      const messagesRes = await this.api.listMessages(channelId).catch(() => null);
+      return await promise;
+    } finally {
+      if (this._hydrateInflight.get(chId) === promise) {
+        this._hydrateInflight.delete(chId);
+      }
+      if (sessionEpoch === this._sessionEpoch) {
+        this._hydrateLastTs.set(chId, Date.now());
+      }
+    }
+  }
+
+  async wrapAndUploadCekForChannel(
+    channelId,
+    epoch,
+    cek,
+    { excludedUserId = null, excludedDeviceId = null } = {},
+  ) {
+    if (!channelId || !this._e2ee.deviceId || !this._e2ee.ikSigPriv) {
+      throw new Error("Active post-quantum device identity is required to wrap CEK envelopes.");
+    }
+    const keys = await this.api.listAllChannelKeys(channelId);
+    const exclUser = excludedUserId ? String(excludedUserId) : null;
+    const exclDevice = excludedDeviceId ? String(excludedDeviceId) : null;
+    const wrapped = [];
+    let tofuMismatchDetected = false;
+
+    for (const item of Array.isArray(keys) ? keys : []) {
+      if (!item?.device_id || !item.ik_sig_pub || !item.dk_kem_pub || !item.device_self_sig) {
+        continue;
+      }
+      if (item.revoked_at || item.is_revoked) continue;
+      const devId = String(item.device_id);
+      const userId = String(item.user_id || "");
+      if (exclUser && userId === exclUser) continue;
+      if (exclDevice && devId === exclDevice) continue;
+      let ikSigPub;
+      let dkKemPub;
+      let selfSig;
+      try {
+        ikSigPub = fromBase64(item.ik_sig_pub);
+        dkKemPub = fromBase64(item.dk_kem_pub);
+        selfSig = fromBase64(item.device_self_sig);
+      } catch {
+        continue;
+      }
+      const ok = await verifyDeviceSelfSig(devId, ikSigPub, dkKemPub, selfSig);
+      if (!ok) continue;
+
+      const fp = await sha384Hex(ikSigPub);
+      const pinned = this._e2ee.tofuFingerprints.get(devId);
+      if (pinned && pinned !== fp) {
+        tofuMismatchDetected = true;
+        continue;
+      }
+      if (!pinned) {
+        this._e2ee.tofuFingerprints.set(devId, fp);
+      }
+
+      const env = await wrapCekEnvelope({
+        channelId,
+        epoch,
+        cek,
+        senderDeviceId: this._e2ee.deviceId,
+        senderIkSigPriv: this._e2ee.ikSigPriv,
+        recipientDeviceId: devId,
+        recipientDkKemPub: dkKemPub,
+      });
+      wrapped.push(env);
+    }
+
+    if (tofuMismatchDetected) {
+      this.setNotice(
+        "warning",
+        "Warning: One or more recipient device identity keys changed (TOFU fingerprint mismatch) and were excluded from CEK wrapping.",
+      );
+    }
+
+    const batchSize = 200;
+    let totalStored = 0;
+    try {
+      for (let i = 0; i < wrapped.length; i += batchSize) {
+        const batch = wrapped.slice(i, i + batchSize);
+        const res = await this.api.uploadEnvelopes(channelId, {
+          epoch,
+          sender_device_id: this._e2ee.deviceId,
+          envelopes: batch,
+        });
+        totalStored += Number(res?.stored_count ?? batch.length);
+      }
+    } catch (err) {
+      if (err?.status === 409) {
+        this.setNotice(
+          "warning",
+          "Channel key epoch conflict (409) — refresh channel keys before retrying CEK envelope upload.",
+        );
+      } else if (err?.status === 429) {
+        this.setNotice(
+          "warning",
+          "Rate limited (429) while uploading CEK envelopes — please wait briefly and retry.",
+        );
+      } else {
+        this.setNotice("danger", err?.message || "Failed to upload CEK envelopes.");
+      }
+      throw err;
+    }
+    return { totalWrapped: wrapped.length, totalStored };
+  }
+
+  async _decryptRawMessage(channelId, rawMessage) {
+    const info = this._resolveAuthorInfo(rawMessage);
+    const baseMsg = {
+      id: rawMessage.id,
+      channel_id: channelId,
+      author_id: info.authorId,
+      sender_device_id: rawMessage.sender_device_id ? String(rawMessage.sender_device_id) : "",
+      epoch: Number(rawMessage.epoch ?? 0),
+      author: info.author,
+      home_domain: info.home_domain,
+      is_remote: info.is_remote,
+      is_guest: info.is_guest,
+      isBot: info.isBot,
+      time: formatMessageTime(rawMessage.created_at),
+      edited_at: rawMessage.edited_at ?? null,
+      deleted_at: rawMessage.deleted_at ?? null,
+      reactions: Array.isArray(rawMessage.reactions) ? rawMessage.reactions : [],
+    };
+    if (rawMessage.deleted_at) {
+      return {
+        ...baseMsg,
+        deleted: true,
+        verified: false,
+        text: "[Message deleted]",
+      };
+    }
+    const cek = this._getCek(channelId, Number(rawMessage.epoch));
+    const senderEntry = baseMsg.sender_device_id
+      ? this._e2ee.peerKeysByDeviceId.get(baseMsg.sender_device_id)
+      : null;
+    if (!cek || !senderEntry?.ikSigPub) {
+      return {
+        ...baseMsg,
+        ok: false,
+        verified: false,
+        decryptError: "missing_key",
+        text: "[Encrypted message — PQ key envelope pending]",
+      };
+    }
+    if (!senderEntry.userId || !info.authorId || senderEntry.userId !== info.authorId) {
+      return {
+        ...baseMsg,
+        ok: false,
+        verified: false,
+        decryptError: "sender_identity_mismatch",
+        text: "[Sender identity mismatch — message rejected]",
+      };
+    }
+
+    let res;
+    try {
+      res = await decryptAndVerifyMessage({
+        rawMessage,
+        channelId,
+        cek,
+        senderIkSigPub: senderEntry.ikSigPub,
+      });
+    } catch {
+      return {
+        ...baseMsg,
+        ok: false,
+        verified: false,
+        decryptError: "decrypt_failed",
+        text: "[Encrypted message — decryption failed]",
+      };
+    }
+
+    if (res?.deleted) {
+      return {
+        ...baseMsg,
+        ok: true,
+        deleted: true,
+        verified: Boolean(res.verified),
+        text: "[Message deleted]",
+      };
+    }
+    if (!res?.ok) {
+      const errCode = res?.error || "decrypt_failed";
+      const isSigFail =
+        errCode.includes("sig") || errCode === "invalid_signature" || errCode === "signature_invalid";
+      return {
+        ...baseMsg,
+        ok: false,
+        verified: false,
+        decryptError: errCode,
+        text: isSigFail
+          ? "[Signature verification failed — message rejected]"
+          : "[Encrypted message — decryption failed]",
+      };
+    }
+
+    const payloadObj = res.payload && typeof res.payload === "object" ? res.payload : {};
+    const kind = res.kind || payloadObj.kind || "text";
+    const msg = {
+      ...baseMsg,
+      ok: true,
+      verified: Boolean(res.verified),
+      kind,
+      text: typeof res.text === "string" ? res.text : (payloadObj.body ?? payloadObj.text ?? ""),
+    };
+    if (res.edited && !msg.edited_at) {
+      msg.edited_at = rawMessage.edited_at || "edited";
+    }
+    if (kind === "toy_event" && payloadObj.toy_event) {
+      msg.toyEvent = payloadObj.toy_event;
+    } else if (kind === "toy_event" && payloadObj.event) {
+      msg.toyEvent = payloadObj.event;
+    }
+    if (payloadObj.embed && typeof payloadObj.embed === "object") {
+      msg.embed = payloadObj.embed;
+    }
+    if (payloadObj.poll && typeof payloadObj.poll === "object") {
+      msg.poll = payloadObj.poll;
+    }
+    return msg;
+  }
+
+  _mergeChannelMessages(existingList, incomingList) {
+    const existing = Array.isArray(existingList) ? existingList : [];
+    const incoming = Array.isArray(incomingList) ? incomingList : [];
+    if (existing.length === 0) return incoming;
+    const byId = new Map();
+    for (const m of existing) {
+      if (m && m.id !== undefined && m.id !== null) {
+        byId.set(String(m.id), m);
+      }
+    }
+    const merged = [];
+    const seen = new Set();
+    for (const inc of incoming) {
+      if (!inc || inc.id === undefined || inc.id === null) continue;
+      const id = String(inc.id);
+      seen.add(id);
+      const prev = byId.get(id);
+      if (!prev) {
+        merged.push(inc);
+        continue;
+      }
+      if (prev.deleted || prev.deleted_at) {
+        merged.push(inc.deleted || inc.deleted_at ? inc : prev);
+        continue;
+      }
+      if (inc.deleted || inc.deleted_at) {
+        merged.push(inc);
+        continue;
+      }
+      const prevEdit = prev.edited_at ? Date.parse(String(prev.edited_at)) : NaN;
+      const incEdit = inc.edited_at ? Date.parse(String(inc.edited_at)) : NaN;
+      if (Number.isFinite(prevEdit) && (!Number.isFinite(incEdit) || prevEdit > incEdit)) {
+        merged.push(prev);
+        continue;
+      }
+      if (prev.edited_at && !inc.edited_at) {
+        merged.push(prev);
+        continue;
+      }
+      if (prev.verified && !inc.verified && inc.decryptError) {
+        merged.push(prev);
+        continue;
+      }
+      merged.push(inc);
+    }
+    for (const prev of existing) {
+      if (!prev || prev.id === undefined || prev.id === null) continue;
+      const id = String(prev.id);
+      if (!seen.has(id)) {
+        merged.push(prev);
+      }
+    }
+    return merged;
+  }
+
+  async _handleIncomingWsMessageCreated(channelId, payload) {
+    if (!payload?.id) return;
+    if (!this._e2ee.ikSigPriv) return;
+    const sessionEpoch = this._sessionEpoch;
+    let decrypted = await this._decryptRawMessage(channelId, payload);
+    if (sessionEpoch !== this._sessionEpoch) return;
+    if (decrypted.decryptError === "missing_key") {
+      await this._hydrateChannelKeysAndCek(channelId, { force: false }).catch(() => {});
+      if (sessionEpoch !== this._sessionEpoch) return;
+      decrypted = await this._decryptRawMessage(channelId, payload);
+      if (sessionEpoch !== this._sessionEpoch) return;
+    }
+    const existing = this.state.messagesByChannel[channelId] ?? [];
+    if (existing.some((m) => m && String(m.id) === String(decrypted.id))) {
+      return;
+    }
+    this.state.messagesByChannel = {
+      ...this.state.messagesByChannel,
+      [channelId]: [...existing, decrypted],
+    };
+    if (channelId === this.state.activeChannelId) {
+      this.render(RENDER_REGIONS.MESSAGES);
+    } else {
+      this.state.channels = this.state.channels.map((c) =>
+        c.id === channelId ? { ...c, unread: (c.unread || 0) + 1 } : c,
+      );
+      this.render(RENDER_REGIONS.SIDEBAR);
+    }
+  }
+
+  async _handleIncomingWsMessageUpdated(channelId, payload) {
+    if (!payload?.id || !this._e2ee.ikSigPriv) return;
+    const sessionEpoch = this._sessionEpoch;
+    const raw = { ...payload, edited_at: payload.edited_at || new Date().toISOString() };
+    let decrypted = await this._decryptRawMessage(channelId, raw);
+    if (sessionEpoch !== this._sessionEpoch) return;
+    if (decrypted.decryptError === "missing_key") {
+      await this._hydrateChannelKeysAndCek(channelId, { force: false }).catch(() => {});
+      if (sessionEpoch !== this._sessionEpoch) return;
+      decrypted = await this._decryptRawMessage(channelId, raw);
+      if (sessionEpoch !== this._sessionEpoch) return;
+    }
+    const existing = this.state.messagesByChannel[channelId] ?? [];
+    const idx = existing.findIndex((m) => m && String(m.id) === String(decrypted.id));
+    if (idx >= 0) {
+      const prev = existing[idx];
+      if (!decrypted.ok || !prev.author_id || prev.author_id !== decrypted.author_id) {
+        this.setNotice(
+          "warning",
+          "Rejected tampered or unverified message edit; preserved original message text.",
+        );
+        return;
+      }
+      const next = existing.map((m, i) =>
+        i === idx
+          ? {
+              ...prev,
+              ...decrypted,
+              time: prev.time || decrypted.time,
+              edited_at: raw.edited_at,
+            }
+          : m,
+      );
+      this.state.messagesByChannel = { ...this.state.messagesByChannel, [channelId]: next };
+      if (channelId === this.state.activeChannelId) {
+        this.render(RENDER_REGIONS.MESSAGES);
+      }
+    }
+  }
+
+  async _refreshChannelEnvelopesAndMessages(channelId, { forceHydrate = true } = {}) {
+    if (!channelId || !this.api || typeof this.api.getMyEnvelopes !== "function") return;
+    const chId = String(channelId);
+    const sessionEpoch = this._sessionEpoch;
+    const seq = (this._channelRefreshSeq.get(chId) ?? 0) + 1;
+    this._channelRefreshSeq.set(chId, seq);
+    const isStale = () =>
+      sessionEpoch !== this._sessionEpoch || this._channelRefreshSeq.get(chId) !== seq;
+
+    try {
+      if (!this.state.demoMode && this._e2ee.ikSigPriv) {
+        await this._hydrateChannelKeysAndCek(chId, { force: forceHydrate }).catch(() => {});
+        if (isStale()) return;
+        const messagesRes = await this.api.listMessages(chId).catch(() => null);
+        if (isStale()) return;
+        const rawList = Array.isArray(messagesRes)
+          ? messagesRes
+          : Array.isArray(messagesRes?.messages)
+            ? messagesRes.messages
+            : null;
+        if (rawList) {
+          // Server returns newest-first; reverse to chronological order.
+          const ordered = [...rawList].reverse();
+          const decryptedList = [];
+          for (const rawMsg of ordered) {
+            decryptedList.push(await this._decryptRawMessage(chId, rawMsg));
+            if (isStale()) return;
+          }
+          const merged = this._mergeChannelMessages(
+            this.state.messagesByChannel[chId],
+            decryptedList,
+          );
+          this.state.messagesByChannel = {
+            ...this.state.messagesByChannel,
+            [chId]: merged,
+          };
+          this.render(RENDER_REGIONS.MESSAGES);
+        }
+        return;
+      }
+      await this.api.getMyEnvelopes(chId).catch(() => null);
+      if (isStale()) return;
+      const messagesRes = await this.api.listMessages(chId).catch(() => null);
+      if (isStale()) return;
       if (Array.isArray(messagesRes)) {
+        const mapped = messagesRes.map((m) => ({
+          id: m.id,
+          author: sanitizeRemoteDisplay(m.author_username || m.author || "member", 64),
+          home_domain: sanitizePeerDomain(m.home_domain || m.author_home_domain),
+          is_remote: Boolean(m.is_remote),
+          is_guest: Boolean(m.is_guest),
+          isBot: Boolean(m.is_bot),
+          time: m.created_at ? String(m.created_at).slice(11, 16) : "",
+          text:
+            this.state.demoMode && typeof m.text === "string"
+              ? m.text
+              : "[Encrypted message — PQ key envelope pending]",
+          reactions: [],
+        }));
+        const merged = this._mergeChannelMessages(this.state.messagesByChannel[chId], mapped);
         this.state.messagesByChannel = {
           ...this.state.messagesByChannel,
-          [channelId]: messagesRes.map((m) => ({
-            id: m.id,
-            author: sanitizeRemoteDisplay(m.author_username || m.author || "member", 64),
-            home_domain: sanitizePeerDomain(m.home_domain || m.author_home_domain),
-            is_remote: Boolean(m.is_remote),
-            is_guest: Boolean(m.is_guest),
-            isBot: Boolean(m.is_bot),
-            time: m.created_at ? String(m.created_at).slice(11, 16) : "",
-            text: typeof m.text === "string" ? m.text : "[Encrypted message — PQ key envelope pending]",
-            reactions: [],
-          })),
+          [chId]: merged,
         };
         this.render(RENDER_REGIONS.MESSAGES);
       }
@@ -2092,6 +2940,7 @@ export class CampfireApp {
     }
     const homeApi = this.api;
     const homeWs = this.ws;
+    const portalStartEpoch = this._sessionEpoch;
     const candidateBase = peer.base_url || `https://${peer.rawDomain}`;
     try {
       const safeCandidateBase = enforceSecurePeerUrl(candidateBase, {
@@ -2192,7 +3041,15 @@ export class CampfireApp {
         demoMode: this.state.demoMode,
       };
 
-      // 6. Disconnect home WS while visiting peer; switch active API & WS to guest session.
+      // 6. Disconnect home WS while visiting peer; isolate home E2EE state; switch to guest session.
+      if (portalStartEpoch !== this._sessionEpoch) {
+        peerApi.clearTokens();
+        this._homeSession = null;
+        return false;
+      }
+      this._bumpSessionEpoch();
+      this._homeE2ee = this._e2ee;
+      this._e2ee = createEmptyE2eeState();
       this._shell?.virtualList?.resetAll();
       clearMarkdownCache();
       homeWs.disconnect();
@@ -2271,6 +3128,7 @@ export class CampfireApp {
 
   async returnHome({ noticeText = "Returned home.", noticeKind = "success" } = {}) {
     if (!this.state.guestMode) return;
+    this._bumpSessionEpoch();
     const peerApi = this.api;
     const peerWs = this.ws;
     const enteredIds = [...this.state.guestEnteredChannelIds];
@@ -2284,6 +3142,10 @@ export class CampfireApp {
 
     const saved = this._homeSession;
     this._homeSession = null;
+
+    this._zeroE2eeState(this._e2ee);
+    this._e2ee = this._homeE2ee ?? createEmptyE2eeState();
+    this._homeE2ee = null;
 
     this._shell?.virtualList?.resetAll();
     clearMarkdownCache();
@@ -2427,9 +3289,252 @@ export class CampfireApp {
     }
   }
 
-  async enterWorkspace({ user, demoMode = false }) {
+  async loginWithPassword({ username, password, totpCode = null, backupCode = null } = {}) {
+    const cleanUser = String(username ?? "").trim().toLowerCase();
+    const passStr = String(password ?? "");
+    if (!cleanUser || !passStr) {
+      this.setNotice("warning", "Username and passphrase are required.");
+      return { ok: false, error: "missing_credentials" };
+    }
+    if (!isPqAvailable()) {
+      this.setNotice(
+        "danger",
+        "Cannot establish E2EE session: ML-KEM-768 / ML-DSA-65 browser WASM provider is required. Use Preview UI to inspect the client safely.",
+      );
+      return { ok: false, error: "pq_unavailable" };
+    }
+
+    const loginEpoch = this._bumpSessionEpoch();
+    let derived = null;
+    let kemKp = null;
+    let sigKp = null;
+    try {
+      const challenge = await this.api.loginChallenge(cleanUser);
+      if (loginEpoch !== this._sessionEpoch) return { ok: false, error: "session_changed" };
+      const saltBytes = fromBase64(challenge.auth_salt);
+      derived = await derivePasswordKeys(passStr, saltBytes, challenge.kdf_params_json);
+      if (loginEpoch !== this._sessionEpoch) return { ok: false, error: "session_changed" };
+      zeroBytes(derived.master);
+      derived.master = null;
+
+      const deviceId = generateClientUuid();
+      kemKp = await pqKemKeypair();
+      sigKp = await pqSigKeypair();
+      const selfSig = await signDeviceSelfSig(
+        deviceId,
+        sigKp.publicKey,
+        kemKp.publicKey,
+        sigKp.secretKey,
+      );
+      const labelCt = await encryptDeviceLabel("Campfire Web", deviceId, derived.vaultKey);
+      if (loginEpoch !== this._sessionEpoch) return { ok: false, error: "session_changed" };
+
+      const loginPayload = {
+        username: cleanUser,
+        auth_secret_b64: toBase64(derived.authSecret),
+        device_id: deviceId,
+        ik_sig_pub: toBase64(sigKp.publicKey),
+        dk_kem_pub: toBase64(kemKp.publicKey),
+        device_self_sig: toBase64(selfSig),
+        device_label_ciphertext: labelCt,
+      };
+      if (totpCode && String(totpCode).trim()) {
+        loginPayload.totp_code = String(totpCode).trim();
+      }
+      if (backupCode && String(backupCode).trim()) {
+        loginPayload.backup_code = String(backupCode).trim();
+      }
+
+      let session;
+      try {
+        session = await this.api.login(loginPayload);
+      } finally {
+        zeroBytes(derived.authSecret);
+        derived.authSecret = null;
+      }
+      if (loginEpoch !== this._sessionEpoch) return { ok: false, error: "session_changed" };
+
+      this.state.mfaRequired = false;
+      this.state.authUsername = "";
+      if (this._shell?.authRefs?.passInput) this._shell.authRefs.passInput.value = "";
+      if (this._shell?.authRefs?.mfaInput) this._shell.authRefs.mfaInput.value = "";
+      this.api.setTokens({
+        accessToken: session.access_token,
+        refreshToken: session.refresh_token ?? null,
+      });
+
+      this._zeroE2eeState(this._e2ee);
+      this._e2ee.deviceId = String(session.device_id || deviceId);
+      this._e2ee.ikSigPub = new Uint8Array(sigKp.publicKey);
+      this._e2ee.ikSigPriv = new Uint8Array(sigKp.secretKey);
+      this._e2ee.dkKemPub = new Uint8Array(kemKp.publicKey);
+      this._e2ee.dkKemPriv = new Uint8Array(kemKp.secretKey);
+      this._e2ee.vaultKey = new Uint8Array(derived.vaultKey);
+
+      // Seed own device identity fingerprint for TOFU pinning.
+      const ownFp = await sha384Hex(this._e2ee.ikSigPub);
+      if (loginEpoch !== this._sessionEpoch) {
+        this._zeroE2eeState(this._e2ee);
+        return { ok: false, error: "session_changed" };
+      }
+      this._e2ee.tofuFingerprints.set(this._e2ee.deviceId, ownFp);
+
+      const wrappedVaultB64 = session?.key_backup?.password_wrapped_vault;
+      if (wrappedVaultB64) {
+        try {
+          const vault = await unwrapVault(wrappedVaultB64, this._e2ee.vaultKey, VAULT_AAD_PASSWORD);
+          if (loginEpoch !== this._sessionEpoch) {
+            this._zeroE2eeState(this._e2ee);
+            return { ok: false, error: "session_changed" };
+          }
+          if (vault && typeof vault === "object") {
+            const vDevId = vault.device_id ? String(vault.device_id) : null;
+            if (vDevId && vDevId === this._e2ee.deviceId) {
+              let rawIkPriv = null;
+              let rawDkPriv = null;
+              let rawIkPub = null;
+              let rawDkPub = null;
+              try {
+                if (vault.ik_sig_priv_b64) rawIkPriv = fromBase64(vault.ik_sig_priv_b64);
+                if (vault.dk_kem_priv_b64) rawDkPriv = fromBase64(vault.dk_kem_priv_b64);
+                if (vault.ik_sig_pub_b64) rawIkPub = fromBase64(vault.ik_sig_pub_b64);
+                if (vault.dk_kem_pub_b64) rawDkPub = fromBase64(vault.dk_kem_pub_b64);
+                const ikPrivValid =
+                  rawIkPriv instanceof Uint8Array && rawIkPriv.byteLength === HYBRID_SIG_PRIV_LEN;
+                const dkPrivValid =
+                  rawDkPriv instanceof Uint8Array && rawDkPriv.byteLength === HYBRID_KEM_PRIV_LEN;
+                const ikPubValid =
+                  !rawIkPub || rawIkPub.byteLength === HYBRID_SIG_PUB_LEN;
+                const dkPubValid =
+                  !rawDkPub || rawDkPub.byteLength === HYBRID_KEM_PUB_LEN;
+                if (ikPrivValid && dkPrivValid && ikPubValid && dkPubValid) {
+                  const nextIkPub = rawIkPub || this._e2ee.ikSigPub;
+                  const nextDkPub = rawDkPub || this._e2ee.dkKemPub;
+                  const nextFp = await sha384Hex(nextIkPub);
+                  if (loginEpoch !== this._sessionEpoch) {
+                    zeroBytes(rawIkPriv);
+                    zeroBytes(rawDkPriv);
+                    this._zeroE2eeState(this._e2ee);
+                    return { ok: false, error: "session_changed" };
+                  }
+                  zeroBytes(this._e2ee.ikSigPriv);
+                  zeroBytes(this._e2ee.dkKemPriv);
+                  this._e2ee.ikSigPriv = rawIkPriv;
+                  this._e2ee.dkKemPriv = rawDkPriv;
+                  this._e2ee.ikSigPub = nextIkPub;
+                  this._e2ee.dkKemPub = nextDkPub;
+                  this._e2ee.tofuFingerprints.set(this._e2ee.deviceId, nextFp);
+                  rawIkPriv = null;
+                  rawDkPriv = null;
+                } else if (rawIkPriv || rawDkPriv || rawIkPub || rawDkPub) {
+                  this.setNotice(
+                    "warning",
+                    "Key vault backup contained invalid PQ key lengths and was ignored.",
+                  );
+                }
+              } finally {
+                if (rawIkPriv) zeroBytes(rawIkPriv);
+                if (rawDkPriv) zeroBytes(rawDkPriv);
+              }
+            } else if (vDevId) {
+              this._e2ee.vaultDeviceId = vDevId;
+              if (vault.ik_sig_pub_b64) {
+                try {
+                  const vIkPub = fromBase64(vault.ik_sig_pub_b64);
+                  if (vIkPub.byteLength === HYBRID_SIG_PUB_LEN) {
+                    const vFp = await sha384Hex(vIkPub);
+                    if (loginEpoch !== this._sessionEpoch) {
+                      this._zeroE2eeState(this._e2ee);
+                      return { ok: false, error: "session_changed" };
+                    }
+                    this._e2ee.tofuFingerprints.set(vDevId, vFp);
+                  }
+                } catch {
+                  // Ignore malformed vault public key.
+                }
+              }
+              if (vault.dk_kem_priv_b64) {
+                const rawVDkPriv = fromBase64(vault.dk_kem_priv_b64);
+                if (rawVDkPriv.byteLength === HYBRID_KEM_PRIV_LEN) {
+                  zeroBytes(this._e2ee.vaultDkKemPriv);
+                  this._e2ee.vaultDkKemPriv = rawVDkPriv;
+                } else {
+                  zeroBytes(rawVDkPriv);
+                  this.setNotice(
+                    "warning",
+                    "Vault KEM private key failed length validation and was ignored.",
+                  );
+                }
+              }
+            }
+            if (vault.cek_keyring && typeof vault.cek_keyring === "object") {
+              for (const [chId, epochsObj] of Object.entries(vault.cek_keyring)) {
+                if (!epochsObj || typeof epochsObj !== "object") continue;
+                for (const [epStr, cekB64] of Object.entries(epochsObj)) {
+                  const epNum = Number(epStr);
+                  if (!Number.isInteger(epNum) || epNum < 1 || typeof cekB64 !== "string") continue;
+                  let rawCek = null;
+                  try {
+                    rawCek = fromBase64(cekB64);
+                    this._setCek(chId, epNum, rawCek);
+                  } catch {
+                    // Ignore malformed keyring entry.
+                  } finally {
+                    zeroBytes(rawCek);
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          this.setNotice(
+            "warning",
+            "Signed in, but could not decrypt password-wrapped key vault backup.",
+          );
+        } finally {
+          zeroBytes(this._e2ee.vaultKey);
+        }
+      } else {
+        zeroBytes(this._e2ee.vaultKey);
+      }
+
+      await this.enterWorkspace({
+        user: session.user,
+        demoMode: false,
+        accessToken: session.access_token,
+      });
+      return { ok: true, session };
+    } catch (err) {
+      if (err?.status === 401 && (err?.mfaRequired || err?.detail?.mfa_required === true)) {
+        this.state.authUsername = cleanUser;
+        this.state.mfaRequired = true;
+        if (this._shell?.authRefs?.mfaInput) {
+          this._shell.authRefs.mfaInput.value = "";
+        }
+        this.setNotice(
+          "warning",
+          "MFA code required — enter your 6-digit authenticator or backup code.",
+        );
+        this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.ALL);
+        return { ok: false, mfaRequired: true };
+      }
+      this.setNotice("danger", err?.message || "Sign in failed.");
+      return { ok: false, error: err?.code || "login_failed", message: err?.message };
+    } finally {
+      if (derived) {
+        zeroBytes(derived.master);
+        zeroBytes(derived.authSecret);
+        zeroBytes(derived.vaultKey);
+      }
+      if (sigKp?.secretKey) zeroBytes(sigKp.secretKey);
+      if (kemKp?.secretKey) zeroBytes(kemKp.secretKey);
+    }
+  }
+
+  async enterWorkspace({ user, demoMode = false, accessToken = null }) {
     this.state.user = user;
     this.state.demoMode = demoMode;
+    this.state.accessToken = accessToken || this.api.getAccessToken?.() || null;
     this.state.view = "workspace";
     if (!this.cache) {
       await this.initEncryptedCache();
@@ -2454,6 +3559,24 @@ export class CampfireApp {
         // Fail closed when server info cannot be loaded.
         this.state.aiAgentsEnabled = false;
         this.state.federationEnabled = false;
+      }
+      if (typeof this.api.listUsers === "function") {
+        try {
+          const usersRes = await this.api.listUsers({ paginated: true, limit: 200 });
+          const usersList = Array.isArray(usersRes)
+            ? usersRes
+            : Array.isArray(usersRes?.items)
+              ? usersRes.items
+              : [];
+          const nextMap = { ...this.state.usersById };
+          for (const u of usersList) {
+            if (u?.id) nextMap[String(u.id)] = u;
+          }
+          if (user?.id) nextMap[String(user.id)] = user;
+          this.state.usersById = nextMap;
+        } catch {
+          // Non-fatal if user directory cannot be loaded.
+        }
       }
       try {
         const channels = await this.api.listChannels();
@@ -2503,11 +3626,15 @@ export class CampfireApp {
         }
       }
       this.ws.connect();
+      if (this._e2ee.ikSigPriv && this.state.activeChannelId) {
+        await this._refreshChannelEnvelopesAndMessages(this.state.activeChannelId);
+      }
     }
     this.render(RENDER_REGIONS.ALL);
   }
 
   async logout() {
+    this._bumpSessionEpoch();
     try {
       if (!this.state.demoMode && this.api.getAccessToken()) {
         await this.api.logout();
@@ -2521,11 +3648,19 @@ export class CampfireApp {
     this.ws.disconnect();
     await this.livekit.leave();
     this.api.clearTokens();
+    this._zeroE2eeState(this._e2ee);
+    if (this._homeE2ee) {
+      this._zeroE2eeState(this._homeE2ee);
+      this._homeE2ee = null;
+    }
     if (this.cache) {
       await this.cache.wipe();
       this.cache = null;
     }
     this.state.user = null;
+    this.state.accessToken = null;
+    this.state.mfaRequired = false;
+    this.state.authUsername = "";
     this.state.avatarDataUrl = null;
     this.state.avatarsByUserId = {};
     this.state.usersById = {};
@@ -2753,6 +3888,77 @@ export class CampfireApp {
     }
 
     const displayText = raw.startsWith("/me ") ? `*${this.state.user?.username || "you"} ${raw.slice(4)}*` : raw;
+
+    if (!this.state.demoMode && isPqAvailable() && (!this._e2ee.ikSigPriv || !this._e2ee.deviceId)) {
+      this.setNotice(
+        "danger",
+        "Refusing to send message: active post-quantum device identity is not initialized (fail-closed).",
+      );
+      return;
+    }
+
+    if (!this.state.demoMode && this._e2ee.ikSigPriv && this._e2ee.deviceId) {
+      const chId = this.state.activeChannelId;
+      const latest = this._getLatestCek(chId);
+      if (!latest) {
+        this.setNotice(
+          "warning",
+          "No channel encryption key (CEK) available yet — waiting for PQ key envelope.",
+        );
+        return;
+      }
+      try {
+        const messageId = generateClientUuid();
+        const envelope = await encryptChannelMessage({
+          channelId: chId,
+          messageId,
+          authorId: this.state.user?.id,
+          senderDeviceId: this._e2ee.deviceId,
+          epoch: latest.epoch,
+          replyToId: null,
+          payloadObj: { v: 1, kind: "text", body: displayText },
+          cek: latest.cek,
+          ikSigPriv: this._e2ee.ikSigPriv,
+          messageType: "default",
+          attachmentIds: [],
+        });
+        const sent = await this.api.sendMessage(chId, envelope);
+        const list = this.state.messagesByChannel[chId] ?? [];
+        const sentId = String(sent?.id || messageId);
+        if (!list.some((m) => m && String(m.id) === sentId)) {
+          const now = new Date();
+          const hh = String(now.getHours()).padStart(2, "0");
+          const mm = String(now.getMinutes()).padStart(2, "0");
+          this.state.messagesByChannel = {
+            ...this.state.messagesByChannel,
+            [chId]: [
+              ...list,
+              {
+                id: sentId,
+                channel_id: chId,
+                author_id: String(this.state.user?.id || ""),
+                sender_device_id: this._e2ee.deviceId,
+                epoch: latest.epoch,
+                author: this.state.user?.username || "you",
+                isBot: false,
+                time: formatMessageTime(sent?.created_at) || `${hh}:${mm}`,
+                text: displayText,
+                verified: true,
+                reactions: [],
+              },
+            ],
+          };
+          this.render(RENDER_REGIONS.MESSAGES);
+        }
+        this.state.composerText = "";
+        this.state.commandMatches = [];
+        this.render(RENDER_REGIONS.COMPOSER);
+      } catch (err) {
+        this.setNotice("danger", err?.message || "Failed to send encrypted message.");
+      }
+      return;
+    }
+
     this.appendLocalMessage(this.state.user?.username || "you", false, displayText);
     if (this.cache) {
       await this.cache.setJson(`msg:${this.state.activeChannelId}:latest`, {
@@ -2763,6 +3969,88 @@ export class CampfireApp {
     this.state.composerText = "";
     this.state.commandMatches = [];
     this.render(RENDER_REGIONS.COMPOSER);
+  }
+
+  async editLiveMessage(channelId, messageId, newBody) {
+    const chId = String(channelId || "");
+    const msgId = String(messageId || "");
+    const body = String(newBody ?? "").trim();
+    if (!chId || !msgId) return null;
+    if (!body) {
+      this.setNotice("warning", "Edited message cannot be empty.");
+      return null;
+    }
+    if (!this._e2ee.ikSigPriv || !this._e2ee.deviceId) {
+      this.setNotice("danger", "Cannot edit message: PQ device identity unavailable.");
+      return null;
+    }
+    const existingList = this.state.messagesByChannel[chId] ?? [];
+    const existing = existingList.find((m) => m && String(m.id) === msgId);
+    const epoch = Number(existing?.epoch ?? this._getLatestCek(chId)?.epoch ?? 0);
+    const cek = this._getCek(chId, epoch);
+    if (!cek) {
+      this.setNotice("warning", "Cannot edit message: CEK for original epoch is unavailable.");
+      return null;
+    }
+    try {
+      const payload = await encryptMessageEdit({
+        channelId: chId,
+        messageId: msgId,
+        authorId: this.state.user?.id,
+        senderDeviceId: this._e2ee.deviceId,
+        epoch,
+        payloadObj: { v: 1, kind: "text", body },
+        cek,
+        ikSigPriv: this._e2ee.ikSigPriv,
+      });
+      const updated = await this.api.editMessage(chId, msgId, payload);
+      const editedAt = updated?.edited_at || new Date().toISOString();
+      if (existing) {
+        this.state.messagesByChannel = {
+          ...this.state.messagesByChannel,
+          [chId]: existingList.map((m) =>
+            m && String(m.id) === msgId ? { ...m, text: body, edited_at: editedAt, verified: true } : m,
+          ),
+        };
+        if (chId === this.state.activeChannelId) {
+          this.render(RENDER_REGIONS.MESSAGES);
+        }
+      }
+      return updated;
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to edit encrypted message.");
+      return null;
+    }
+  }
+
+  async deleteLiveMessage(channelId, messageId) {
+    const chId = String(channelId || "");
+    const msgId = String(messageId || "");
+    if (!chId || !msgId) return false;
+    await this.api.deleteMessage(chId, msgId);
+    const existingList = this.state.messagesByChannel[chId] ?? [];
+    if (existingList.some((m) => m && String(m.id) === msgId)) {
+      this.state.messagesByChannel = {
+        ...this.state.messagesByChannel,
+        [chId]: existingList.map((m) =>
+          m && String(m.id) === msgId
+            ? {
+                ...m,
+                deleted: true,
+                deleted_at: new Date().toISOString(),
+                text: "[Message deleted]",
+                embed: null,
+                poll: null,
+                toyEvent: null,
+              }
+            : m,
+        ),
+      };
+      if (chId === this.state.activeChannelId) {
+        this.render(RENDER_REGIONS.MESSAGES);
+      }
+    }
+    return true;
   }
 
   appendLocalMessage(author, isBot, text, extra = {}) {
@@ -2929,7 +4217,11 @@ export class CampfireApp {
       type: "text",
       placeholder: "username",
       autocomplete: "username",
+      value: this.state.authUsername || "",
       required: true,
+      onInput: (e) => {
+        this.state.authUsername = e.target.value;
+      },
     });
     const passInput = el("input", {
       id: "auth-password",
@@ -2938,6 +4230,19 @@ export class CampfireApp {
       autocomplete: this.state.authMode === "login" ? "current-password" : "new-password",
       required: true,
     });
+    const mfaInput = el("input", {
+      id: "auth-mfa-code",
+      type: "text",
+      placeholder: "6-digit TOTP or backup code",
+      autocomplete: "one-time-code",
+    });
+    const mfaField = el("div", { className: this.state.mfaRequired ? "field" : "field hidden" }, [
+      el("label", { for: "auth-mfa-code" }, ["MFA Code"]),
+      mfaInput,
+    ]);
+    if (this._shell) {
+      this._shell.authRefs = { userInput, passInput, mfaInput, mfaField };
+    }
 
     const form = el(
       "form",
@@ -2946,20 +4251,33 @@ export class CampfireApp {
         onSubmit: async (e) => {
           e.preventDefault();
           const username = userInput.value.trim();
+          const password = passInput.value;
+          const mfaRaw = mfaInput.value.trim();
           if (!username) return;
-          if (!pq.available) {
+          if (!isPqAvailable()) {
             this.setNotice(
               "danger",
               "Cannot establish E2EE session: ML-KEM-768 / ML-DSA-65 browser WASM provider is required. Use Preview UI to inspect the client safely.",
             );
             return;
           }
-          await this.enterWorkspace({ user: { id: "self", username, handle: `${username}@local` }, demoMode: false });
+          if (this.state.authMode === "login") {
+            const mfaCompact = mfaRaw.replace(/\s+/g, "");
+            const totpCode = /^\d{6}$/.test(mfaCompact) ? mfaCompact : null;
+            const backupCode = mfaRaw && !totpCode ? mfaRaw : null;
+            await this.loginWithPassword({ username, password, totpCode, backupCode });
+            return;
+          }
+          this.setNotice(
+            "warning",
+            "Live account registration via web client is not enabled yet. Sign in with an existing account or open Offline Preview.",
+          );
         },
       },
       [
         el("div", { className: "field" }, [el("label", { for: "auth-username" }, ["Username"]), userInput]),
         el("div", { className: "field" }, [el("label", { for: "auth-password" }, ["Passphrase"]), passInput]),
+        mfaField,
         el("button", { type: "submit", className: "primary" }, [
           this.state.authMode === "login" ? "Sign In (PQ-E2EE)" : "Create Account (PQ-E2EE)",
         ]),
@@ -3346,6 +4664,8 @@ export class CampfireApp {
     return JSON.stringify([
       m.id ?? "",
       m.edited_at ?? "",
+      Boolean(m.deleted),
+      Boolean(m.verified),
       m.text ?? "",
       m.author ?? "",
       m.time ?? "",
@@ -4543,6 +5863,7 @@ export class CampfireApp {
     replaceChildrenSafe(this._shell.viewHost, [workspaceEl]);
     this._shell.mountedView = "workspace";
     this._shell.authView = null;
+    this._shell.authRefs = null;
     this._shell.authMode = null;
     this._shell.virtualList = new VirtualMessageList(messageListEl, document);
     this._shell.workspace = {
@@ -4747,16 +6068,29 @@ export class CampfireApp {
       if (this._shell.mountedView === "workspace") {
         this._teardownWorkspaceShell();
       }
+      const pqNow = isPqAvailable();
+      const canToggleMfaInPlace =
+        this._shell.mountedView === "auth" &&
+        this._shell.authMode === this.state.authMode &&
+        this._shell.authPqAvailable === pqNow &&
+        Boolean(this._shell.authRefs?.mfaField);
       const shouldRebuildAuth =
         this._shell.mountedView !== "auth" ||
         this._shell.authMode !== this.state.authMode ||
-        effectiveMask === RENDER_REGIONS.ALL;
+        this._shell.authPqAvailable !== pqNow ||
+        (!canToggleMfaInPlace && effectiveMask === RENDER_REGIONS.ALL) ||
+        (!this._shell.authRefs?.mfaField && this._shell.authMfaRequired !== Boolean(this.state.mfaRequired));
       if (shouldRebuildAuth) {
         const authNode = this.renderAuthView();
         replaceChildrenSafe(this._shell.viewHost, [authNode]);
         this._shell.mountedView = "auth";
         this._shell.authView = authNode;
         this._shell.authMode = this.state.authMode;
+        this._shell.authPqAvailable = pqNow;
+        this._shell.authMfaRequired = Boolean(this.state.mfaRequired);
+      } else if (this._shell.authRefs?.mfaField) {
+        this._shell.authRefs.mfaField.className = this.state.mfaRequired ? "field" : "field hidden";
+        this._shell.authMfaRequired = Boolean(this.state.mfaRequired);
       }
     }
 

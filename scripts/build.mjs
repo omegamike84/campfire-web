@@ -10,11 +10,14 @@ const PUBLIC_DIR = path.join(ROOT, "public");
 const SRC_DIR = path.join(ROOT, "src");
 const DIST_DIR = path.join(ROOT, "dist");
 
-const PUBLIC_FILES = ["index.html", "manifest.webmanifest", "icon.svg"];
+const PUBLIC_FILES = ["index.html", "manifest.webmanifest", "icon.svg", "assets/campfire_pq.wasm"];
 const SRC_ASSETS = [
   "sw.js",
   "themes.js",
   "crypto.js",
+  "pq_wasm_loader.js",
+  "pq_worker.js",
+  "e2ee_protocol.js",
   "cache.js",
   "sanitize.js",
   "virtual_list.js",
@@ -29,6 +32,24 @@ const SRC_ASSETS = [
 ];
 
 async function build() {
+  // Verify the built PQ WASM binary matches the pinned SRI BEFORE touching dist/.
+  const wasmPath = path.join(PUBLIC_DIR, "assets/campfire_pq.wasm");
+  if (!existsSync(wasmPath)) {
+    throw new Error(`Missing required public asset: ${wasmPath}`);
+  }
+  const wasmBytes = await readFile(wasmPath);
+  const actualSri = `sha384-${createHash("sha384").update(wasmBytes).digest("base64")}`;
+  const loaderSource = await readFile(path.join(SRC_DIR, "pq_wasm_loader.js"), "utf8");
+  const sriMatch = loaderSource.match(/export const WASM_INTEGRITY_SHA384 = "([^"]+)";/);
+  if (!sriMatch) {
+    throw new Error("Could not locate WASM_INTEGRITY_SHA384 in src/pq_wasm_loader.js");
+  }
+  if (sriMatch[1] !== actualSri) {
+    throw new Error(
+      `WASM SRI mismatch for public/assets/campfire_pq.wasm: expected ${sriMatch[1]}, got ${actualSri}`,
+    );
+  }
+
   if (existsSync(DIST_DIR)) {
     await rm(DIST_DIR, { recursive: true, force: true });
   }
@@ -39,7 +60,9 @@ async function build() {
     if (!existsSync(srcPath)) {
       throw new Error(`Missing required public asset: ${srcPath}`);
     }
-    await cp(srcPath, path.join(DIST_DIR, file));
+    const dstPath = path.join(DIST_DIR, file);
+    await mkdir(path.dirname(dstPath), { recursive: true });
+    await cp(srcPath, dstPath);
   }
 
   for (const file of SRC_ASSETS) {

@@ -290,9 +290,10 @@ test("WS client exposes Phase 8 events, builds peer WSS URL without queries, and
     "wss://beta.example/api/v1/ws",
   );
   assert.equal(
-    buildPeerWsUrl("http://peer.local:8080/api?x=1"),
-    "ws://peer.local:8080/api/v1/ws",
+    buildPeerWsUrl("http://localhost:8080/api?x=1"),
+    "ws://localhost:8080/api/v1/ws",
   );
+  assert.throws(() => buildPeerWsUrl("http://peer.local:8080/api?x=1"));
 
   MockWebSocket.instances = [];
   const statuses = [];
@@ -1008,7 +1009,10 @@ test("cek_envelope_available is known WS event and refreshes envelopes & reloads
     assert.equal(calls.length, 2);
     assert.equal(calls[0], "https://beta.example/api/v1/channels/beta-ch-1/envelopes/me");
     assert.ok(calls[1].startsWith("https://beta.example/api/v1/channels/beta-ch-1/messages"));
-    assert.equal(app.state.messagesByChannel["beta-ch-1"][0].text, "Decrypted after rotation!");
+    assert.equal(
+      app.state.messagesByChannel["beta-ch-1"][0].text,
+      "[Encrypted message — PQ key envelope pending]",
+    );
   } finally {
     restore();
   }
