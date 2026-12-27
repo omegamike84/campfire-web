@@ -21,6 +21,7 @@ import {
 } from "./campsite.js";
 import {
   computeSafetyFingerprint,
+  deriveCacheCryptoKey,
   fromBase64,
   generateAesKeyBytes,
   getPqStatus,
@@ -961,8 +962,24 @@ export class CampfireApp {
   }
 
   async initEncryptedCache(options = {}) {
-    const keyBytes = options.keyBytes ?? (await generateAesKeyBytes());
-    this.cache = new EncryptedCache({ keyBytes, adapter: options.adapter ?? null });
+    let cryptoKey = options.cryptoKey ?? null;
+    let keyBytes = options.keyBytes ?? null;
+    if (!cryptoKey && !keyBytes) {
+      if (this._e2ee?.vaultKey instanceof Uint8Array && this._e2ee.vaultKey.byteLength === 32) {
+        const scope = `${this.state.serverUrl || this.api?.getBaseUrl?.() || ""}|${this.state.user?.id || ""}`;
+        cryptoKey = await deriveCacheCryptoKey(this._e2ee.vaultKey, scope);
+      } else {
+        keyBytes = await generateAesKeyBytes();
+      }
+    }
+    this.cache = new EncryptedCache({
+      cryptoKey,
+      keyBytes,
+      adapter: options.adapter ?? null,
+      ...(options.dbName !== undefined ? { dbName: options.dbName } : {}),
+      ...(options.maxEntries !== undefined ? { maxEntries: options.maxEntries } : {}),
+      ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+    });
     await this.cache.purgeUnreadable();
   }
 
@@ -1690,6 +1707,13 @@ export class CampfireApp {
     }
     this.state.activeChannelId = channelId;
     this.state.sidebarOpen = false;
+    if (this.ws && typeof this.ws.subscribeChannel === "function") {
+      try {
+        this.ws.subscribeChannel(channelId);
+      } catch {
+        // Best-effort channel subscription; never block switching channels.
+      }
+    }
     const ch = this.state.channels.find((c) => c.id === channelId);
     if (ch) ch.unread = 0;
     const dm = this.state.dms.find((d) => d.channelId === channelId);
@@ -3496,124 +3520,130 @@ export class CampfireApp {
       this._e2ee.tofuFingerprints.set(this._e2ee.deviceId, ownFp);
 
       const wrappedVaultB64 = session?.key_backup?.password_wrapped_vault;
-      if (wrappedVaultB64) {
-        try {
-          const vault = await unwrapVault(wrappedVaultB64, this._e2ee.vaultKey, VAULT_AAD_PASSWORD);
-          if (loginEpoch !== this._sessionEpoch) {
-            this._zeroE2eeState(this._e2ee);
-            return { ok: false, error: "session_changed" };
-          }
-          if (vault && typeof vault === "object") {
-            const vDevId = vault.device_id ? String(vault.device_id) : null;
-            if (vDevId && vDevId === this._e2ee.deviceId) {
-              let rawIkPriv = null;
-              let rawDkPriv = null;
-              let rawIkPub = null;
-              let rawDkPub = null;
-              try {
-                if (vault.ik_sig_priv_b64) rawIkPriv = fromBase64(vault.ik_sig_priv_b64);
-                if (vault.dk_kem_priv_b64) rawDkPriv = fromBase64(vault.dk_kem_priv_b64);
-                if (vault.ik_sig_pub_b64) rawIkPub = fromBase64(vault.ik_sig_pub_b64);
-                if (vault.dk_kem_pub_b64) rawDkPub = fromBase64(vault.dk_kem_pub_b64);
-                const ikPrivValid =
-                  rawIkPriv instanceof Uint8Array && rawIkPriv.byteLength === HYBRID_SIG_PRIV_LEN;
-                const dkPrivValid =
-                  rawDkPriv instanceof Uint8Array && rawDkPriv.byteLength === HYBRID_KEM_PRIV_LEN;
-                const ikPubValid =
-                  !rawIkPub || rawIkPub.byteLength === HYBRID_SIG_PUB_LEN;
-                const dkPubValid =
-                  !rawDkPub || rawDkPub.byteLength === HYBRID_KEM_PUB_LEN;
-                if (ikPrivValid && dkPrivValid && ikPubValid && dkPubValid) {
-                  const nextIkPub = rawIkPub || this._e2ee.ikSigPub;
-                  const nextDkPub = rawDkPub || this._e2ee.dkKemPub;
-                  const nextFp = await sha384Hex(nextIkPub);
-                  if (loginEpoch !== this._sessionEpoch) {
-                    zeroBytes(rawIkPriv);
-                    zeroBytes(rawDkPriv);
-                    this._zeroE2eeState(this._e2ee);
-                    return { ok: false, error: "session_changed" };
-                  }
-                  zeroBytes(this._e2ee.ikSigPriv);
-                  zeroBytes(this._e2ee.dkKemPriv);
-                  this._e2ee.ikSigPriv = rawIkPriv;
-                  this._e2ee.dkKemPriv = rawDkPriv;
-                  this._e2ee.ikSigPub = nextIkPub;
-                  this._e2ee.dkKemPub = nextDkPub;
-                  this._e2ee.tofuFingerprints.set(this._e2ee.deviceId, nextFp);
-                  rawIkPriv = null;
-                  rawDkPriv = null;
-                } else if (rawIkPriv || rawDkPriv || rawIkPub || rawDkPub) {
-                  this.setNotice(
-                    "warning",
-                    "Key vault backup contained invalid PQ key lengths and was ignored.",
-                  );
-                }
-              } finally {
-                if (rawIkPriv) zeroBytes(rawIkPriv);
-                if (rawDkPriv) zeroBytes(rawDkPriv);
-              }
-            } else if (vDevId) {
-              this._e2ee.vaultDeviceId = vDevId;
-              if (vault.ik_sig_pub_b64) {
+      const cacheScope = `${this.state.serverUrl || this.api?.getBaseUrl?.() || ""}|${session?.user?.id || ""}`;
+      let cacheCryptoKey = null;
+      try {
+        cacheCryptoKey = await deriveCacheCryptoKey(this._e2ee.vaultKey, cacheScope);
+        if (wrappedVaultB64) {
+          try {
+            const vault = await unwrapVault(wrappedVaultB64, this._e2ee.vaultKey, VAULT_AAD_PASSWORD);
+            if (loginEpoch !== this._sessionEpoch) {
+              this._zeroE2eeState(this._e2ee);
+              return { ok: false, error: "session_changed" };
+            }
+            if (vault && typeof vault === "object") {
+              const vDevId = vault.device_id ? String(vault.device_id) : null;
+              if (vDevId && vDevId === this._e2ee.deviceId) {
+                let rawIkPriv = null;
+                let rawDkPriv = null;
+                let rawIkPub = null;
+                let rawDkPub = null;
                 try {
-                  const vIkPub = fromBase64(vault.ik_sig_pub_b64);
-                  if (vIkPub.byteLength === HYBRID_SIG_PUB_LEN) {
-                    const vFp = await sha384Hex(vIkPub);
+                  if (vault.ik_sig_priv_b64) rawIkPriv = fromBase64(vault.ik_sig_priv_b64);
+                  if (vault.dk_kem_priv_b64) rawDkPriv = fromBase64(vault.dk_kem_priv_b64);
+                  if (vault.ik_sig_pub_b64) rawIkPub = fromBase64(vault.ik_sig_pub_b64);
+                  if (vault.dk_kem_pub_b64) rawDkPub = fromBase64(vault.dk_kem_pub_b64);
+                  const ikPrivValid =
+                    rawIkPriv instanceof Uint8Array && rawIkPriv.byteLength === HYBRID_SIG_PRIV_LEN;
+                  const dkPrivValid =
+                    rawDkPriv instanceof Uint8Array && rawDkPriv.byteLength === HYBRID_KEM_PRIV_LEN;
+                  const ikPubValid =
+                    !rawIkPub || rawIkPub.byteLength === HYBRID_SIG_PUB_LEN;
+                  const dkPubValid =
+                    !rawDkPub || rawDkPub.byteLength === HYBRID_KEM_PUB_LEN;
+                  if (ikPrivValid && dkPrivValid && ikPubValid && dkPubValid) {
+                    const nextIkPub = rawIkPub || this._e2ee.ikSigPub;
+                    const nextDkPub = rawDkPub || this._e2ee.dkKemPub;
+                    const nextFp = await sha384Hex(nextIkPub);
                     if (loginEpoch !== this._sessionEpoch) {
+                      zeroBytes(rawIkPriv);
+                      zeroBytes(rawDkPriv);
                       this._zeroE2eeState(this._e2ee);
                       return { ok: false, error: "session_changed" };
                     }
-                    this._e2ee.tofuFingerprints.set(vDevId, vFp);
+                    zeroBytes(this._e2ee.ikSigPriv);
+                    zeroBytes(this._e2ee.dkKemPriv);
+                    this._e2ee.ikSigPriv = rawIkPriv;
+                    this._e2ee.dkKemPriv = rawDkPriv;
+                    this._e2ee.ikSigPub = nextIkPub;
+                    this._e2ee.dkKemPub = nextDkPub;
+                    this._e2ee.tofuFingerprints.set(this._e2ee.deviceId, nextFp);
+                    rawIkPriv = null;
+                    rawDkPriv = null;
+                  } else if (rawIkPriv || rawDkPriv || rawIkPub || rawDkPub) {
+                    this.setNotice(
+                      "warning",
+                      "Key vault backup contained invalid PQ key lengths and was ignored.",
+                    );
                   }
-                } catch {
-                  // Ignore malformed vault public key.
+                } finally {
+                  if (rawIkPriv) zeroBytes(rawIkPriv);
+                  if (rawDkPriv) zeroBytes(rawDkPriv);
                 }
-              }
-              if (vault.dk_kem_priv_b64) {
-                const rawVDkPriv = fromBase64(vault.dk_kem_priv_b64);
-                if (rawVDkPriv.byteLength === HYBRID_KEM_PRIV_LEN) {
-                  zeroBytes(this._e2ee.vaultDkKemPriv);
-                  this._e2ee.vaultDkKemPriv = rawVDkPriv;
-                } else {
-                  zeroBytes(rawVDkPriv);
-                  this.setNotice(
-                    "warning",
-                    "Vault KEM private key failed length validation and was ignored.",
-                  );
-                }
-              }
-            }
-            if (vault.cek_keyring && typeof vault.cek_keyring === "object") {
-              for (const [chId, epochsObj] of Object.entries(vault.cek_keyring)) {
-                if (!epochsObj || typeof epochsObj !== "object") continue;
-                for (const [epStr, cekB64] of Object.entries(epochsObj)) {
-                  const epNum = Number(epStr);
-                  if (!Number.isInteger(epNum) || epNum < 1 || typeof cekB64 !== "string") continue;
-                  let rawCek = null;
+              } else if (vDevId) {
+                this._e2ee.vaultDeviceId = vDevId;
+                if (vault.ik_sig_pub_b64) {
                   try {
-                    rawCek = fromBase64(cekB64);
-                    this._setCek(chId, epNum, rawCek);
+                    const vIkPub = fromBase64(vault.ik_sig_pub_b64);
+                    if (vIkPub.byteLength === HYBRID_SIG_PUB_LEN) {
+                      const vFp = await sha384Hex(vIkPub);
+                      if (loginEpoch !== this._sessionEpoch) {
+                        this._zeroE2eeState(this._e2ee);
+                        return { ok: false, error: "session_changed" };
+                      }
+                      this._e2ee.tofuFingerprints.set(vDevId, vFp);
+                    }
                   } catch {
-                    // Ignore malformed keyring entry.
-                  } finally {
-                    zeroBytes(rawCek);
+                    // Ignore malformed vault public key.
+                  }
+                }
+                if (vault.dk_kem_priv_b64) {
+                  const rawVDkPriv = fromBase64(vault.dk_kem_priv_b64);
+                  if (rawVDkPriv.byteLength === HYBRID_KEM_PRIV_LEN) {
+                    zeroBytes(this._e2ee.vaultDkKemPriv);
+                    this._e2ee.vaultDkKemPriv = rawVDkPriv;
+                  } else {
+                    zeroBytes(rawVDkPriv);
+                    this.setNotice(
+                      "warning",
+                      "Vault KEM private key failed length validation and was ignored.",
+                    );
+                  }
+                }
+              }
+              if (vault.cek_keyring && typeof vault.cek_keyring === "object") {
+                for (const [chId, epochsObj] of Object.entries(vault.cek_keyring)) {
+                  if (!epochsObj || typeof epochsObj !== "object") continue;
+                  for (const [epStr, cekB64] of Object.entries(epochsObj)) {
+                    const epNum = Number(epStr);
+                    if (!Number.isInteger(epNum) || epNum < 1 || typeof cekB64 !== "string") continue;
+                    let rawCek = null;
+                    try {
+                      rawCek = fromBase64(cekB64);
+                      this._setCek(chId, epNum, rawCek);
+                    } catch {
+                      // Ignore malformed keyring entry.
+                    } finally {
+                      zeroBytes(rawCek);
+                    }
                   }
                 }
               }
             }
+          } catch {
+            this.setNotice(
+              "warning",
+              "Signed in, but could not decrypt password-wrapped key vault backup.",
+            );
           }
-        } catch {
-          this.setNotice(
-            "warning",
-            "Signed in, but could not decrypt password-wrapped key vault backup.",
-          );
-        } finally {
-          zeroBytes(this._e2ee.vaultKey);
         }
-      } else {
+      } finally {
         zeroBytes(this._e2ee.vaultKey);
       }
 
+      if (cacheCryptoKey) {
+        await this.initEncryptedCache({ cryptoKey: cacheCryptoKey });
+      }
       await this.enterWorkspace({
         user: session.user,
         demoMode: false,

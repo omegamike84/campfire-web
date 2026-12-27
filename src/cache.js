@@ -2,25 +2,49 @@
  * AES-256-GCM encrypted IndexedDB cache for Campfire Web.
  *
  * SECURITY INVARIANT:
- * - Only `{ iv, ciphertext }` binary/base64 envelopes are written to disk.
+ * - Only `{ iv, ciphertext, ts, size }` (opaque numbers + ciphertext) are written to disk.
  * - Zero plaintext message strings, search queries, or user secrets are ever persisted.
+ * - Supports a non-extractable AES-GCM `CryptoKey` directly (or 32-byte `keyBytes`,
+ *   lazily imported non-extractable and zeroed immediately).
+ * - Enforces LRU quota eviction on `maxEntries` and `maxBytes`.
  * - `wipe()` destroys the entire store on logout.
  */
 
-import { aesGcmDecrypt, aesGcmEncrypt, fromBase64, toBase64, utf8Decode, utf8Encode } from "./crypto.js";
+import {
+  aesGcmDecrypt,
+  aesGcmEncrypt,
+  fromBase64,
+  importAesKey,
+  toBase64,
+  utf8Decode,
+  utf8Encode,
+} from "./crypto.js";
 
 const DEFAULT_DB_NAME = "campfire_e2ee_cache_v1";
 const STORE_NAME = "blobs";
+const DEFAULT_MAX_ENTRIES = 256;
+const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
+
+function normalizeRecord(record) {
+  return {
+    iv: String(record.iv),
+    ciphertext: String(record.ciphertext),
+    ts: typeof record.ts === "number" && Number.isFinite(record.ts) ? record.ts : 0,
+    size: typeof record.size === "number" && Number.isFinite(record.size) && record.size >= 0
+      ? record.size
+      : 0,
+  };
+}
 
 export function createMemoryStoreAdapter() {
   const map = new Map();
   return {
     async put(key, record) {
-      map.set(key, { iv: String(record.iv), ciphertext: String(record.ciphertext) });
+      map.set(key, normalizeRecord(record));
     },
     async get(key) {
       const rec = map.get(key);
-      return rec ? { iv: rec.iv, ciphertext: rec.ciphertext } : null;
+      return rec ? { iv: rec.iv, ciphertext: rec.ciphertext, ts: rec.ts, size: rec.size } : null;
     },
     async delete(key) {
       map.delete(key);
@@ -32,7 +56,11 @@ export function createMemoryStoreAdapter() {
       return Array.from(map.keys());
     },
     _dumpRaw() {
-      return Object.fromEntries(map.entries());
+      const out = {};
+      for (const [k, v] of map.entries()) {
+        out[k] = { iv: v.iv, ciphertext: v.ciphertext, ts: v.ts, size: v.size };
+      }
+      return out;
     },
   };
 }
@@ -62,7 +90,7 @@ function createIndexedDbAdapter(dbName = DEFAULT_DB_NAME) {
       const db = await getDb();
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).put({ iv: record.iv, ciphertext: record.ciphertext }, key);
+        tx.objectStore(STORE_NAME).put(normalizeRecord(record), key);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed."));
       });
@@ -107,13 +135,38 @@ function createIndexedDbAdapter(dbName = DEFAULT_DB_NAME) {
 }
 
 export class EncryptedCache {
-  constructor({ keyBytes, adapter = null, dbName = DEFAULT_DB_NAME } = {}) {
-    if (!(keyBytes instanceof Uint8Array) || keyBytes.byteLength !== 32) {
-      throw new TypeError("EncryptedCache requires a 32-byte AES-256-GCM key.");
+  constructor({
+    cryptoKey = null,
+    keyBytes = null,
+    adapter = null,
+    dbName = DEFAULT_DB_NAME,
+    maxEntries = DEFAULT_MAX_ENTRIES,
+    maxBytes = DEFAULT_MAX_BYTES,
+  } = {}) {
+    if (cryptoKey !== null && cryptoKey !== undefined) {
+      if (typeof cryptoKey !== "object" || cryptoKey.algorithm?.name !== "AES-GCM") {
+        throw new TypeError("EncryptedCache cryptoKey must be an AES-GCM CryptoKey.");
+      }
+      if (cryptoKey.extractable !== false) {
+        throw new TypeError("EncryptedCache cryptoKey must be non-extractable (extractable: false).");
+      }
+      this._cryptoKey = cryptoKey;
+      this._keyBytes = null;
+    } else if (keyBytes instanceof Uint8Array && keyBytes.byteLength === 32) {
+      this._cryptoKey = null;
+      this._keyBytes = new Uint8Array(keyBytes);
+    } else {
+      throw new TypeError(
+        "EncryptedCache requires a non-extractable AES-GCM CryptoKey or a 32-byte keyBytes.",
+      );
     }
-    this._keyBytes = new Uint8Array(keyBytes);
     this._adapter =
       adapter ?? (globalThis.indexedDB ? createIndexedDbAdapter(dbName) : createMemoryStoreAdapter());
+    this._maxEntries =
+      Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : DEFAULT_MAX_ENTRIES;
+    this._maxBytes =
+      Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : DEFAULT_MAX_BYTES;
+    this._lastTs = 0;
     this._wiped = false;
   }
 
@@ -123,30 +176,107 @@ export class EncryptedCache {
     }
   }
 
-  async setJson(entryKey, value) {
+  _nextTs(minExistingTs = 0) {
+    const base = Math.max(Date.now(), this._lastTs + 1, minExistingTs + 1);
+    this._lastTs = base;
+    return base;
+  }
+
+  async _getCryptoKey() {
     this._assertActive();
-    const aad = utf8Encode(`campfire-cache-v1:${entryKey}`);
+    if (this._cryptoKey) return this._cryptoKey;
+    if (!this._keyBytes) {
+      throw new Error("EncryptedCache key is unavailable.");
+    }
+    const key = await importAesKey(this._keyBytes, ["encrypt", "decrypt"]);
+    this._cryptoKey = key;
+    this._keyBytes.fill(0);
+    this._keyBytes = null;
+    return key;
+  }
+
+  async _evictIfNeeded() {
+    if (typeof this._adapter.keys !== "function") return;
+    const keys = await this._adapter.keys();
+    if (keys.length === 0) return;
+    const entries = [];
+    let totalBytes = 0;
+    for (const rawKey of keys) {
+      const key = String(rawKey);
+      const rec = await this._adapter.get(key);
+      if (!rec) continue;
+      const size =
+        typeof rec.size === "number" && Number.isFinite(rec.size) && rec.size >= 0
+          ? rec.size
+          : typeof rec.ciphertext === "string"
+            ? rec.ciphertext.length
+            : 0;
+      const ts = typeof rec.ts === "number" && Number.isFinite(rec.ts) ? rec.ts : 0;
+      entries.push({ key, ts, size });
+      totalBytes += size;
+    }
+    if (entries.length <= this._maxEntries && totalBytes <= this._maxBytes) {
+      return;
+    }
+    // Evict oldest entries first (lowest ts); deterministic tie-break by key.
+    entries.sort((a, b) => a.ts - b.ts || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    let remainingCount = entries.length;
+    for (const entry of entries) {
+      if (remainingCount <= this._maxEntries && totalBytes <= this._maxBytes) {
+        break;
+      }
+      await this._adapter.delete(entry.key);
+      remainingCount -= 1;
+      totalBytes -= entry.size;
+    }
+  }
+
+  async setJson(entryKey, value) {
+    const key = await this._getCryptoKey();
+    const keyStr = String(entryKey);
+    const aad = utf8Encode(`campfire-cache-v1:${keyStr}`);
     const payload = utf8Encode(JSON.stringify(value));
-    const { iv, ciphertext } = await aesGcmEncrypt(this._keyBytes, payload, aad);
-    // Persist strictly { iv, ciphertext } — zero plaintext metadata.
-    await this._adapter.put(String(entryKey), {
-      iv: toBase64(iv),
-      ciphertext: toBase64(ciphertext),
+    const { iv, ciphertext } = await aesGcmEncrypt(key, payload, aad);
+    const ivB64 = toBase64(iv);
+    const ctB64 = toBase64(ciphertext);
+    // Persist strictly { iv, ciphertext, ts, size } — zero plaintext metadata.
+    await this._adapter.put(keyStr, {
+      iv: ivB64,
+      ciphertext: ctB64,
+      ts: this._nextTs(),
+      size: ctB64.length,
     });
+    await this._evictIfNeeded();
   }
 
   async getJson(entryKey) {
-    this._assertActive();
-    const record = await this._adapter.get(String(entryKey));
+    const key = await this._getCryptoKey();
+    const keyStr = String(entryKey);
+    const record = await this._adapter.get(keyStr);
     if (!record) return null;
-    const aad = utf8Encode(`campfire-cache-v1:${entryKey}`);
+    const aad = utf8Encode(`campfire-cache-v1:${keyStr}`);
     const pt = await aesGcmDecrypt(
-      this._keyBytes,
+      key,
       fromBase64(record.iv),
       fromBase64(record.ciphertext),
       aad,
     );
-    return JSON.parse(utf8Decode(pt));
+    const parsed = JSON.parse(utf8Decode(pt));
+    if (typeof this._adapter.put === "function") {
+      const existingTs =
+        typeof record.ts === "number" && Number.isFinite(record.ts) ? record.ts : 0;
+      const size =
+        typeof record.size === "number" && Number.isFinite(record.size) && record.size >= 0
+          ? record.size
+          : record.ciphertext.length;
+      await this._adapter.put(keyStr, {
+        iv: record.iv,
+        ciphertext: record.ciphertext,
+        ts: this._nextTs(existingTs),
+        size,
+      });
+    }
+    return parsed;
   }
 
   async delete(entryKey) {
@@ -155,12 +285,12 @@ export class EncryptedCache {
   }
 
   async purgeUnreadable() {
-    this._assertActive();
+    const key = await this._getCryptoKey();
     if (typeof this._adapter.keys !== "function") return 0;
     const keys = await this._adapter.keys();
     let removed = 0;
-    for (const key of keys) {
-      const entryKey = String(key);
+    for (const rawKey of keys) {
+      const entryKey = String(rawKey);
       const record = await this._adapter.get(entryKey);
       if (!record || typeof record.iv !== "string" || typeof record.ciphertext !== "string") {
         await this._adapter.delete(entryKey);
@@ -170,7 +300,7 @@ export class EncryptedCache {
       try {
         const aad = utf8Encode(`campfire-cache-v1:${entryKey}`);
         await aesGcmDecrypt(
-          this._keyBytes,
+          key,
           fromBase64(record.iv),
           fromBase64(record.ciphertext),
           aad,
@@ -185,7 +315,11 @@ export class EncryptedCache {
 
   async wipe() {
     await this._adapter.clear();
-    this._keyBytes.fill(0);
+    if (this._keyBytes) {
+      this._keyBytes.fill(0);
+      this._keyBytes = null;
+    }
+    this._cryptoKey = null;
     this._wiped = true;
   }
 }

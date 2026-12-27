@@ -165,6 +165,28 @@ export async function generateAesKeyBytes() {
 }
 
 /**
+ * Derive a deterministic, non-extractable AES-256-GCM CryptoKey for the
+ * encrypted IndexedDB cache using HKDF-SHA384 over the user's 32-byte vaultKey
+ * and a server/user scope string. Zeroes intermediate key material in `finally`.
+ */
+export async function deriveCacheCryptoKey(vaultKeyBytes, scope = "default") {
+  if (!(vaultKeyBytes instanceof Uint8Array) || vaultKeyBytes.byteLength !== AES_KEY_BYTES) {
+    throw new TypeError(`vaultKeyBytes must be a ${AES_KEY_BYTES}-byte Uint8Array.`);
+  }
+  const info = utf8Encode(`campfire-web-idb-cache-v1|${String(scope || "default")}`);
+  let derived = null;
+  try {
+    derived = await hkdfSha384(vaultKeyBytes, new Uint8Array(0), info, AES_KEY_BYTES);
+    return await getSubtle().importKey("raw", derived, { name: "AES-GCM" }, false, [
+      "encrypt",
+      "decrypt",
+    ]);
+  } finally {
+    if (derived) zeroBytes(derived);
+  }
+}
+
+/**
  * Encrypt plaintext with AES-256-GCM and optional Associated Authenticated Data (AAD).
  */
 export async function aesGcmEncrypt(keyOrBytes, plaintext, aad = null, iv = null) {

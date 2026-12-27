@@ -266,6 +266,17 @@ export class CampfireWsClient {
     }
   }
 
+  subscribeChannel(channelId) {
+    if (!channelId) return false;
+    if (this._ws && this._ws.readyState === 1 && this._authenticated) {
+      this._ws.send(
+        JSON.stringify({ type: "subscribe_channel", channel_id: String(channelId) }),
+      );
+      return true;
+    }
+    return false;
+  }
+
   reauth(newToken) {
     if (!this._authenticated) return false;
     if (this._ws && this._ws.readyState === 1) {
