@@ -3548,6 +3548,12 @@ export class CampfireApp {
         this.state.messagesByChannel = createInitialMessages();
       }
     } else {
+      // Clear demo/preview seed state so live sessions never display fake friends, DMs, channels, or messages.
+      this.state.channels = [];
+      this.state.activeChannelId = null;
+      this.state.friends = [];
+      this.state.dms = [];
+      this.state.messagesByChannel = {};
       try {
         const info = await this.api.getServerInfo();
         this.state.aiAgentsEnabled = Boolean(info?.ai_agents_enabled);
@@ -3603,7 +3609,38 @@ export class CampfireApp {
           this.state.activeChannelId = this.state.channels[0].id;
         }
       } catch {
-        // Keep fallback UI state and inform user.
+        // Non-fatal if channel list is unavailable.
+      }
+      if (typeof this.api.listFriends === "function") {
+        try {
+          const friends = await this.api.listFriends();
+          if (Array.isArray(friends)) {
+            this.state.friends = friends.map((res) => {
+              const canonical = formatCanonicalHandle(
+                res?.peer_handle || res?.handle || res?.username || "",
+                res?.peer_domain || this.state.homeDomain,
+              );
+              const domain = sanitizePeerDomain(res?.peer_domain || extractHandleDomain(canonical));
+              const isRemote = isRemoteHandle(canonical, this.state.homeDomain);
+              return {
+                id: res?.peer_user_id || res?.id || canonical,
+                username: sanitizeRemoteDisplay(
+                  res?.display_name || res?.username || canonical.split("@")[0],
+                  64,
+                ),
+                handle: canonical,
+                home_domain: domain,
+                is_remote: isRemote,
+                isRemote,
+                status: res?.status || "accepted",
+                presence: res?.presence || "offline",
+                isBot: Boolean(res?.is_bot),
+              };
+            });
+          }
+        } catch {
+          // Non-fatal if friends list is unavailable.
+        }
       }
       try {
         const dms = await this.api.listDms();
