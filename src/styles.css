@@ -449,6 +449,38 @@ button.badge.ai-agent:hover:not(:disabled) {
   color: var(--cf-accent-hover);
 }
 
+/* Phase 10 Wave 4: Archived Channels & Imported Origin Attribution */
+.badge.archived {
+  border-color: var(--cf-warning);
+  background: var(--cf-bg-elevated);
+  color: var(--cf-warning);
+}
+
+.badge.archived-origin {
+  border-color: var(--cf-border);
+  background: var(--cf-code-bg);
+  color: var(--cf-text-muted);
+  font-weight: 500;
+}
+
+.badge.archived-origin.archived-origin-discord,
+.badge.archived-origin.archived-origin-matrix {
+  border-color: var(--cf-accent);
+  color: var(--cf-accent);
+}
+
+.composer-wrap.archived-readonly {
+  background: var(--cf-code-bg);
+}
+
+.composer-wrap.archived-readonly .composer-input:disabled {
+  background: var(--cf-bg-elevated);
+  color: var(--cf-text-muted);
+  border-color: var(--cf-border);
+  cursor: not-allowed;
+  opacity: 0.75;
+}
+
 .hearth-card {
   display: flex;
   flex-direction: column;

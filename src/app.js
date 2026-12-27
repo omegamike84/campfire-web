@@ -47,6 +47,8 @@ import {
   encryptChannelMessage,
   encryptDeviceLabel,
   encryptMessageEdit,
+  parseArchivedOrigin,
+  resolveDisplayedArchivedOrigin,
   signDeviceSelfSig,
   TRACE_AUDIO_MAX_DURATION_MS,
   unwrapCekEnvelope,
@@ -2541,17 +2543,23 @@ export class CampfireApp {
           const botNames = Array.isArray(chObj.bot_names) ? chObj.bot_names : (c.botNames ?? []);
           const botCount = Number(chObj.bot_count ?? botNames.length ?? c.botCount ?? 0);
           const hasBots = Boolean(chObj.has_bots ?? botCount > 0);
+          const isArchived =
+            chObj.is_archived !== undefined ? chObj.is_archived === true : c.is_archived === true;
           return {
             ...c,
             hasBots,
             botCount,
             botNames,
+            is_archived: isArchived,
             aiAgents: incomingAi !== null ? incomingAi : this._getChannelAiAgents(c),
           };
         });
         this.render(
           chId === this.state.activeChannelId
-            ? RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MESSAGES
+            ? RENDER_REGIONS.SIDEBAR |
+                RENDER_REGIONS.HEADER |
+                RENDER_REGIONS.MESSAGES |
+                RENDER_REGIONS.COMPOSER
             : RENDER_REGIONS.SIDEBAR,
         );
       }
@@ -3576,6 +3584,10 @@ export class CampfireApp {
       msg.toyEvent = payloadObj.toy_event;
     } else if (kind === "toy_event" && payloadObj.event) {
       msg.toyEvent = payloadObj.event;
+    }
+    const archivedOrigin = parseArchivedOrigin(res.archived_origin ?? payloadObj.archived_origin);
+    if (archivedOrigin) {
+      msg.archived_origin = archivedOrigin;
     }
     if (payloadObj.embed && typeof payloadObj.embed === "object") {
       msg.embed = payloadObj.embed;
@@ -4683,6 +4695,7 @@ export class CampfireApp {
         botCount: 0,
         botNames: [],
         aiAgents: [],
+        is_archived: c.is_archived === true,
         unread: 0,
         epoch: Number(c.current_key_epoch ?? 1),
       }));
@@ -5187,6 +5200,7 @@ export class CampfireApp {
               botCount,
               botNames,
               aiAgents,
+              is_archived: c.is_archived === true,
               unread: Number(c.unread_count || 0),
               epoch: Number(c.current_key_epoch || 1),
             };
@@ -5470,6 +5484,11 @@ export class CampfireApp {
   }
 
   async submitComposer() {
+    const activeChannel = this.state.channels.find((c) => c.id === this.state.activeChannelId) ?? null;
+    if (activeChannel?.is_archived === true) {
+      this.setNotice("warning", "This channel is archived and read-only.");
+      return;
+    }
     const raw = this.state.composerText.trim();
     if (!raw) return;
 
@@ -5632,6 +5651,11 @@ export class CampfireApp {
     const msgId = String(messageId || "");
     const body = String(newBody ?? "").trim();
     if (!chId || !msgId) return null;
+    const targetChannel = this.state.channels.find((c) => c.id === chId) ?? null;
+    if (targetChannel?.is_archived === true) {
+      this.setNotice("warning", "Cannot edit message: this channel is archived and read-only.");
+      return null;
+    }
     if (!body) {
       this.setNotice("warning", "Edited message cannot be empty.");
       return null;
@@ -7089,6 +7113,7 @@ export class CampfireApp {
                 );
               })(),
               !isGuest && ch.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
+              ch.is_archived === true ? el("span", { className: "badge archived" }, ["[Archived]"]) : null,
               ch.unread > 0 ? el("span", { className: "badge unread" }, [String(ch.unread)]) : null,
             ]),
           ],
@@ -7497,6 +7522,10 @@ export class CampfireApp {
             .map((a) => `${a.attachment_id}:${a.ciphertext_byte_size}:${a.origin_domain || ""}`)
             .join(",")
         : "";
+    const archivedOrigin = resolveDisplayedArchivedOrigin(m, activeChannel);
+    const archivedSig = archivedOrigin
+      ? `${archivedOrigin.source}|${archivedOrigin.original_author}|${archivedOrigin.original_author_name}|${archivedOrigin.original_timestamp}|${archivedOrigin.original_message_id}`
+      : "";
     return JSON.stringify([
       m.id ?? "",
       m.edited_at ?? "",
@@ -7518,6 +7547,8 @@ export class CampfireApp {
       pollSig,
       reactionsSig,
       attachmentsSig,
+      activeChannel?.is_archived === true,
+      archivedSig,
     ]);
   }
 
@@ -7534,11 +7565,41 @@ export class CampfireApp {
     const isToyEvent = m.kind === "toy_event";
     const toyValidation = isToyEvent && m.toyEvent ? validateToyEvent(m.toyEvent) : null;
     const aiAgent = this._resolveAiAgentForMessage(m, activeChannel);
+    const archivedOrigin = resolveDisplayedArchivedOrigin(m, activeChannel);
+    const archivedOriginEl = archivedOrigin
+      ? (() => {
+          const sourceLabel = archivedOrigin.source === "matrix" ? "Matrix" : "Discord";
+          const originAuthor = sanitizeRemoteDisplay(
+            archivedOrigin.original_author_name || archivedOrigin.original_author || "",
+            64,
+          );
+          const originHandle = sanitizeRemoteDisplay(archivedOrigin.original_author || "", 64);
+          const pillLabel = originAuthor
+            ? `[Archived · ${sourceLabel}] ${originAuthor}`
+            : `[Archived · ${sourceLabel}]`;
+          const tooltipParts = [`Imported from ${sourceLabel}`];
+          if (originHandle && originHandle !== originAuthor) {
+            tooltipParts.push(originHandle);
+          }
+          if (archivedOrigin.original_timestamp) {
+            tooltipParts.push(archivedOrigin.original_timestamp);
+          }
+          return el(
+            "span",
+            {
+              className: `badge archived-origin archived-origin-${archivedOrigin.source}`,
+              title: tooltipParts.join(" · "),
+            },
+            [pillLabel],
+          );
+        })()
+      : null;
     return el("div", { className: isMention ? "message-row mention" : "message-row" }, [
       makeAvatarNode(m.author, selfAvatar),
       el("div", { className: "message-body" }, [
         el("div", { className: "message-meta" }, [
           el("span", { className: "message-author" }, [sanitizeRemoteDisplay(m.author, 64)]),
+          archivedOriginEl,
           isVisitor
             ? el("span", { className: "badge visitor" }, [
                 formatVisitorBadge(m.homeDomain || m.home_domain || extractHandleDomain(m.handle)),
@@ -8942,6 +9003,7 @@ export class CampfireApp {
           ["☰"],
         ),
         el("span", { className: "pane-title" }, [headerTitle]),
+        ch?.is_archived === true ? el("span", { className: "badge archived" }, ["[Archived]"]) : null,
         ...(!this.state.guestMode
           ? channelAiAgents.map((agent) =>
               el(
@@ -9204,6 +9266,7 @@ export class CampfireApp {
         this.renderCommandPopupOnly(composerPopupHost);
       },
     });
+    const composerSendBtn = el("button", { type: "submit", className: "primary" }, ["Send"]);
     const composerWrap = el("div", { className: "composer-wrap" }, [
       composerPopupHost,
       el(
@@ -9215,7 +9278,7 @@ export class CampfireApp {
             this.submitComposer();
           },
         },
-        [composerInput, el("button", { type: "submit", className: "primary" }, ["Send"])],
+        [composerInput, composerSendBtn],
       ),
     ]);
 
@@ -9296,7 +9359,9 @@ export class CampfireApp {
       messageListEl,
       toysHost,
       composerPopupHost,
+      composerWrap,
       composerInput,
+      composerSendBtn,
       rightRailEl,
       railTitleEl,
       railScrollEl,
@@ -9417,12 +9482,25 @@ export class CampfireApp {
   _patchComposer() {
     const ws = this._shell?.workspace;
     if (!ws) return;
+    const activeChannel = this.state.channels.find((c) => c.id === this.state.activeChannelId) ?? null;
+    const isArchived = activeChannel?.is_archived === true;
     syncInputValue(ws.composerInput, this.state.composerText);
     ws.composerInput.setAttribute(
       "placeholder",
-      "Message (supports /commands, **bold**, `code`, links)…",
+      isArchived
+        ? "Archived channel (read-only)"
+        : "Message (supports /commands, **bold**, `code`, links)…",
     );
-    ws.composerInput.disabled = false;
+    ws.composerInput.disabled = isArchived;
+    if (ws.composerSendBtn) {
+      ws.composerSendBtn.disabled = isArchived;
+    }
+    if (ws.composerWrap) {
+      ws.composerWrap.className = isArchived ? "composer-wrap archived-readonly" : "composer-wrap";
+    }
+    if (isArchived) {
+      this.state.commandMatches = [];
+    }
     this.renderCommandPopupOnly(ws.composerPopupHost);
   }
 

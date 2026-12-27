@@ -51,7 +51,13 @@ export const TRACE_SIG_DOMAIN = "campfire-trace-sig-v1|";
 export const TRACE_META_MIN_BYTES = 16;
 export const TRACE_META_MAX_BYTES = 4096;
 export const TRACE_AUDIO_MAX_DURATION_MS = 15000;
+export const ARCHIVED_ORIGIN_MAX_AUTHOR_LEN = 128;
+export const ARCHIVED_ORIGIN_MAX_NAME_LEN = 128;
+export const ARCHIVED_ORIGIN_MAX_TIMESTAMP_LEN = 64;
+export const ARCHIVED_ORIGIN_MAX_ID_LEN = 128;
 
+const ARCHIVED_ORIGIN_SOURCES = new Set(["discord", "matrix"]);
+const ARCHIVED_ORIGIN_CONTROL_RE = /[\u0000-\u001f\u007f]/g;
 const TRACE_ALLOWED_KINDS = new Set(["pin_note", "pin_image", "audio_postcard"]);
 const TRACE_ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const TRACE_SHA384_HEX_RE = /^[0-9a-f]{96}$/;
@@ -1160,6 +1166,40 @@ export async function decryptTraceBlob({
   }
 }
 
+function sanitizeArchivedField(value, maxLen) {
+  if (typeof value !== "string") return "";
+  const cleaned = value.replace(ARCHIVED_ORIGIN_CONTROL_RE, "").trim();
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+export function parseArchivedOrigin(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const source = typeof raw.source === "string" ? raw.source.trim().toLowerCase() : "";
+  if (!ARCHIVED_ORIGIN_SOURCES.has(source)) {
+    return null;
+  }
+  return {
+    source,
+    original_author: sanitizeArchivedField(raw.original_author, ARCHIVED_ORIGIN_MAX_AUTHOR_LEN),
+    original_author_name: sanitizeArchivedField(raw.original_author_name, ARCHIVED_ORIGIN_MAX_NAME_LEN),
+    original_timestamp: sanitizeArchivedField(raw.original_timestamp, ARCHIVED_ORIGIN_MAX_TIMESTAMP_LEN),
+    original_message_id: sanitizeArchivedField(raw.original_message_id, ARCHIVED_ORIGIN_MAX_ID_LEN),
+  };
+}
+
+export function resolveDisplayedArchivedOrigin(message, channel) {
+  if (!channel || channel.is_archived !== true) {
+    return null;
+  }
+  if (!message || typeof message !== "object") {
+    return null;
+  }
+  const rawOrigin = message.archived_origin ?? message.payload?.archived_origin ?? null;
+  return parseArchivedOrigin(rawOrigin);
+}
+
 function serializeMessagePayload(payloadObj) {
   if (typeof payloadObj === "string") {
     return utf8Encode(JSON.stringify({ v: 1, kind: "text", body: payloadObj }));
@@ -1392,7 +1432,30 @@ export async function decryptAndVerifyMessage({ rawMessage, channelId, cek, send
       } else {
         text = rawText;
       }
-      return { ok: true, deleted: false, edited, verified: true, payload, text, kind };
+      const hasRawOrigin = Object.prototype.hasOwnProperty.call(payload, "archived_origin");
+      const archivedOrigin = hasRawOrigin ? parseArchivedOrigin(payload.archived_origin) : null;
+      let outPayload = payload;
+      if (hasRawOrigin) {
+        outPayload = { ...payload };
+        if (archivedOrigin) {
+          outPayload.archived_origin = archivedOrigin;
+        } else {
+          delete outPayload.archived_origin;
+        }
+      }
+      const result = {
+        ok: true,
+        deleted: false,
+        edited,
+        verified: true,
+        payload: outPayload,
+        text,
+        kind,
+      };
+      if (archivedOrigin) {
+        result.archived_origin = archivedOrigin;
+      }
+      return result;
     }
 
     return {
