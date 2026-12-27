@@ -901,4 +901,54 @@ export class CampfireApiClient {
       body: {},
     });
   }
+
+  // --- Phase 10 Wave 2: "Campfire Lit" Gathering Rituals & Zero-Metadata WebPush ---
+  getHearthStatus() {
+    return this.request("/api/v1/hearth/status");
+  }
+
+  lightSpark(payload = {}) {
+    return this.request("/api/v1/hearth/sparks", {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
+
+  extinguishSpark() {
+    return this.request("/api/v1/hearth/sparks/me", {
+      method: "DELETE",
+    });
+  }
+
+  getVapidPublicKey() {
+    return this.request("/api/v1/push/vapid-public-key");
+  }
+
+  getNotificationPreferences() {
+    return this.request("/api/v1/notifications/preferences");
+  }
+
+  updateNotificationPreferences(payload = {}) {
+    return this.request("/api/v1/notifications/preferences", {
+      method: "PUT",
+      body: payload ?? {},
+    });
+  }
+
+  listPushSubscriptions() {
+    return this.request("/api/v1/push/subscriptions");
+  }
+
+  registerPushSubscription(payload = {}) {
+    return this.request("/api/v1/push/subscriptions", {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
+
+  deletePushSubscription(subId) {
+    return this.request(`/api/v1/push/subscriptions/${encodeURIComponent(subId)}`, {
+      method: "DELETE",
+    });
+  }
 }

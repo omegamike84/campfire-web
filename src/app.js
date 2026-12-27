@@ -41,6 +41,7 @@ import {
   decryptAndVerifyMessage,
   deriveMek,
   derivePasswordKeys,
+  encryptAndSignSparkNote,
   encryptChannelMessage,
   encryptDeviceLabel,
   encryptMessageEdit,
@@ -48,6 +49,7 @@ import {
   unwrapCekEnvelope,
   unwrapVault,
   VAULT_AAD_PASSWORD,
+  verifyAndDecryptSparkNote,
   verifyDeviceSelfSig,
   wrapCekEnvelope,
 } from "./e2ee_protocol.js";
@@ -128,6 +130,222 @@ const HYBRID_KEM_PUB_LEN = 1216;
 const HYBRID_KEM_PRIV_LEN = 2432;
 const HYBRID_SIG_PRIV_LEN = 4064;
 const HYDRATE_COOLDOWN_MS = 5000;
+const HH_MM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+export const ZERO_METADATA_PUSH_COPY =
+  "Zero-metadata privacy: push relays only receive an opaque wakeup tickle — zero sender handles, channel names, or message text ever leave your server.";
+
+export const DEFAULT_NOTIFICATION_PREFS = Object.freeze({
+  enabled: false,
+  campfire_lit_threshold: 2,
+  quiet_hours_enabled: false,
+  quiet_hours_start: "22:00",
+  quiet_hours_end: "08:00",
+  spark_alerts: true,
+  campfire_lit_alerts: true,
+  muted_channel_ids: [],
+});
+
+export function createEmptyHearthState() {
+  return {
+    campfireLit: false,
+    litChannels: [],
+    activeSparks: [],
+    mySparkId: null,
+    mySparkChannelId: null,
+    threshold: 2,
+  };
+}
+
+export function urlBase64ToUint8Array(base64UrlString) {
+  const s = String(base64UrlString ?? "").trim();
+  if (!s) {
+    throw new Error("VAPID public key is empty.");
+  }
+  return fromBase64(s);
+}
+
+export function validateUnifiedPushEndpoint(rawUrl) {
+  const trimmed = String(rawUrl ?? "").trim();
+  if (!trimmed) {
+    throw new Error("UnifiedPush endpoint URL is required.");
+  }
+  const safe = sanitizeUrl(trimmed);
+  if (!safe) {
+    throw new Error("UnifiedPush endpoint must be a valid https:// URL.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(safe);
+  } catch {
+    throw new Error("UnifiedPush endpoint must be a valid https:// URL.");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("UnifiedPush endpoint must use https://.");
+  }
+  if (parsed.username || parsed.password || parsed.hash) {
+    throw new Error("UnifiedPush endpoint must not include credentials or URL fragments.");
+  }
+  return parsed.toString();
+}
+
+export function normalizeSpark(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const sparkId = String(raw.spark_id ?? raw.id ?? "").trim().toLowerCase();
+  const channelId = String(raw.channel_id ?? "").trim().toLowerCase();
+  const userId = String(raw.user_id ?? "").trim().toLowerCase();
+  if (!sparkId && !userId) return null;
+  const username = sanitizeRemoteDisplay(
+    raw.display_name || raw.username || raw.handle || (userId ? userId.slice(0, 8) : "camper"),
+    64,
+  );
+  const noteCiphertext = String(raw.note_ciphertext ?? raw.ciphertext ?? raw.ciphertext_b64 ?? "");
+  const noteNonce = String(raw.note_nonce ?? raw.nonce ?? raw.nonce_b64 ?? "");
+  const noteSig = String(raw.note_sig ?? raw.sender_sig ?? raw.sender_sig_b64 ?? "");
+  const hasEncryptedNote = Boolean(noteCiphertext && noteNonce && noteSig);
+  const epoch = Number.isInteger(Number(raw.epoch ?? raw.note_epoch))
+    ? Math.max(1, Number(raw.epoch ?? raw.note_epoch))
+    : 1;
+  return {
+    spark_id: sparkId,
+    channel_id: channelId,
+    user_id: userId,
+    username,
+    epoch,
+    ttl_minutes: Number(raw.ttl_minutes ?? 20) || 20,
+    expires_at: typeof raw.expires_at === "string" ? raw.expires_at : "",
+    note_nonce: noteNonce,
+    note_ciphertext: noteCiphertext,
+    note_sig: noteSig,
+    hasEncryptedNote,
+    decryptedNote: typeof raw.decryptedNote === "string" ? raw.decryptedNote : "",
+    noteVerified: Boolean(raw.noteVerified),
+  };
+}
+
+export function normalizeHearthStatus(raw, selfUserId = null) {
+  if (!raw || typeof raw !== "object") return createEmptyHearthState();
+  const rawSparks = Array.isArray(raw.active_sparks)
+    ? raw.active_sparks
+    : Array.isArray(raw.sparks)
+      ? raw.sparks
+      : [];
+  const activeSparks = rawSparks.map(normalizeSpark).filter(Boolean);
+  const rawLitChannels = Array.isArray(raw.lit_channels) ? raw.lit_channels : [];
+  const litChannels = rawLitChannels
+    .map((entry) => {
+      if (typeof entry === "string") {
+        return { channel_id: entry.trim().toLowerCase(), count: 0 };
+      }
+      if (!entry || typeof entry !== "object") return null;
+      const cid = String(entry.channel_id ?? entry.id ?? "").trim().toLowerCase();
+      if (!cid) return null;
+      return {
+        channel_id: cid,
+        count: Number(entry.count ?? entry.participant_count ?? 0) || 0,
+      };
+    })
+    .filter(Boolean);
+  const selfNorm = selfUserId ? String(selfUserId).trim().toLowerCase() : "";
+  const mine = selfNorm ? activeSparks.find((s) => s.user_id === selfNorm) : null;
+  const threshold = Math.min(16, Math.max(2, Number(raw.threshold ?? raw.campfire_lit_threshold ?? 2) || 2));
+  const campfireLit = Boolean(raw.campfire_lit ?? raw.lit ?? litChannels.length > 0);
+  return {
+    campfireLit,
+    litChannels,
+    activeSparks,
+    mySparkId: mine?.spark_id ?? null,
+    mySparkChannelId: mine?.channel_id ?? null,
+    threshold,
+  };
+}
+
+export async function subscribeWebPushWithVapid({ api, registration, vapidPublicKey = null }) {
+  if (!api || typeof api.registerPushSubscription !== "function") {
+    throw new Error("Push API client is unavailable.");
+  }
+  if (!registration?.pushManager || typeof registration.pushManager.subscribe !== "function") {
+    throw new Error("Browser PushManager is unavailable in this environment.");
+  }
+  let keyB64 = typeof vapidPublicKey === "string" ? vapidPublicKey.trim() : "";
+  if (!keyB64) {
+    const keyRes = await api.getVapidPublicKey();
+    keyB64 = String(keyRes?.public_key ?? keyRes?.vapid_public_key ?? "").trim();
+  }
+  if (!keyB64) {
+    throw new Error("Server did not return a VAPID public key.");
+  }
+  const applicationServerKey = urlBase64ToUint8Array(keyB64);
+  const subscription = await registration.pushManager.subscribe({
+    userVisibleOnly: true,
+    applicationServerKey,
+  });
+  const json = typeof subscription?.toJSON === "function" ? subscription.toJSON() : subscription;
+  const endpoint = String(json?.endpoint ?? "").trim();
+  if (!endpoint) {
+    throw new Error("Push subscription did not return an endpoint.");
+  }
+  const payload = {
+    kind: "webpush",
+    endpoint,
+    keys: {
+      p256dh: String(json?.keys?.p256dh ?? ""),
+      auth: String(json?.keys?.auth ?? ""),
+    },
+  };
+  const saved = await api.registerPushSubscription(payload);
+  return { vapidPublicKey: keyB64, subscription, saved };
+}
+
+export async function unsubscribeWebPush({ api, registration = null, subscriptionId = null }) {
+  let browserUnsubscribed = false;
+  if (registration?.pushManager && typeof registration.pushManager.getSubscription === "function") {
+    const existing = await registration.pushManager.getSubscription();
+    if (existing && typeof existing.unsubscribe === "function") {
+      browserUnsubscribed = Boolean(await existing.unsubscribe());
+    }
+  }
+  let serverDeleted = false;
+  if (subscriptionId && api && typeof api.deletePushSubscription === "function") {
+    await api.deletePushSubscription(subscriptionId);
+    serverDeleted = true;
+  }
+  return { browserUnsubscribed, serverDeleted };
+}
+
+function generateUuidV4() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID().toLowerCase();
+  }
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function sanitizeNotificationPrefs(raw, fallback = DEFAULT_NOTIFICATION_PREFS) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const threshold = Number.parseInt(
+    String(src.campfire_lit_threshold ?? fallback.campfire_lit_threshold ?? 2),
+    10,
+  );
+  const start = String(src.quiet_hours_start ?? fallback.quiet_hours_start ?? "22:00");
+  const end = String(src.quiet_hours_end ?? fallback.quiet_hours_end ?? "08:00");
+  return {
+    enabled: Boolean(src.enabled ?? fallback.enabled),
+    campfire_lit_threshold: Number.isFinite(threshold) ? Math.min(16, Math.max(2, threshold)) : 2,
+    quiet_hours_enabled: Boolean(src.quiet_hours_enabled ?? fallback.quiet_hours_enabled),
+    quiet_hours_start: HH_MM_RE.test(start) ? start : "22:00",
+    quiet_hours_end: HH_MM_RE.test(end) ? end : "08:00",
+    spark_alerts: Boolean(src.spark_alerts ?? fallback.spark_alerts ?? true),
+    campfire_lit_alerts: Boolean(src.campfire_lit_alerts ?? fallback.campfire_lit_alerts ?? true),
+    muted_channel_ids: Array.isArray(src.muted_channel_ids)
+      ? src.muted_channel_ids.map((id) => String(id).trim().toLowerCase()).filter(Boolean)
+      : [...(fallback.muted_channel_ids ?? [])],
+  };
+}
 
 export const FEDERATION_ERROR_MESSAGES = Object.freeze({
   friend_acceptance_required:
@@ -687,6 +905,11 @@ export class CampfireApp {
     this._p2pSessions = new Map();
     this._rtcPeerConnectionImpl = null;
     this._pendingFileInputDm = null;
+    this._onSwMessage = (event) => {
+      if (event?.data?.type === "campfire_push_wakeup") {
+        void this.handlePushWakeupMessage(event.data);
+      }
+    };
 
     this.state = {
       view: "auth", // "auth" | "workspace"
@@ -757,6 +980,18 @@ export class CampfireApp {
       campsiteLoading: false,
       campsiteError: "",
       campsiteTotal: 0,
+      hearthStatus: createEmptyHearthState(),
+      sparkDraftNote: "",
+      sparkDraftTtlMinutes: "20",
+      sparkDraftChannelId: "",
+      sparkBusy: false,
+      notificationPrefs: sanitizeNotificationPrefs(DEFAULT_NOTIFICATION_PREFS),
+      pushSubscriptions: [],
+      pushStatus: "idle", // "idle" | "subscribed" | "unsupported" | "error"
+      pushError: "",
+      unifiedPushDraftUrl: "",
+      vapidPublicKey: "",
+      pushBusy: false,
     };
     this._campsiteCanvas = null;
     this._lastCampsiteNodes = [];
@@ -936,6 +1171,14 @@ export class CampfireApp {
       this._shell.virtualList.destroy();
       this._shell.virtualList = null;
     }
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.serviceWorker &&
+      typeof navigator.serviceWorker.removeEventListener === "function" &&
+      this._onSwMessage
+    ) {
+      navigator.serviceWorker.removeEventListener("message", this._onSwMessage);
+    }
     this._campsiteCanvas = null;
     this._lastCampsiteNodes = [];
     if (this._shell) {
@@ -948,11 +1191,455 @@ export class CampfireApp {
 
   registerServiceWorker() {
     if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+      if (typeof navigator.serviceWorker.addEventListener === "function" && this._onSwMessage) {
+        navigator.serviceWorker.addEventListener("message", this._onSwMessage);
+      }
       navigator.serviceWorker
         .register("/sw.js", { type: "module" })
         .catch(() => {
           // Non-fatal in dev or unsupported contexts.
         });
+    }
+  }
+
+  async handlePushWakeupMessage(_data) {
+    if (this._destroyed || this.state.demoMode || this.state.guestMode) return;
+    if (!this.api?.getAccessToken?.()) return;
+    await Promise.allSettled([this.refreshHearthStatus(), this.refreshReadStates()]);
+  }
+
+  async refreshReadStates() {
+    if (this._destroyed || this.state.demoMode || this.state.guestMode) return;
+    if (!this.api?.getAccessToken?.() || typeof this.api.listReadStates !== "function") return;
+    try {
+      const res = await this.api.listReadStates();
+      const items = Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : [];
+      if (!items.length) return;
+      const unreadByChannel = new Map();
+      for (const entry of items) {
+        if (!entry?.channel_id) continue;
+        unreadByChannel.set(String(entry.channel_id), Math.max(0, Number(entry.unread_count ?? 0) || 0));
+      }
+      if (!unreadByChannel.size) return;
+      this.state.channels = this.state.channels.map((ch) =>
+        unreadByChannel.has(ch.id) ? { ...ch, unread: unreadByChannel.get(ch.id) } : ch,
+      );
+      this.state.dms = this.state.dms.map((dm) =>
+        unreadByChannel.has(dm.channelId) ? { ...dm, unread: unreadByChannel.get(dm.channelId) } : dm,
+      );
+      this.render(RENDER_REGIONS.SIDEBAR);
+    } catch {
+      // Non-fatal when read-states endpoint is unavailable.
+    }
+  }
+
+  async _decryptSparkNoteIfPossible(spark) {
+    if (!spark || !spark.hasEncryptedNote) return spark;
+    const cekEntry = this._getCek(spark.channel_id, spark.epoch) ?? this._getLatestCek(spark.channel_id);
+    const cek = cekEntry instanceof Uint8Array ? cekEntry : cekEntry?.cek ?? null;
+    if (!(cek instanceof Uint8Array)) return spark;
+
+    let senderPub = null;
+    const userEntry = this.state.usersById[spark.user_id];
+    const cachedPubB64 = userEntry?.ik_sig_pub ?? userEntry?.ik_sig_pub_b64 ?? null;
+    if (typeof cachedPubB64 === "string" && cachedPubB64) {
+      try {
+        senderPub = fromBase64(cachedPubB64);
+      } catch {
+        senderPub = null;
+      }
+    }
+    if (!senderPub && typeof this.api.listUserKeys === "function" && spark.user_id) {
+      try {
+        const keys = await this.api.listUserKeys(spark.user_id);
+        const list = Array.isArray(keys) ? keys : Array.isArray(keys?.devices) ? keys.devices : [];
+        const dev = list.find((d) => typeof (d?.ik_sig_pub ?? d?.ik_sig_pub_b64) === "string");
+        const pubB64 = dev?.ik_sig_pub ?? dev?.ik_sig_pub_b64 ?? "";
+        if (pubB64) {
+          senderPub = fromBase64(pubB64);
+        }
+      } catch {
+        senderPub = null;
+      }
+    }
+    if (!senderPub) return spark;
+
+    const res = await verifyAndDecryptSparkNote({
+      spark,
+      channelId: spark.channel_id,
+      sparkId: spark.spark_id,
+      userId: spark.user_id,
+      epoch: spark.epoch,
+      cek,
+      senderIkSigPub: senderPub,
+    });
+    if (res.ok && res.verified) {
+      return { ...spark, decryptedNote: res.note, noteVerified: true };
+    }
+    return { ...spark, decryptedNote: "", noteVerified: false };
+  }
+
+  async refreshHearthStatus() {
+    if (this._destroyed || this.state.demoMode || this.state.guestMode) return;
+    if (!this.api?.getAccessToken?.() || typeof this.api.getHearthStatus !== "function") return;
+    try {
+      const raw = await this.api.getHearthStatus();
+      const next = normalizeHearthStatus(raw, this.state.user?.id);
+      const decryptedSparks = await Promise.all(
+        next.activeSparks.map((s) => this._decryptSparkNoteIfPossible(s)),
+      );
+      if (this._destroyed) return;
+      this.state.hearthStatus = { ...next, activeSparks: decryptedSparks };
+      this.render(
+        RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          (this.state.modal === "spark" ? RENDER_REGIONS.MODAL : 0),
+      );
+    } catch {
+      // Non-fatal if hearth endpoint is unavailable on older servers.
+    }
+  }
+
+  openSparkModal() {
+    const defaultCh =
+      this.state.channels.find((c) => c.id === this.state.activeChannelId)?.id ||
+      this.state.channels[0]?.id ||
+      "";
+    this.state.sparkDraftChannelId = defaultCh;
+    this.state.modal = "spark";
+    this.render(RENDER_REGIONS.MODAL);
+  }
+
+  async lightSpark({ channelId = null, noteText = null, ttlMinutes = null } = {}) {
+    if (this.state.guestMode) return false;
+    const chId = String(
+      channelId ?? this.state.sparkDraftChannelId ?? this.state.activeChannelId ?? this.state.channels[0]?.id ?? "",
+    )
+      .trim()
+      .toLowerCase();
+    const note = String(noteText ?? this.state.sparkDraftNote ?? "").trim().slice(0, 140);
+    const ttl = Math.min(120, Math.max(5, Number(ttlMinutes ?? this.state.sparkDraftTtlMinutes ?? 20) || 20));
+    if (!chId) {
+      this.setNotice("warning", "Select a channel before lighting a spark.");
+      return false;
+    }
+
+    const ch = this.state.channels.find((c) => String(c.id).toLowerCase() === chId);
+    const epoch = Math.max(1, Number(ch?.epoch ?? 1) || 1);
+    const selfId = String(this.state.user?.id ?? "local-user").trim().toLowerCase();
+    const sparkId = generateUuidV4();
+
+    if (this.state.demoMode) {
+      const spark = normalizeSpark({
+        spark_id: sparkId,
+        channel_id: chId,
+        user_id: selfId,
+        username: this.state.user?.username || "you",
+        epoch,
+        ttl_minutes: ttl,
+        decryptedNote: note,
+        noteVerified: Boolean(note),
+      });
+      const others = this.state.hearthStatus.activeSparks.filter((s) => s.user_id !== selfId);
+      this.state.hearthStatus = {
+        ...this.state.hearthStatus,
+        activeSparks: [spark, ...others],
+        mySparkId: sparkId,
+        mySparkChannelId: chId,
+      };
+      this.state.sparkDraftNote = "";
+      this.state.modal = null;
+      this.setNotice("success", `Spark lit for ${ttl}m in #${ch?.name || "channel"}.`);
+      this.render(RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MODAL);
+      return true;
+    }
+
+    const payload = {
+      spark_id: sparkId,
+      channel_id: chId,
+      ttl_minutes: ttl,
+    };
+
+    if (note) {
+      const cek = this._getCek(ch?.id ?? chId, epoch) ?? this._getLatestCek(ch?.id ?? chId)?.cek ?? null;
+      if (!(cek instanceof Uint8Array) || !this._e2ee?.ikSigPriv) {
+        this.setNotice(
+          "danger",
+          "Cannot encrypt Spark note: channel CEK or post-quantum signing key is unavailable (fail-closed).",
+        );
+        return false;
+      }
+      const enc = await encryptAndSignSparkNote({
+        channelId: chId,
+        sparkId,
+        userId: selfId,
+        epoch,
+        note,
+        cek,
+        ikSigPriv: this._e2ee.ikSigPriv,
+      });
+      payload.epoch = enc.epoch;
+      payload.note_nonce = enc.nonce;
+      payload.note_ciphertext = enc.ciphertext;
+      payload.note_sig = enc.sender_sig;
+    }
+
+    this.state.sparkBusy = true;
+    this.render(RENDER_REGIONS.MODAL);
+    try {
+      const res = await this.api.lightSpark(payload);
+      const normalized = normalizeSpark({
+        ...(res && typeof res === "object" ? res : {}),
+        spark_id: res?.spark_id ?? sparkId,
+        channel_id: res?.channel_id ?? chId,
+        user_id: res?.user_id ?? selfId,
+        username: this.state.user?.username || "you",
+        epoch: res?.epoch ?? epoch,
+        ttl_minutes: res?.ttl_minutes ?? ttl,
+        decryptedNote: note,
+        noteVerified: Boolean(note),
+      });
+      const others = this.state.hearthStatus.activeSparks.filter(
+        (s) => s.user_id !== selfId && s.spark_id !== normalized.spark_id,
+      );
+      this.state.hearthStatus = {
+        ...this.state.hearthStatus,
+        activeSparks: [normalized, ...others],
+        mySparkId: normalized.spark_id,
+        mySparkChannelId: normalized.channel_id,
+      };
+      this.state.sparkDraftNote = "";
+      this.state.modal = null;
+      this.setNotice("success", `Spark lit for ${ttl}m.`);
+      this.render(RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.MODAL);
+      return true;
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to light spark.");
+      return false;
+    } finally {
+      this.state.sparkBusy = false;
+      if (this.state.modal === "spark") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async extinguishSpark() {
+    if (this.state.guestMode) return false;
+    const selfId = String(this.state.user?.id ?? "local-user").trim().toLowerCase();
+    const mySparkId = this.state.hearthStatus.mySparkId;
+    if (!this.state.demoMode && typeof this.api.extinguishSpark === "function") {
+      try {
+        await this.api.extinguishSpark();
+      } catch (err) {
+        this.setNotice("danger", err?.message || "Failed to extinguish spark.");
+        return false;
+      }
+    }
+    this.state.hearthStatus = {
+      ...this.state.hearthStatus,
+      activeSparks: this.state.hearthStatus.activeSparks.filter(
+        (s) => s.spark_id !== mySparkId && s.user_id !== selfId,
+      ),
+      mySparkId: null,
+      mySparkChannelId: null,
+    };
+    this.setNotice("success", "Spark extinguished.");
+    this.render(
+      RENDER_REGIONS.SIDEBAR |
+        RENDER_REGIONS.HEADER |
+        (this.state.modal === "spark" ? RENDER_REGIONS.MODAL : 0),
+    );
+    return true;
+  }
+
+  async refreshNotificationSettings() {
+    if (this._destroyed || this.state.demoMode || this.state.guestMode) return;
+    if (!this.api?.getAccessToken?.()) return;
+    this.state.pushBusy = true;
+    this.state.pushError = "";
+    try {
+      const [prefsRes, subsRes, vapidRes] = await Promise.allSettled([
+        this.api.getNotificationPreferences(),
+        this.api.listPushSubscriptions(),
+        this.api.getVapidPublicKey(),
+      ]);
+      if (this._destroyed) return;
+      if (prefsRes.status === "fulfilled" && prefsRes.value) {
+        this.state.notificationPrefs = sanitizeNotificationPrefs(prefsRes.value, this.state.notificationPrefs);
+      }
+      if (subsRes.status === "fulfilled") {
+        const list = Array.isArray(subsRes.value)
+          ? subsRes.value
+          : Array.isArray(subsRes.value?.items)
+            ? subsRes.value.items
+            : [];
+        this.state.pushSubscriptions = list;
+        this.state.pushStatus = list.length > 0 ? "subscribed" : "idle";
+      }
+      if (vapidRes.status === "fulfilled" && vapidRes.value) {
+        this.state.vapidPublicKey = String(
+          vapidRes.value.public_key ?? vapidRes.value.vapid_public_key ?? "",
+        ).trim();
+      }
+    } catch (err) {
+      this.state.pushError = err?.message || "Failed to load notification settings.";
+    } finally {
+      this.state.pushBusy = false;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async saveNotificationPreferences(patch = {}) {
+    const nextPrefs = sanitizeNotificationPrefs(
+      { ...this.state.notificationPrefs, ...patch },
+      this.state.notificationPrefs,
+    );
+    this.state.pushError = "";
+    if (this.state.demoMode) {
+      this.state.notificationPrefs = nextPrefs;
+      this.setNotice("success", "Notification preferences updated (preview).");
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return true;
+    }
+    this.state.pushBusy = true;
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    try {
+      const saved = await this.api.updateNotificationPreferences(nextPrefs);
+      this.state.notificationPrefs = sanitizeNotificationPrefs(saved ?? nextPrefs, nextPrefs);
+      this.setNotice("success", "Notification preferences saved.");
+      return true;
+    } catch (err) {
+      this.state.pushError = err?.message || "Failed to save notification preferences.";
+      this.setNotice("danger", this.state.pushError);
+      return false;
+    } finally {
+      this.state.pushBusy = false;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async enableBrowserWebPush() {
+    this.state.pushError = "";
+    if (this.state.demoMode) {
+      this.state.pushError = "WebPush requires a live Campfire server connection.";
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
+      this.state.pushStatus = "unsupported";
+      this.state.pushError = "Service Worker / PushManager is not supported in this browser.";
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+    this.state.pushBusy = true;
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      const { vapidPublicKey, saved } = await subscribeWebPushWithVapid({
+        api: this.api,
+        registration,
+        vapidPublicKey: this.state.vapidPublicKey || null,
+      });
+      this.state.vapidPublicKey = vapidPublicKey;
+      if (saved && saved.id) {
+        this.state.pushSubscriptions = [
+          ...this.state.pushSubscriptions.filter((s) => s.id !== saved.id),
+          saved,
+        ];
+      } else {
+        await this.refreshNotificationSettings();
+      }
+      this.state.pushStatus = "subscribed";
+      this.setNotice("success", "Zero-metadata WebPush enabled on this device.");
+      return true;
+    } catch (err) {
+      this.state.pushStatus = "error";
+      this.state.pushError = err?.message || "Failed to enable WebPush.";
+      this.setNotice("danger", this.state.pushError);
+      return false;
+    } finally {
+      this.state.pushBusy = false;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async disableBrowserWebPush(subscriptionId = null) {
+    this.state.pushError = "";
+    this.state.pushBusy = true;
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    try {
+      let registration = null;
+      if (typeof navigator !== "undefined" && "serviceWorker" in navigator && navigator.serviceWorker.ready) {
+        registration = await navigator.serviceWorker.ready.catch(() => null);
+      }
+      const targetId =
+        subscriptionId ??
+        this.state.pushSubscriptions.find((s) => s.kind === "webpush" || !s.kind)?.id ??
+        null;
+      await unsubscribeWebPush({ api: this.api, registration, subscriptionId: targetId });
+      if (targetId) {
+        this.state.pushSubscriptions = this.state.pushSubscriptions.filter((s) => s.id !== targetId);
+      }
+      this.state.pushStatus = this.state.pushSubscriptions.length > 0 ? "subscribed" : "idle";
+      this.setNotice("success", "WebPush unsubscribed.");
+      return true;
+    } catch (err) {
+      this.state.pushError = err?.message || "Failed to disable WebPush.";
+      return false;
+    } finally {
+      this.state.pushBusy = false;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async addUnifiedPushEndpoint(rawUrl) {
+    this.state.pushError = "";
+    let endpoint;
+    try {
+      endpoint = validateUnifiedPushEndpoint(rawUrl);
+    } catch (err) {
+      this.state.pushError = err.message;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return false;
+    }
+    this.state.pushBusy = true;
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    try {
+      const saved = await this.api.registerPushSubscription({
+        kind: "unifiedpush",
+        endpoint,
+      });
+      if (saved && saved.id) {
+        this.state.pushSubscriptions = [
+          ...this.state.pushSubscriptions.filter((s) => s.id !== saved.id),
+          saved,
+        ];
+      }
+      this.state.unifiedPushDraftUrl = "";
+      this.state.pushStatus = "subscribed";
+      this.setNotice("success", "UnifiedPush endpoint registered (zero metadata).");
+      return true;
+    } catch (err) {
+      this.state.pushError = err?.message || "Failed to register UnifiedPush endpoint.";
+      return false;
+    } finally {
+      this.state.pushBusy = false;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async removePushSubscription(subId) {
+    if (!subId) return false;
+    this.state.pushError = "";
+    try {
+      await this.api.deletePushSubscription(subId);
+      this.state.pushSubscriptions = this.state.pushSubscriptions.filter((s) => s.id !== subId);
+      this.state.pushStatus = this.state.pushSubscriptions.length > 0 ? "subscribed" : "idle";
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return true;
+    } catch (err) {
+      this.state.pushError = err?.message || "Failed to remove push subscription.";
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return false;
     }
   }
 
@@ -1356,6 +2043,90 @@ export class CampfireApp {
         };
       }
       if (this.state.modal === "ai_agents") this.render(RENDER_REGIONS.MODAL);
+    } else if (frame.type === "spark_lit") {
+      const spark = normalizeSpark(payload);
+      if (spark) {
+        const selfId = String(this.state.user?.id ?? "").trim().toLowerCase();
+        const others = this.state.hearthStatus.activeSparks.filter(
+          (s) => s.spark_id !== spark.spark_id && (!spark.user_id || s.user_id !== spark.user_id),
+        );
+        this.state.hearthStatus = {
+          ...this.state.hearthStatus,
+          activeSparks: [spark, ...others],
+          ...(selfId && spark.user_id === selfId
+            ? { mySparkId: spark.spark_id, mySparkChannelId: spark.channel_id }
+            : {}),
+        };
+        if (spark.hasEncryptedNote && !this.state.demoMode) {
+          void this._decryptSparkNoteIfPossible(spark).then((updated) => {
+            if (this._destroyed || !updated?.noteVerified) return;
+            this.state.hearthStatus = {
+              ...this.state.hearthStatus,
+              activeSparks: this.state.hearthStatus.activeSparks.map((s) =>
+                s.spark_id === updated.spark_id ? updated : s,
+              ),
+            };
+            this.render(RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER);
+          });
+        }
+        this.render(
+          RENDER_REGIONS.SIDEBAR |
+            RENDER_REGIONS.HEADER |
+            (this.state.modal === "spark" ? RENDER_REGIONS.MODAL : 0),
+        );
+      }
+    } else if (frame.type === "spark_extinguished") {
+      const sparkId = String(payload.spark_id ?? payload.id ?? "").trim().toLowerCase();
+      const userId = String(payload.user_id ?? "").trim().toLowerCase();
+      const selfId = String(this.state.user?.id ?? "").trim().toLowerCase();
+      const remaining = this.state.hearthStatus.activeSparks.filter((s) => {
+        if (sparkId && s.spark_id === sparkId) return false;
+        if (!sparkId && userId && s.user_id === userId) return false;
+        return true;
+      });
+      const clearedMine =
+        (sparkId && this.state.hearthStatus.mySparkId === sparkId) ||
+        (userId && selfId && userId === selfId);
+      this.state.hearthStatus = {
+        ...this.state.hearthStatus,
+        activeSparks: remaining,
+        ...(clearedMine ? { mySparkId: null, mySparkChannelId: null } : {}),
+      };
+      this.render(
+        RENDER_REGIONS.SIDEBAR |
+          RENDER_REGIONS.HEADER |
+          (this.state.modal === "spark" ? RENDER_REGIONS.MODAL : 0),
+      );
+    } else if (frame.type === "campfire_lit") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      const count = Number(payload.count ?? payload.participant_count ?? 0) || 0;
+      const lit = Boolean(payload.lit ?? true);
+      const prevLit = Array.isArray(this.state.hearthStatus.litChannels)
+        ? this.state.hearthStatus.litChannels
+        : [];
+      let nextLitChannels = prevLit;
+      if (chId) {
+        const filtered = prevLit.filter((c) => c.channel_id !== chId);
+        nextLitChannels = lit ? [...filtered, { channel_id: chId, count }] : filtered;
+      }
+      this.state.hearthStatus = {
+        ...this.state.hearthStatus,
+        campfireLit: lit || nextLitChannels.length > 0,
+        litChannels: nextLitChannels,
+        ...(Number.isFinite(Number(payload.threshold)) && Number(payload.threshold) >= 2
+          ? { threshold: Number(payload.threshold) }
+          : {}),
+      };
+      if (lit && !this.state.guestMode) {
+        const ch = this.state.channels.find((c) => String(c.id).toLowerCase() === chId);
+        const isMuted = this.state.notificationPrefs.muted_channel_ids.includes(chId);
+        if (!isMuted) {
+          const chName = ch ? `#${ch.name}` : "the hearth";
+          const countLabel = count > 0 ? ` (${count} gathered)` : "";
+          this.state.notice = { kind: "success", text: `🔥 Campfire Lit in ${chName}${countLabel}` };
+        }
+      }
+      this.render(RENDER_REGIONS.SIDEBAR | RENDER_REGIONS.HEADER | RENDER_REGIONS.BANNERS);
     }
   }
 
@@ -3809,6 +4580,7 @@ export class CampfireApp {
         }
       }
       this.ws.connect();
+      await this.refreshHearthStatus();
       if (this._e2ee.ikSigPriv && this.state.activeChannelId) {
         await this._refreshChannelEnvelopesAndMessages(this.state.activeChannelId);
       }
@@ -3912,6 +4684,18 @@ export class CampfireApp {
     this.state.activeDmCall = null;
     this.state.dmCallsByDmId = {};
     this.state.p2pTransfers = [];
+    this.state.hearthStatus = createEmptyHearthState();
+    this.state.sparkDraftNote = "";
+    this.state.sparkDraftTtlMinutes = "20";
+    this.state.sparkDraftChannelId = "";
+    this.state.sparkBusy = false;
+    this.state.notificationPrefs = sanitizeNotificationPrefs(DEFAULT_NOTIFICATION_PREFS);
+    this.state.pushSubscriptions = [];
+    this.state.pushStatus = "idle";
+    this.state.pushError = "";
+    this.state.unifiedPushDraftUrl = "";
+    this.state.vapidPublicKey = "";
+    this.state.pushBusy = false;
     this.state.view = "auth";
     this.state.modal = null;
     this.state.demoMode = false;
@@ -5537,7 +6321,62 @@ export class CampfireApp {
   _buildSidebarNavItems() {
     const channelPrefix = (kind) => (kind === "campfire" ? "🔥" : kind === "video" ? "🎥" : "#");
     const isGuest = Boolean(this.state.guestMode);
+    const hearth = this.state.hearthStatus ?? createEmptyHearthState();
+    const litChannelIds = new Set(
+      (Array.isArray(hearth.litChannels) ? hearth.litChannels : []).map((c) => c.channel_id),
+    );
+    const hasMySpark = Boolean(hearth.mySparkId);
+    const hearthCard = !isGuest
+      ? el("div", { className: hearth.campfireLit ? "hearth-card lit" : "hearth-card" }, [
+          el("div", { className: "hearth-card-head" }, [
+            hearth.campfireLit
+              ? el("span", { className: "badge hearth-lit" }, ["🔥 Campfire Lit"])
+              : el("span", { className: "section-label hearth-label" }, ["Hearth"]),
+            hasMySpark
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "compact-btn danger",
+                    onClick: () => {
+                      void this.extinguishSpark();
+                    },
+                  },
+                  ["Extinguish"],
+                )
+              : el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "compact-btn",
+                    onClick: () => this.openSparkModal(),
+                  },
+                  ["Light a Spark"],
+                ),
+          ]),
+          hearth.activeSparks.length
+            ? el(
+                "div",
+                { className: "hearth-spark-list" },
+                hearth.activeSparks.map((s) =>
+                  el("div", { className: "hearth-spark-row" }, [
+                    el("div", { className: "hearth-spark-title" }, [
+                      el("strong", {}, [`✨ ${s.username}`]),
+                      el("span", { className: "muted" }, [`${s.ttl_minutes}m`]),
+                    ]),
+                    s.noteVerified && s.decryptedNote
+                      ? el("div", { className: "hearth-spark-note" }, [s.decryptedNote])
+                      : s.hasEncryptedNote
+                        ? el("div", { className: "hearth-spark-note muted" }, ["🔒 Encrypted note"])
+                        : null,
+                  ]),
+                ),
+              )
+            : el("div", { className: "muted hearth-empty" }, ["No active sparks right now."]),
+        ])
+      : null;
     return [
+      hearthCard,
       el("div", { className: "section-label" }, ["Channels"]),
       ...this.state.channels.map((ch) =>
         el(
@@ -5553,6 +6392,9 @@ export class CampfireApp {
               `${channelPrefix(ch.kind)} ${ch.name}`,
             ]),
             el("span", { className: "row-inline" }, [
+              !isGuest && litChannelIds.has(String(ch.id).toLowerCase())
+                ? el("span", { className: "badge hearth-lit" }, ["Lit"])
+                : null,
               !isGuest && ch.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
               ch.unread > 0 ? el("span", { className: "badge unread" }, [String(ch.unread)]) : null,
             ]),
@@ -5664,6 +6506,7 @@ export class CampfireApp {
                 onClick: () => {
                   this.state.modal = "profile";
                   this.render(RENDER_REGIONS.MODAL);
+                  void this.refreshNotificationSettings();
                 },
               },
               ["⚙"],
@@ -6547,7 +7390,8 @@ export class CampfireApp {
         this.state.modal === "new_group" ||
         this.state.modal === "group_members" ||
         this.state.modal === "ai_agents" ||
-        this.state.modal === "campsite")
+        this.state.modal === "campsite" ||
+        this.state.modal === "spark")
     ) {
       return null;
     }
@@ -6597,6 +7441,46 @@ export class CampfireApp {
           if (file) this.handleAvatarFile(file);
         },
       });
+      const prefs = this.state.notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS;
+      const thresholdInput = el("input", {
+        type: "number",
+        min: "2",
+        max: "16",
+        value: String(prefs.campfire_lit_threshold ?? 2),
+      });
+      const quietStartInput = el("input", {
+        type: "time",
+        value: String(prefs.quiet_hours_start || "22:00"),
+      });
+      const quietEndInput = el("input", {
+        type: "time",
+        value: String(prefs.quiet_hours_end || "08:00"),
+      });
+      const quietToggle = el("input", {
+        type: "checkbox",
+        checked: Boolean(prefs.quiet_hours_enabled),
+      });
+      const enabledToggle = el("input", {
+        type: "checkbox",
+        checked: Boolean(prefs.enabled),
+      });
+      const sparkToggle = el("input", {
+        type: "checkbox",
+        checked: Boolean(prefs.spark_alerts),
+      });
+      const litToggle = el("input", {
+        type: "checkbox",
+        checked: Boolean(prefs.campfire_lit_alerts),
+      });
+      const unifiedInput = el("input", {
+        type: "url",
+        placeholder: "https://ntfy.example/topic",
+        value: String(this.state.unifiedPushDraftUrl || ""),
+        onInput: (e) => {
+          this.state.unifiedPushDraftUrl = e.target.value;
+        },
+      });
+      const subs = Array.isArray(this.state.pushSubscriptions) ? this.state.pushSubscriptions : [];
       body = [
         el("div", { className: "row-inline" }, [
           makeAvatarNode(this.state.user?.username, this.state.avatarDataUrl, "lg"),
@@ -6621,7 +7505,197 @@ export class CampfireApp {
             },
             ["Remove Avatar"],
           ),
+        ]),
+        el("div", { className: "settings-section" }, [
+          el("div", { className: "section-label" }, ["Notifications & Zero-Metadata Push"]),
+          el("div", { className: "pq-notice ok" }, [ZERO_METADATA_PUSH_COPY]),
+          el("label", { className: "pref-row" }, [enabledToggle, el("span", {}, ["Enable push wakeups"])]),
+          el("label", { className: "pref-row" }, [sparkToggle, el("span", {}, ["Spark alerts"])]),
+          el("label", { className: "pref-row" }, [litToggle, el("span", {}, ["Campfire Lit alerts"])]),
+          el("div", { className: "field" }, [
+            el("label", {}, ["Campfire Lit threshold (people gathered)"]),
+            thresholdInput,
+          ]),
+          el("label", { className: "pref-row" }, [quietToggle, el("span", {}, ["Enable quiet hours"])]),
+          el("div", { className: "row-inline" }, [
+            el("div", { className: "field" }, [el("label", {}, ["Start"]), quietStartInput]),
+            el("div", { className: "field" }, [el("label", {}, ["End"]), quietEndInput]),
+          ]),
+          el("div", { className: "row-inline" }, [
+            el(
+              "button",
+              {
+                type: "button",
+                className: "primary",
+                disabled: this.state.pushBusy,
+                onClick: () => {
+                  void this.saveNotificationPreferences({
+                    enabled: Boolean(enabledToggle.checked),
+                    spark_alerts: Boolean(sparkToggle.checked),
+                    campfire_lit_alerts: Boolean(litToggle.checked),
+                    campfire_lit_threshold: Number(thresholdInput.value || 2),
+                    quiet_hours_enabled: Boolean(quietToggle.checked),
+                    quiet_hours_start: quietStartInput.value || "22:00",
+                    quiet_hours_end: quietEndInput.value || "08:00",
+                  });
+                },
+              },
+              ["Save Preferences"],
+            ),
+          ]),
+          el("div", { className: "section-label" }, ["Browser WebPush (VAPID)"]),
+          el("div", { className: "row-inline" }, [
+            el(
+              "button",
+              {
+                type: "button",
+                disabled: this.state.pushBusy,
+                onClick: () => {
+                  void this.enableBrowserWebPush();
+                },
+              },
+              ["Enable WebPush"],
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "danger",
+                disabled: this.state.pushBusy,
+                onClick: () => {
+                  void this.disableBrowserWebPush();
+                },
+              },
+              ["Unsubscribe WebPush"],
+            ),
+          ]),
+          el("div", { className: "field" }, [
+            el("label", {}, ["Optional UnifiedPush endpoint (https:// only)"]),
+            el("div", { className: "row-inline" }, [
+              unifiedInput,
+              el(
+                "button",
+                {
+                  type: "button",
+                  disabled: this.state.pushBusy,
+                  onClick: () => {
+                    void this.addUnifiedPushEndpoint(unifiedInput.value);
+                  },
+                },
+                ["Add Endpoint"],
+              ),
+            ]),
+          ]),
+          this.state.pushError
+            ? el("div", { className: "muted push-error", role: "alert" }, [this.state.pushError])
+            : null,
+          subs.length
+            ? el(
+                "div",
+                { className: "push-sub-list" },
+                subs.map((sub) =>
+                  el("div", { className: "push-sub-row" }, [
+                    el("span", { className: "muted" }, [
+                      `${String(sub.kind || "webpush").toUpperCase()} · ${String(sub.id || "").slice(0, 8)}`,
+                    ]),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "compact-btn danger",
+                        onClick: () => {
+                          void this.removePushSubscription(sub.id);
+                        },
+                      },
+                      ["Remove"],
+                    ),
+                  ]),
+                ),
+              )
+            : el("div", { className: "muted" }, ["No push subscriptions registered."]),
+        ]),
+        el("div", { className: "row-inline" }, [
           el("button", { onClick: close }, ["Close"]),
+        ]),
+      ];
+    } else if (this.state.modal === "spark") {
+      title = "Light a Spark";
+      const channelSelect = el(
+        "select",
+        {
+          value: String(this.state.sparkDraftChannelId || this.state.activeChannelId || ""),
+          onChange: (e) => {
+            this.state.sparkDraftChannelId = e.target.value;
+          },
+        },
+        this.state.channels.map((ch) =>
+          el("option", { value: ch.id, selected: ch.id === this.state.sparkDraftChannelId }, [
+            `#${ch.name}`,
+          ]),
+        ),
+      );
+      const ttlSelect = el(
+        "select",
+        {
+          value: String(this.state.sparkDraftTtlMinutes || "20"),
+          onChange: (e) => {
+            this.state.sparkDraftTtlMinutes = e.target.value;
+          },
+        },
+        ["10", "20", "30", "60"].map((m) =>
+          el("option", { value: m, selected: String(this.state.sparkDraftTtlMinutes) === m }, [
+            `${m} minutes`,
+          ]),
+        ),
+      );
+      const noteInput = el("input", {
+        type: "text",
+        maxlength: "140",
+        placeholder: "Optional E2EE note (e.g. Down to hang in ~20m)",
+        value: String(this.state.sparkDraftNote || ""),
+        onInput: (e) => {
+          this.state.sparkDraftNote = e.target.value;
+        },
+      });
+      body = [
+        el("div", { className: "pq-notice ok" }, [
+          "Optional status notes are encrypted and ML-DSA-65 signed under the channel CEK — zero plaintext is sent to the server.",
+        ]),
+        el("div", { className: "field" }, [el("label", {}, ["Channel"]), channelSelect]),
+        el("div", { className: "field" }, [el("label", {}, ["Duration"]), ttlSelect]),
+        el("div", { className: "field" }, [el("label", {}, ["Encrypted Note (optional)"]), noteInput]),
+        el("div", { className: "row-inline" }, [
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary",
+              disabled: this.state.sparkBusy,
+              onClick: () => {
+                void this.lightSpark({
+                  channelId: channelSelect.value,
+                  noteText: noteInput.value,
+                  ttlMinutes: Number(ttlSelect.value || 20),
+                });
+              },
+            },
+            ["Light a Spark"],
+          ),
+          this.state.hearthStatus?.mySparkId
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "danger",
+                  disabled: this.state.sparkBusy,
+                  onClick: () => {
+                    void this.extinguishSpark();
+                  },
+                },
+                ["Extinguish"],
+              )
+            : null,
+          el("button", { type: "button", onClick: close }, ["Cancel"]),
         ]),
       ];
     } else if (this.state.modal === "new_group") {
@@ -6969,6 +8043,9 @@ export class CampfireApp {
             )
           : []),
         !this.state.guestMode && ch?.hasBots ? el("span", { className: "badge present" }, ["Bot Present"]) : null,
+        !this.state.guestMode && this.state.hearthStatus?.campfireLit
+          ? el("span", { className: "badge hearth-lit" }, ["🔥 Campfire Lit"])
+          : null,
         ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
         dm?.is_group
           ? el("span", { className: "badge" }, [`${dm.memberCount || dm.participants?.length || 0} members`])
@@ -7072,6 +8149,31 @@ export class CampfireApp {
           },
           ["Toys"],
         ),
+        !this.state.guestMode
+          ? this.state.hearthStatus?.mySparkId
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  className: "ghost",
+                  title: "Extinguish your active Spark",
+                  onClick: () => {
+                    void this.extinguishSpark();
+                  },
+                },
+                ["Extinguish"],
+              )
+            : el(
+                "button",
+                {
+                  type: "button",
+                  className: "ghost",
+                  title: "Light a Spark (low-pressure gathering signal)",
+                  onClick: () => this.openSparkModal(),
+                },
+                ["Light a Spark"],
+              )
+          : null,
         !this.state.guestMode
           ? el(
               "button",

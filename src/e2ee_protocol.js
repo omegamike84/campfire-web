@@ -43,6 +43,8 @@ export const MSG_AAD_PREFIX = "campfire-msg-aad-v1|";
 export const MSG_SIG_DOMAIN = "campfire-msg-sig-v1|";
 export const MSG_EDIT_AAD_PREFIX = "campfire-msg-edit-aad-v1|";
 export const MSG_EDIT_SIG_DOMAIN = "campfire-msg-edit-sig-v1|";
+export const SPARK_NOTE_AAD_PREFIX = "campfire-spark-note-v1|";
+export const SPARK_SIG_DOMAIN = "campfire-spark-sig-v1|";
 
 const AES_TAG_BYTES = 16;
 const MAX_VAULT_BLOB_BYTES = 256 * 1024;
@@ -382,6 +384,199 @@ export function buildMessageEditAad(channelId, messageId, authorId, epoch) {
   const author = assertNoPipe(authorId, "authorId");
   const ep = assertValidEpoch(epoch);
   return utf8Encode(`${MSG_EDIT_AAD_PREFIX}${ch}|${mid}|${author}|${ep}`);
+}
+
+export function buildSparkNoteAad(channelId, sparkId, userId, epoch) {
+  const ch = assertNoPipe(String(channelId ?? "").trim().toLowerCase(), "channelId");
+  const sid = assertNoPipe(String(sparkId ?? "").trim().toLowerCase(), "sparkId");
+  const uid = assertNoPipe(String(userId ?? "").trim().toLowerCase(), "userId");
+  const ep = assertValidEpoch(epoch);
+  return utf8Encode(`${SPARK_NOTE_AAD_PREFIX}${ch}|${sid}|${uid}|${ep}`);
+}
+
+export async function encryptAndSignSparkNote({
+  channelId,
+  sparkId,
+  userId,
+  epoch,
+  note,
+  cek,
+  ikSigPriv,
+  nonce = null,
+}) {
+  if (!(cek instanceof Uint8Array) || cek.byteLength !== AES_KEY_BYTES) {
+    throw new RangeError(`CEK must be exactly ${AES_KEY_BYTES} bytes.`);
+  }
+  if (!(ikSigPriv instanceof Uint8Array) || ikSigPriv.byteLength === 0) {
+    throw new TypeError("ikSigPriv must be a non-empty Uint8Array.");
+  }
+  if (typeof note !== "string") {
+    throw new TypeError("Spark note must be a string.");
+  }
+  const normChannelId = assertNoPipe(String(channelId ?? "").trim().toLowerCase(), "channelId");
+  const normSparkId = assertNoPipe(String(sparkId ?? "").trim().toLowerCase(), "sparkId");
+  const normUserId = assertNoPipe(String(userId ?? "").trim().toLowerCase(), "userId");
+  assertValidEpoch(epoch);
+
+  const usedNonce = nonce ?? getRandomBytes(AES_IV_BYTES);
+  if (!(usedNonce instanceof Uint8Array) || usedNonce.byteLength !== AES_IV_BYTES) {
+    throw new RangeError(`Spark note nonce must be exactly ${AES_IV_BYTES} bytes.`);
+  }
+
+  const aad = buildSparkNoteAad(normChannelId, normSparkId, normUserId, epoch);
+  const kObj = await deriveObjectKey(cek, usedNonce, normSparkId);
+  const pt = utf8Encode(JSON.stringify({ v: 1, note }));
+  try {
+    const { ciphertext } = await aesGcmEncrypt(kObj, pt, aad, usedNonce);
+    const sigInput = concatBytes(
+      utf8Encode(SPARK_SIG_DOMAIN),
+      aad,
+      PIPE_BYTE,
+      usedNonce,
+      ciphertext,
+    );
+    const senderSig = await pqSigSign(sigInput, ikSigPriv);
+    return {
+      spark_id: normSparkId,
+      channel_id: normChannelId,
+      user_id: normUserId,
+      epoch,
+      nonce: toBase64(usedNonce),
+      ciphertext: toBase64(ciphertext),
+      sender_sig: toBase64(senderSig),
+    };
+  } finally {
+    zeroBytes(kObj);
+    zeroBytes(pt);
+  }
+}
+
+export async function verifyAndDecryptSparkNote({
+  spark,
+  channelId = null,
+  sparkId = null,
+  userId = null,
+  epoch = null,
+  cek,
+  senderIkSigPub,
+}) {
+  if (!spark || typeof spark !== "object") {
+    return { ok: false, verified: false, note: "", payload: null, error: "invalid_spark" };
+  }
+  if (!(cek instanceof Uint8Array) || cek.byteLength !== AES_KEY_BYTES) {
+    return { ok: false, verified: false, note: "", payload: null, error: "missing_cek" };
+  }
+  if (!(senderIkSigPub instanceof Uint8Array) || senderIkSigPub.byteLength === 0) {
+    return { ok: false, verified: false, note: "", payload: null, error: "missing_sender_key" };
+  }
+
+  const rawCh = spark.channel_id ?? channelId;
+  const rawSid = spark.spark_id ?? spark.id ?? sparkId;
+  const rawUid = spark.user_id ?? userId;
+  const rawEp = spark.epoch ?? spark.note_epoch ?? epoch;
+
+  const normExpectedCh = channelId !== null && channelId !== undefined ? String(channelId).trim().toLowerCase() : null;
+  const normExpectedSid = sparkId !== null && sparkId !== undefined ? String(sparkId).trim().toLowerCase() : null;
+  const normExpectedUid = userId !== null && userId !== undefined ? String(userId).trim().toLowerCase() : null;
+
+  let normCh;
+  let normSid;
+  let normUid;
+  let normEp;
+  let nonce;
+  let ciphertext;
+  let senderSig;
+  let aad;
+  try {
+    normCh = assertNoPipe(String(rawCh ?? "").trim().toLowerCase(), "channelId");
+    normSid = assertNoPipe(String(rawSid ?? "").trim().toLowerCase(), "sparkId");
+    normUid = assertNoPipe(String(rawUid ?? "").trim().toLowerCase(), "userId");
+    normEp = Number(rawEp);
+    assertValidEpoch(normEp);
+
+    if (normExpectedCh !== null && normExpectedCh !== normCh) {
+      return { ok: false, verified: false, note: "", payload: null, error: "channel_id_mismatch" };
+    }
+    if (normExpectedSid !== null && normExpectedSid !== normSid) {
+      return { ok: false, verified: false, note: "", payload: null, error: "spark_id_mismatch" };
+    }
+    if (normExpectedUid !== null && normExpectedUid !== normUid) {
+      return { ok: false, verified: false, note: "", payload: null, error: "user_id_mismatch" };
+    }
+    if (epoch !== null && epoch !== undefined && Number(epoch) !== normEp) {
+      return { ok: false, verified: false, note: "", payload: null, error: "epoch_mismatch" };
+    }
+
+    const nonceB64 = spark.nonce ?? spark.note_nonce ?? spark.nonce_b64 ?? "";
+    const ctB64 = spark.ciphertext ?? spark.note_ciphertext ?? spark.ciphertext_b64 ?? "";
+    const sigB64 = spark.sender_sig ?? spark.note_sig ?? spark.sender_sig_b64 ?? "";
+    nonce = fromBase64(nonceB64);
+    ciphertext = fromBase64(ctB64);
+    senderSig = fromBase64(sigB64);
+    if (nonce.byteLength !== AES_IV_BYTES || ciphertext.byteLength < AES_TAG_BYTES) {
+      return { ok: false, verified: false, note: "", payload: null, error: "invalid_ciphertext" };
+    }
+    if (senderSig.byteLength === 0) {
+      return { ok: false, verified: false, note: "", payload: null, error: "missing_signature" };
+    }
+    aad = buildSparkNoteAad(normCh, normSid, normUid, normEp);
+  } catch (err) {
+    return {
+      ok: false,
+      verified: false,
+      note: "",
+      payload: null,
+      error: err instanceof Error ? err.message : "malformed_spark",
+    };
+  }
+
+  // Fail-closed: verify hybrid signature BEFORE deriving object key or decrypting.
+  const sigInput = concatBytes(utf8Encode(SPARK_SIG_DOMAIN), aad, PIPE_BYTE, nonce, ciphertext);
+  let verified = false;
+  try {
+    verified = await pqSigVerify(sigInput, senderSig, senderIkSigPub);
+  } catch {
+    verified = false;
+  }
+  if (!verified) {
+    return { ok: false, verified: false, note: "", payload: null, error: "invalid_signature" };
+  }
+
+  const kObj = await deriveObjectKey(cek, nonce, normSid);
+  let ptBytes = null;
+  try {
+    ptBytes = await aesGcmDecrypt(kObj, nonce, ciphertext, aad);
+    const parsed = JSON.parse(utf8Decode(ptBytes));
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      parsed.v !== 1 ||
+      typeof parsed.note !== "string"
+    ) {
+      return {
+        ok: false,
+        verified: false,
+        sigVerified: true,
+        note: "",
+        payload: null,
+        error: "invalid_payload",
+      };
+    }
+    return { ok: true, verified: true, note: parsed.note, payload: parsed };
+  } catch {
+    return {
+      ok: false,
+      verified: false,
+      sigVerified: true,
+      note: "",
+      payload: null,
+      error: "decryption_failed",
+    };
+  } finally {
+    zeroBytes(kObj);
+    if (ptBytes) zeroBytes(ptBytes);
+  }
 }
 
 function serializeMessagePayload(payloadObj) {

@@ -35,6 +35,24 @@ export const APP_SHELL_ASSETS = [
 const APP_SHELL_SET = new Set(APP_SHELL_ASSETS);
 const BYPASS_PREFIXES = ["/api/", "/api", "/livekit/", "/livekit", "/ws/", "/ws", "/healthz"];
 
+export const ZERO_METADATA_WAKEUP_TITLE = "Campfire";
+export const ZERO_METADATA_WAKEUP_BODY = "Activity at the hearth — open to decrypt.";
+export const ZERO_METADATA_WAKEUP_TAG = "campfire-wakeup";
+export const ZERO_METADATA_WAKEUP_URL = "/";
+
+/**
+ * Parse an incoming push wakeup event while strictly guaranteeing zero external
+ * metadata leakage. The raw relay payload is NEVER inspected, echoed, or surfaced.
+ */
+export function parsePushWakeupEvent(_rawText) {
+  return {
+    title: ZERO_METADATA_WAKEUP_TITLE,
+    body: ZERO_METADATA_WAKEUP_BODY,
+    tag: ZERO_METADATA_WAKEUP_TAG,
+    url: ZERO_METADATA_WAKEUP_URL,
+  };
+}
+
 export function isAppShellAsset(urlOrPath, sameOrigin = "https://localhost") {
   let parsed;
   try {
@@ -109,5 +127,65 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
         });
       }),
     );
+  });
+
+  self.addEventListener("push", (event) => {
+    let rawText = "";
+    try {
+      if (event?.data && typeof event.data.text === "function") {
+        rawText = event.data.text();
+      }
+    } catch {
+      rawText = "";
+    }
+    const wakeup = parsePushWakeupEvent(rawText);
+    const work = self.clients
+      .matchAll({ type: "window", includeUncontrolled: true })
+      .then((clients) => {
+        let hasFocused = false;
+        for (const client of clients) {
+          if (client && client.focused) {
+            hasFocused = true;
+          }
+          try {
+            client.postMessage({ type: "campfire_push_wakeup", ts: Date.now() });
+          } catch {
+            // Ignore postMessage errors on closing tabs.
+          }
+        }
+        if (!hasFocused && self.registration && typeof self.registration.showNotification === "function") {
+          return self.registration.showNotification(wakeup.title, {
+            body: wakeup.body,
+            tag: wakeup.tag,
+            data: { url: wakeup.url },
+          });
+        }
+        return undefined;
+      });
+    event.waitUntil(work);
+  });
+
+  self.addEventListener("notificationclick", (event) => {
+    if (event?.notification && typeof event.notification.close === "function") {
+      event.notification.close();
+    }
+    const targetUrl = ZERO_METADATA_WAKEUP_URL;
+    const work = self.clients
+      .matchAll({ type: "window", includeUncontrolled: true })
+      .then((clients) => {
+        const origin = self.location?.origin || "";
+        for (const client of clients) {
+          if (client && typeof client.focus === "function") {
+            if (!origin || !client.url || client.url.startsWith(origin)) {
+              return client.focus();
+            }
+          }
+        }
+        if (typeof self.clients.openWindow === "function") {
+          return self.clients.openWindow(targetUrl);
+        }
+        return undefined;
+      });
+    event.waitUntil(work);
   });
 }
