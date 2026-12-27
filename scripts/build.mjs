@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,8 +50,10 @@ async function build() {
     );
   }
 
-  if (existsSync(DIST_DIR)) {
-    await rm(DIST_DIR, { recursive: true, force: true });
+  // Preserve DIST_DIR itself (its inode) so live Docker bind mounts stay attached.
+  await mkdir(DIST_DIR, { recursive: true });
+  for (const entry of await readdir(DIST_DIR)) {
+    await rm(path.join(DIST_DIR, entry), { recursive: true, force: true });
   }
   await mkdir(path.join(DIST_DIR, "src"), { recursive: true });
 
