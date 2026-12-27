@@ -908,14 +908,14 @@ export class CampfireApiClient {
   }
 
   lightSpark(payload = {}) {
-    return this.request("/api/v1/hearth/sparks", {
+    return this.request("/api/v1/sparks", {
       method: "POST",
       body: payload ?? {},
     });
   }
 
   extinguishSpark() {
-    return this.request("/api/v1/hearth/sparks/me", {
+    return this.request("/api/v1/sparks/me", {
       method: "DELETE",
     });
   }
@@ -925,11 +925,11 @@ export class CampfireApiClient {
   }
 
   getNotificationPreferences() {
-    return this.request("/api/v1/notifications/preferences");
+    return this.request("/api/v1/push/preferences");
   }
 
   updateNotificationPreferences(payload = {}) {
-    return this.request("/api/v1/notifications/preferences", {
+    return this.request("/api/v1/push/preferences", {
       method: "PUT",
       body: payload ?? {},
     });

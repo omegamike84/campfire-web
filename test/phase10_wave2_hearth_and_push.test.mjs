@@ -509,15 +509,15 @@ test("CampfireApiClient implements all Phase 10 Wave 2 hearth and push endpoints
   assert.deepEqual(calls, [
     { url: "https://campfire.test/api/v1/hearth/status", method: "GET", body: undefined },
     {
-      url: "https://campfire.test/api/v1/hearth/sparks",
+      url: "https://campfire.test/api/v1/sparks",
       method: "POST",
       body: { spark_id: "s-1", channel_id: "c-1", ttl_minutes: 20 },
     },
-    { url: "https://campfire.test/api/v1/hearth/sparks/me", method: "DELETE", body: undefined },
+    { url: "https://campfire.test/api/v1/sparks/me", method: "DELETE", body: undefined },
     { url: "https://campfire.test/api/v1/push/vapid-public-key", method: "GET", body: undefined },
-    { url: "https://campfire.test/api/v1/notifications/preferences", method: "GET", body: undefined },
+    { url: "https://campfire.test/api/v1/push/preferences", method: "GET", body: undefined },
     {
-      url: "https://campfire.test/api/v1/notifications/preferences",
+      url: "https://campfire.test/api/v1/push/preferences",
       method: "PUT",
       body: { enabled: true, campfire_lit_threshold: 3 },
     },
@@ -548,7 +548,7 @@ test("WebPush VAPID subscribe/unsubscribe and UnifiedPush URL validation", async
   let unsubscribedCalled = false;
 
   const mockApi = {
-    getVapidPublicKey: async () => ({ public_key: vapidB64Url }),
+    getVapidPublicKey: async () => ({ public_key_b64url: vapidB64Url }),
     registerPushSubscription: async (payload) => {
       registered.push(payload);
       return { id: "sub-123", ...payload };
@@ -586,8 +586,9 @@ test("WebPush VAPID subscribe/unsubscribe and UnifiedPush URL validation", async
   assert.deepEqual(registered, [
     {
       kind: "webpush",
-      endpoint: "https://push.example/sub/abc",
-      keys: { p256dh: "p256-key", auth: "auth-key" },
+      endpoint_url: "https://push.example/sub/abc",
+      p256dh_b64: "p256-key",
+      auth_b64: "auth-key",
     },
   ]);
 
@@ -714,7 +715,8 @@ test("CampfireApp handles hearth WS events, SW push wakeup refresh, encrypted sp
     assert.equal(JSON.stringify(sparkPosts[0]).includes(secretNote), false);
     assert.ok(sparkPosts[0].note_ciphertext);
     assert.ok(sparkPosts[0].note_nonce);
-    assert.ok(sparkPosts[0].note_sig);
+    assert.ok(sparkPosts[0].sender_sig);
+    assert.ok(sparkPosts[0].id);
     assert.ok(app.state.hearthStatus.mySparkId);
 
     const dec = await verifyAndDecryptSparkNote({
@@ -746,7 +748,9 @@ test("CampfireApp handles hearth WS events, SW push wakeup refresh, encrypted sp
     );
     assert.equal(savedPrefs.length, 1);
     assert.equal(savedPrefs[0].campfire_lit_threshold, 16);
-    assert.equal(savedPrefs[0].quiet_hours_start, "23:00");
+    assert.equal(savedPrefs[0].quiet_hours_start_min, 1380);
+    assert.equal(savedPrefs[0].quiet_hours_end_min, 450);
+    assert.equal(savedPrefs[0].push_enabled, true);
     assert.equal(app.state.notificationPrefs.enabled, true);
 
     // Settings modal surfaces zero-metadata privacy copy.

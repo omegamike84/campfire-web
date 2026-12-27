@@ -270,7 +270,7 @@ export async function subscribeWebPushWithVapid({ api, registration, vapidPublic
   let keyB64 = typeof vapidPublicKey === "string" ? vapidPublicKey.trim() : "";
   if (!keyB64) {
     const keyRes = await api.getVapidPublicKey();
-    keyB64 = String(keyRes?.public_key ?? keyRes?.vapid_public_key ?? "").trim();
+    keyB64 = String(keyRes?.public_key_b64url ?? keyRes?.vapid_public_key ?? keyRes?.public_key ?? "").trim();
   }
   if (!keyB64) {
     throw new Error("Server did not return a VAPID public key.");
@@ -287,11 +287,9 @@ export async function subscribeWebPushWithVapid({ api, registration, vapidPublic
   }
   const payload = {
     kind: "webpush",
-    endpoint,
-    keys: {
-      p256dh: String(json?.keys?.p256dh ?? ""),
-      auth: String(json?.keys?.auth ?? ""),
-    },
+    endpoint_url: endpoint,
+    p256dh_b64: String(json?.keys?.p256dh ?? ""),
+    auth_b64: String(json?.keys?.auth ?? ""),
   };
   const saved = await api.registerPushSubscription(payload);
   return { vapidPublicKey: keyB64, subscription, saved };
@@ -325,25 +323,59 @@ function generateUuidV4() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+function hhmmToMinutes(hhmm, fallback = 0) {
+  const s = String(hhmm ?? "").trim();
+  if (!HH_MM_RE.test(s)) return Math.min(1439, Math.max(0, Number(fallback) || 0));
+  const [hh, mm] = s.split(":").map((part) => Number.parseInt(part, 10));
+  return Math.min(1439, Math.max(0, hh * 60 + mm));
+}
+
+function minutesToHhmm(mins, fallback = "22:00") {
+  const n = Number(mins);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.min(1439, Math.max(0, Math.round(n)));
+  return `${String(Math.floor(clamped / 60)).padStart(2, "0")}:${String(clamped % 60).padStart(2, "0")}`;
+}
+
 function sanitizeNotificationPrefs(raw, fallback = DEFAULT_NOTIFICATION_PREFS) {
   const src = raw && typeof raw === "object" ? raw : {};
   const threshold = Number.parseInt(
     String(src.campfire_lit_threshold ?? fallback.campfire_lit_threshold ?? 2),
     10,
   );
-  const start = String(src.quiet_hours_start ?? fallback.quiet_hours_start ?? "22:00");
-  const end = String(src.quiet_hours_end ?? fallback.quiet_hours_end ?? "08:00");
+  const start =
+    src.quiet_hours_start_min !== undefined && src.quiet_hours_start_min !== null
+      ? minutesToHhmm(src.quiet_hours_start_min, fallback.quiet_hours_start ?? "22:00")
+      : String(src.quiet_hours_start ?? fallback.quiet_hours_start ?? "22:00");
+  const end =
+    src.quiet_hours_end_min !== undefined && src.quiet_hours_end_min !== null
+      ? minutesToHhmm(src.quiet_hours_end_min, fallback.quiet_hours_end ?? "08:00")
+      : String(src.quiet_hours_end ?? fallback.quiet_hours_end ?? "08:00");
   return {
-    enabled: Boolean(src.enabled ?? fallback.enabled),
+    enabled: Boolean(src.push_enabled ?? src.enabled ?? fallback.enabled),
     campfire_lit_threshold: Number.isFinite(threshold) ? Math.min(16, Math.max(2, threshold)) : 2,
     quiet_hours_enabled: Boolean(src.quiet_hours_enabled ?? fallback.quiet_hours_enabled),
     quiet_hours_start: HH_MM_RE.test(start) ? start : "22:00",
     quiet_hours_end: HH_MM_RE.test(end) ? end : "08:00",
-    spark_alerts: Boolean(src.spark_alerts ?? fallback.spark_alerts ?? true),
-    campfire_lit_alerts: Boolean(src.campfire_lit_alerts ?? fallback.campfire_lit_alerts ?? true),
+    spark_alerts: Boolean(src.notify_sparks ?? src.spark_alerts ?? fallback.spark_alerts ?? true),
+    campfire_lit_alerts: Boolean(
+      src.notify_campfire_lit ?? src.campfire_lit_alerts ?? fallback.campfire_lit_alerts ?? true,
+    ),
     muted_channel_ids: Array.isArray(src.muted_channel_ids)
       ? src.muted_channel_ids.map((id) => String(id).trim().toLowerCase()).filter(Boolean)
       : [...(fallback.muted_channel_ids ?? [])],
+  };
+}
+
+function toServerNotificationPrefs(prefs) {
+  return {
+    push_enabled: Boolean(prefs.enabled),
+    notify_sparks: Boolean(prefs.spark_alerts),
+    notify_campfire_lit: Boolean(prefs.campfire_lit_alerts),
+    campfire_lit_threshold: Math.min(16, Math.max(2, Number(prefs.campfire_lit_threshold) || 2)),
+    quiet_hours_enabled: Boolean(prefs.quiet_hours_enabled),
+    quiet_hours_start_min: hhmmToMinutes(prefs.quiet_hours_start, 1320),
+    quiet_hours_end_min: hhmmToMinutes(prefs.quiet_hours_end, 480),
   };
 }
 
@@ -1355,7 +1387,7 @@ export class CampfireApp {
     }
 
     const payload = {
-      spark_id: sparkId,
+      id: sparkId,
       channel_id: chId,
       ttl_minutes: ttl,
     };
@@ -1379,9 +1411,10 @@ export class CampfireApp {
         ikSigPriv: this._e2ee.ikSigPriv,
       });
       payload.epoch = enc.epoch;
+      if (this._e2ee?.deviceId) payload.sender_device_id = String(this._e2ee.deviceId);
       payload.note_nonce = enc.nonce;
       payload.note_ciphertext = enc.ciphertext;
-      payload.note_sig = enc.sender_sig;
+      payload.sender_sig = enc.sender_sig;
     }
 
     this.state.sparkBusy = true;
@@ -1477,7 +1510,10 @@ export class CampfireApp {
       }
       if (vapidRes.status === "fulfilled" && vapidRes.value) {
         this.state.vapidPublicKey = String(
-          vapidRes.value.public_key ?? vapidRes.value.vapid_public_key ?? "",
+          vapidRes.value.public_key_b64url ??
+            vapidRes.value.vapid_public_key ??
+            vapidRes.value.public_key ??
+            "",
         ).trim();
       }
     } catch (err) {
@@ -1503,7 +1539,7 @@ export class CampfireApp {
     this.state.pushBusy = true;
     if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
     try {
-      const saved = await this.api.updateNotificationPreferences(nextPrefs);
+      const saved = await this.api.updateNotificationPreferences(toServerNotificationPrefs(nextPrefs));
       this.state.notificationPrefs = sanitizeNotificationPrefs(saved ?? nextPrefs, nextPrefs);
       this.setNotice("success", "Notification preferences saved.");
       return true;
@@ -1606,7 +1642,7 @@ export class CampfireApp {
     try {
       const saved = await this.api.registerPushSubscription({
         kind: "unifiedpush",
-        endpoint,
+        endpoint_url: endpoint,
       });
       if (saved && saved.id) {
         this.state.pushSubscriptions = [
