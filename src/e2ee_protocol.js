@@ -31,6 +31,7 @@ import {
   CEK_MERKLE_LEAF_DOMAIN,
   verifyMerkleProof,
 } from "./treekem.js";
+import { buildSpqrAad } from "./ratchet.js";
 import { sha384 } from "./crypto.js";
 
 export const AUTH_SECRET_INFO = "campfire-auth-v1";
@@ -1855,8 +1856,21 @@ export async function decryptAndVerifyMessage({
         const ep = Number(rawMessage.epoch ?? 1);
         const devNorm = String(rawMessage.sender_device_id ?? "").trim().toLowerCase();
         const repNorm = rawMessage.reply_to_id ? String(rawMessage.reply_to_id).trim().toLowerCase() : "";
-        const spqrAad = utf8Encode(
-          `campfire-dm-ratchet-aad-v1|${chNorm}|${objNorm}|${authNorm}|${ep}|${devNorm}|${chainIdx}|${dhPubB64}|${repNorm}`,
+        const spqrAad = await buildSpqrAad(
+          chNorm,
+          objNorm,
+          authNorm,
+          ep,
+          devNorm,
+          chainIdx,
+          dhPubB64,
+          repNorm || null,
+          {
+            pn: ratchetHeader.pn ?? 0,
+            kemPubB64: ratchetHeader.kem_pub_b64 ?? null,
+            kemCiphertextB64: ratchetHeader.kem_ciphertext_b64 ?? null,
+            pqAt: ratchetHeader.pq_at ?? null,
+          },
         );
         const sigDomain = edited ? MSG_EDIT_SIG_DOMAIN : MSG_SIG_DOMAIN;
         const sigInput = concatBytes(utf8Encode(sigDomain), spqrAad, PIPE_BYTE, nonce, ciphertext);
@@ -1984,7 +1998,12 @@ export async function decryptAndVerifyMessage({
     };
   }
   const msgType = String(rawMessage.message_type ?? "default");
-  const deniableAccepted = allowDeniable1to1 && !hasSig && msgType === "default";
+  const deniableAccepted =
+    allowDeniable1to1 &&
+    hasRatchetEnvelope &&
+    dmRatchet != null &&
+    !hasSig &&
+    msgType === "default";
 
   if (hasSig && !(senderIkSigPub instanceof Uint8Array)) {
     return {

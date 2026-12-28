@@ -975,8 +975,31 @@ export async function applyTreeKemCommit({
     kemPubFromPrivFn,
   });
 
+  const removed = Array.isArray(commitPayload.removed_leaf_indices)
+    ? commitPayload.removed_leaf_indices
+    : [];
+  const leafCount = commitPayload.leaf_count;
+  const dirtyNodes = new Set();
+  for (const r of removed) {
+    let d = treekemLeafNodeIndex(r, leafCount);
+    dirtyNodes.add(d);
+    while (d > 0) {
+      d = treekemParent(d);
+      dirtyNodes.add(d);
+    }
+  }
+  const updatedIdxSet = new Set(
+    Array.isArray(commitPayload.updated_nodes)
+      ? commitPayload.updated_nodes.map((item) => item.node_idx)
+      : [],
+  );
+
   const nextPrivs = new Map();
   for (const [k, v] of prevPrivs.entries()) {
+    if (dirtyNodes.has(k) || updatedIdxSet.has(k)) {
+      zeroBytes(v);
+      continue;
+    }
     nextPrivs.set(k, new Uint8Array(v));
   }
   for (const [k, v] of derived.newNodePrivs.entries()) {

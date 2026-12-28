@@ -4567,14 +4567,17 @@ export class CampfireApp {
     const chId = String(commitPayload.channel_id ?? payload.channel_id ?? "").trim();
     const senderDevId = String(commitPayload.sender_device_id ?? "").trim();
     const epoch = Number(commitPayload.epoch);
-    if (
-      !chId ||
-      !senderDevId ||
-      !Number.isSafeInteger(epoch) ||
-      epoch < 1 ||
+    if (!chId) {
+      return { ok: false, reason: "invalid_commit_fields" };
+    }
+    const isNotificationOnly =
       typeof commitPayload.sender_sig_b64 !== "string" ||
-      !commitPayload.sender_sig_b64
-    ) {
+      !commitPayload.sender_sig_b64 ||
+      !Array.isArray(commitPayload.updated_nodes);
+    if (isNotificationOnly) {
+      return this._fallbackSyncTreekemChannel(chId, commitPayload);
+    }
+    if (!senderDevId || !Number.isSafeInteger(epoch) || epoch < 1) {
       return { ok: false, reason: "invalid_commit_fields" };
     }
 
@@ -4652,35 +4655,80 @@ export class CampfireApp {
     if (typeof this.api?.listChannelTreekemCommits === "function") {
       try {
         const currentLeaf = this._e2ee.treekemLeafStates?.get(chId) ?? null;
-        const sinceEpoch =
-          currentLeaf && Number.isSafeInteger(currentLeaf.epoch) && currentLeaf.epoch >= 1
-            ? currentLeaf.epoch + 1
-            : 1;
+        const localEpoch =
+          currentLeaf && Number.isSafeInteger(currentLeaf.epoch) && currentLeaf.epoch >= 0
+            ? currentLeaf.epoch
+            : 0;
+        const sinceEpoch = localEpoch + 1;
         const res = await this.api.listChannelTreekemCommits(chId, { sinceEpoch });
         if (sessionEpoch !== this._sessionEpoch) {
           return { ok: false, reason: "session_changed" };
         }
-        const commits = Array.isArray(res)
+        const rawCommits = Array.isArray(res)
           ? res
           : Array.isArray(res?.commits)
             ? res.commits
             : Array.isArray(res?.items)
               ? res.items
               : [];
+        const commits = rawCommits
+          .filter((c) => c && typeof c === "object")
+          .map((c) => {
+            const unwrapped =
+              c.commit_json && typeof c.commit_json === "object" && !Array.isArray(c.commit_json)
+                ? { ...c.commit_json }
+                : { ...c };
+            if (
+              (typeof unwrapped.sender_sig_b64 !== "string" || !unwrapped.sender_sig_b64) &&
+              typeof c.commit_sig === "string" &&
+              c.commit_sig
+            ) {
+              unwrapped.sender_sig_b64 = c.commit_sig;
+            }
+            if (!unwrapped.channel_id && c.channel_id) {
+              unwrapped.channel_id = c.channel_id;
+            }
+            if (!unwrapped.sender_device_id && c.sender_device_id) {
+              unwrapped.sender_device_id = c.sender_device_id;
+            }
+            if (
+              (unwrapped.epoch === undefined || unwrapped.epoch === null) &&
+              c.epoch !== undefined
+            ) {
+              unwrapped.epoch = c.epoch;
+            }
+            if (
+              (unwrapped.leaf_count === undefined || unwrapped.leaf_count === null) &&
+              c.leaf_count !== undefined
+            ) {
+              unwrapped.leaf_count = c.leaf_count;
+            }
+            return unwrapped;
+          })
+          .sort((a, b) => Number(a.epoch ?? 0) - Number(b.epoch ?? 0));
         syncedCommits = commits.length;
         if (currentLeaf && commits.length > 0) {
           let activeLeaf = currentLeaf;
           for (const c of commits) {
-            if (!c || typeof c !== "object") continue;
+            const cEpoch = Number(c.epoch ?? 0);
+            if (Number.isSafeInteger(activeLeaf.epoch) && cEpoch <= activeLeaf.epoch) {
+              continue;
+            }
             const sDev = String(c.sender_device_id ?? "").trim();
             const sEntry = this._e2ee.peerKeysByDeviceId.get(sDev);
             const sPin = this._e2ee.tofuFingerprints.get(sDev);
-            if (!sEntry?.ikSigPub || !sPin) continue;
+            if (!sEntry?.ikSigPub || !sPin) {
+              // Never skip an intermediate commit; fall back to pairwise envelope sync.
+              break;
+            }
             const sFp = await sha384Hex(sEntry.ikSigPub);
             if (sessionEpoch !== this._sessionEpoch) {
               return { ok: false, reason: "session_changed" };
             }
-            if (sFp !== sPin) continue;
+            if (sFp !== sPin) {
+              // Never skip an intermediate commit on pin mismatch.
+              break;
+            }
             let applied = null;
             try {
               applied = await applyTreeKemCommit({
@@ -4695,7 +4743,7 @@ export class CampfireApp {
                 zeroBytes(applied.cek);
                 return { ok: false, reason: "session_changed" };
               }
-              this._setCek(chId, Number(c.epoch), applied.cek);
+              this._setCek(chId, cEpoch, applied.cek);
               activeLeaf = applied.nextLeafState;
               this._e2ee.treekemLeafStates.set(chId, activeLeaf);
             } catch {
@@ -9979,11 +10027,7 @@ export class CampfireApp {
       return null;
     }
     try {
-      const isDeniable = Boolean(
-        this.state.deniableDmV1Enabled &&
-          this._isDirect1to1Dm(chId) &&
-          this._hasActiveDmRatchet(chId),
-      );
+      // Static-CEK edits must stay signed unless routed through an active ratchet.
       const payload = await encryptMessageEdit({
         channelId: chId,
         messageId: msgId,
@@ -9993,7 +10037,7 @@ export class CampfireApp {
         payloadObj: { v: 1, kind: "text", body },
         cek,
         ikSigPriv: this._e2ee.ikSigPriv,
-        deniable: isDeniable,
+        deniable: false,
         pad: true,
       });
       const updated = await this.api.editMessage(chId, msgId, payload);
@@ -10002,7 +10046,7 @@ export class CampfireApp {
         this.state.messagesByChannel = {
           ...this.state.messagesByChannel,
           [chId]: existingList.map((m) =>
-            m && String(m.id) === msgId ? { ...m, text: body, edited_at: editedAt, verified: !isDeniable } : m,
+            m && String(m.id) === msgId ? { ...m, text: body, edited_at: editedAt, verified: true } : m,
           ),
         };
         if (chId === this.state.activeChannelId) {
@@ -11222,10 +11266,6 @@ export class CampfireApp {
   }
 
   _buildPinRecoveryCard(entry) {
-    const who =
-      entry.kind === "server"
-        ? `server ${entry.label}`
-        : `${entry.label}'s device`;
     const actionRow =
       entry.step === 1
         ? el("div", { className: "row-inline" }, [
@@ -11263,7 +11303,7 @@ export class CampfireApp {
           ]);
     return el("div", { className: "field pin-recovery-card" }, [
       el("div", { className: "muted" }, [
-        `The safety key for ${who} changed. New messages and shared keys stay paused until you compare both Safety Codes and confirm twice.`,
+        "New messages and shared keys stay paused until you review both Safety Codes and confirm the two-step replacement.",
       ]),
       el("div", { className: "field" }, [
         el("span", { className: "muted" }, ["Previous Safety Code"]),
@@ -11288,7 +11328,7 @@ export class CampfireApp {
     return el("div", { className: "banner danger pin-mismatch-banner", role: "alert" }, [
       el("div", { className: "field" }, [
         el("strong", {}, [
-          `Safety key changed for ${who}. Everything stays blocked until you confirm.`,
+          `Safety key changed for ${who}`,
         ]),
         this._buildPinRecoveryCard(entry),
       ]),
@@ -13158,7 +13198,7 @@ export class CampfireApp {
       }),
       el("div", { className: "section-label" }, ["Security & Appearance"]),
       el("button", { className: "nav-item", onClick: () => this.openVerifyModal() }, [
-        "Safety Fingerprint",
+        "Verify Safety Code",
       ]),
       el(
         "button",
@@ -13219,25 +13259,60 @@ export class CampfireApp {
         };
         body = [
           el("div", { className: "muted" }, [
-            "Compare these 96-character safety codes out-of-band with your peer to confirm no one is intercepting your chat.",
+            "Compare these 96-character safety codes directly (in person, by phone, or on another app) with your peer to confirm no one is intercepting your chat.",
           ]),
           ...(devSets?.peer?.length
             ? devSets.peer.map((d) =>
                 el("div", { className: "field" }, [
                   el("div", { className: "row-inline" }, [
                     el("span", { className: "muted" }, [`Peer device ${d.deviceId.slice(0, 12)}…`]),
-                    el("button", { type: "button", className: "ghost", onClick: () => copyCode(d.code) }, ["Copy"]),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "ghost",
+                        "aria-label": `Copy safety code for peer device ${d.deviceId.slice(0, 12)}`,
+                        onClick: () => copyCode(d.code),
+                      },
+                      ["Copy"],
+                    ),
                   ]),
                   el("div", { className: "fingerprint-box" }, [d.code]),
                 ]),
               )
-            : [el("div", { className: "fingerprint-box" }, [this.state.verifyFingerprint])]),
+            : [
+                el("div", { className: "field" }, [
+                  el("div", { className: "row-inline" }, [
+                    el("span", { className: "muted" }, ["Safety Code"]),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "ghost",
+                        "aria-label": "Copy safety code for this chat",
+                        onClick: () => copyCode(this.state.verifyFingerprint),
+                      },
+                      ["Copy"],
+                    ),
+                  ]),
+                  el("div", { className: "fingerprint-box" }, [this.state.verifyFingerprint]),
+                ]),
+              ]),
           ...(devSets?.local?.length
             ? devSets.local.map((d) =>
                 el("div", { className: "field" }, [
                   el("div", { className: "row-inline" }, [
                     el("span", { className: "muted" }, [`Your device ${d.deviceId.slice(0, 12)}…`]),
-                    el("button", { type: "button", className: "ghost", onClick: () => copyCode(d.code) }, ["Copy"]),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "ghost",
+                        "aria-label": `Copy safety code for your device ${d.deviceId.slice(0, 12)}`,
+                        onClick: () => copyCode(d.code),
+                      },
+                      ["Copy"],
+                    ),
                   ]),
                   el("div", { className: "fingerprint-box" }, [d.code]),
                 ]),
@@ -14304,7 +14379,7 @@ export class CampfireApp {
     }
 
     return el("div", { className: "modal-backdrop", onClick: (e) => e.target === e.currentTarget && close() }, [
-      el("div", { className: cardClass, role: "dialog", "aria-modal": "true" }, [
+      el("div", { className: cardClass, role: "dialog", "aria-modal": "true", "aria-label": title }, [
         el("div", { className: "modal-header" }, [
           el("h2", {}, [title]),
           el("button", { className: "ghost", "aria-label": "Close dialog", onClick: close }, ["✕"]),

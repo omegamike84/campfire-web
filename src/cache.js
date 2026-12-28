@@ -26,6 +26,7 @@ const DEFAULT_MAX_ENTRIES = 256;
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
 export const TOFU_PINS_CACHE_KEY = "tofu_pins_v1";
 export const DM_RATCHETS_CACHE_KEY = "dm_ratchets_v1";
+const PINNED_CACHE_KEYS = new Set([TOFU_PINS_CACHE_KEY, DM_RATCHETS_CACHE_KEY]);
 const HEX_SHA384_LOWER_RE = /^[0-9a-f]{96}$/;
 
 function normalizeRecord(record) {
@@ -227,6 +228,9 @@ export class EncryptedCache {
     for (const entry of entries) {
       if (remainingCount <= this._maxEntries && totalBytes <= this._maxBytes) {
         break;
+      }
+      if (PINNED_CACHE_KEYS.has(entry.key)) {
+        continue;
       }
       await this._adapter.delete(entry.key);
       remainingCount -= 1;

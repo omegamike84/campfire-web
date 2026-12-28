@@ -889,7 +889,7 @@ async function spqrKemDecapsulate(ciphertext, secretKey, publicKey = null) {
   throw new RatchetPqUnavailableError();
 }
 
-export function buildSpqrAad(
+export async function buildSpqrAad(
   channelId,
   objUuid,
   authorId,
@@ -898,6 +898,12 @@ export function buildSpqrAad(
   chainIndex,
   dhPubB64,
   replyToId = null,
+  {
+    pn = 0,
+    kemPubB64 = null,
+    kemCiphertextB64 = null,
+    pqAt = null,
+  } = {},
 ) {
   const ch = normId(channelId, "channel_id");
   const obj = normId(objUuid, "obj_uuid");
@@ -909,10 +915,31 @@ export function buildSpqrAad(
   if (!dh || dh.includes("|")) {
     throw new RatchetError("dh_pub_b64 must be a non-empty base64 string without '|'");
   }
+  const pnVal = strictInt(pn ?? 0, "pn", 0);
+  const pqAtStr =
+    pqAt !== null && pqAt !== undefined ? String(strictInt(pqAt, "pq_at", 0)) : "";
+  const normKemCtB64 =
+    typeof kemCiphertextB64 === "string" && kemCiphertextB64.trim().length > 0
+      ? kemCiphertextB64.trim()
+      : "";
+  const normKemPubB64 =
+    typeof kemPubB64 === "string" && kemPubB64.trim().length > 0
+      ? kemPubB64.trim()
+      : "";
+  const kemCtBytes = normKemCtB64
+    ? decodeBase64Any(normKemCtB64, "kem_ciphertext_b64")
+    : new Uint8Array(0);
+  const kemPubBytes = normKemPubB64
+    ? decodeBase64Any(normKemPubB64, "kem_pub_b64")
+    : new Uint8Array(0);
+  const extra = concatBytes(kemCtBytes, kemPubBytes);
+  const digest = new Uint8Array(await getSubtle().digest("SHA-384", toArrayBuffer(extra)));
   const rep = replyToId ? normId(replyToId, "reply_to_id", true) : "";
   return concatBytes(
     utf8Encode(SPQR_AAD_PREFIX),
-    utf8Encode(`${ch}|${obj}|${auth}|${ep}|${dev}|${idx}|${dh}|${rep}`),
+    utf8Encode(
+      `${ch}|${obj}|${auth}|${ep}|${dev}|${idx}|${dh}|${pnVal}|${pqAtStr}|${bytesToHex(digest)}|${rep}`,
+    ),
   );
 }
 
@@ -1126,7 +1153,8 @@ export class SpqrDoubleRatchet {
       }
 
       const dhPubB64 = encodeBase64(this._dhSendPub);
-      const aad = buildSpqrAad(
+      const kemPubB64 = this._kemSendPub ? encodeBase64(this._kemSendPub) : null;
+      const aad = await buildSpqrAad(
         this.channelId,
         objUuid,
         authorId,
@@ -1135,6 +1163,12 @@ export class SpqrDoubleRatchet {
         idx,
         dhPubB64,
         replyToId,
+        {
+          pn: this.prevSendCount,
+          kemPubB64,
+          kemCiphertextB64: nextKemCtB64,
+          pqAt: nextPqAt,
+        },
       );
       const iv = nonce
         ? cloneBytes(requireBytes(nonce, NONCE_LEN, "nonce"))
@@ -1209,7 +1243,7 @@ export class SpqrDoubleRatchet {
         ? strictInt(ratchetHeader.pq_at, "ratchet_header.pq_at", 0)
         : null;
 
-    const aad = buildSpqrAad(
+    const aad = await buildSpqrAad(
       this.channelId,
       objUuid,
       authorId,
@@ -1218,6 +1252,12 @@ export class SpqrDoubleRatchet {
       idx,
       dhPubB64,
       replyToId,
+      {
+        pn,
+        kemPubB64: headerKemPubB64,
+        kemCiphertextB64: headerKemCtB64,
+        pqAt: headerPqAt,
+      },
     );
 
     // 1. Check skipped-key cache first (out-of-order delivery across current or previous chains).
@@ -1246,6 +1286,7 @@ export class SpqrDoubleRatchet {
       let dhIn = null;
       let dhOut = null;
       let dhStep = null;
+      let nextRootKey = null;
       let pqStep = null;
       let kemSs = null;
       let tempRecvCk = null;
@@ -1280,7 +1321,7 @@ export class SpqrDoubleRatchet {
 
         dhIn = await x25519Dh(this._dhSendPriv, remoteDhPub);
         dhStep = await spqrDhRatchetStep(this._rootKey, dhIn);
-        let nextRootKey = dhStep.nextRootKey;
+        nextRootKey = dhStep.nextRootKey;
         tempRecvCk = dhStep.newChainKey;
 
         // If header carries a DH-turn PQ ciphertext (pq_at === null), mix into rootKey immediately.
@@ -1332,6 +1373,7 @@ export class SpqrDoubleRatchet {
         sendDhSecret = await x25519Dh(newSendDh.privateKey, remoteDhPub);
         sendDhStep = await spqrDhRatchetStep(nextRootKey, sendDhSecret);
         zeroize(nextRootKey);
+        nextRootKey = null;
 
         // Commit new state atomically.
         if (currentRecvHex) {
@@ -1384,6 +1426,7 @@ export class SpqrDoubleRatchet {
         if (dhIn) zeroize(dhIn);
         if (dhOut) zeroize(dhOut);
         if (kemSs) zeroize(kemSs);
+        if (nextRootKey) zeroize(nextRootKey);
         if (tempRecvCk) zeroize(tempRecvCk);
         if (targetMk) zeroize(targetMk);
         if (sendDhSecret) zeroize(sendDhSecret);

@@ -123,17 +123,16 @@ test("campfire-web deniable 1:1 DM send, edit, and fail-closed verification", as
   assert.equal(rejected.ok, false);
   assert.equal(rejected.error, "missing_signature");
 
-  // Accepted for 1:1 DM
-  const accepted = await decryptAndVerifyMessage({
+  // Static-CEK unsigned 1:1 DM MUST fail closed (requires active ratchet envelope)
+  const unsignedStatic = await decryptAndVerifyMessage({
     rawMessage: rawVectorMsg,
     channelId: dm.channel_id,
     cek,
     senderIkSigPub: null,
     allowDeniable1to1: true,
   });
-  assert.equal(accepted.ok, true);
-  assert.equal(accepted.verified, false);
-  assert.equal(accepted.text, "deniable secret hello");
+  assert.equal(unsignedStatic.ok, false);
+  assert.equal(unsignedStatic.error, "missing_signature");
 
   // Present-but-empty sig MUST fail closed even on 1:1 DM
   const emptySig = await decryptAndVerifyMessage({
@@ -201,8 +200,8 @@ test("campfire-web deniable 1:1 DM send, edit, and fail-closed verification", as
     senderIkSigPub: null,
     allowDeniable1to1: true,
   });
-  assert.equal(decEdit.ok, true);
-  assert.equal(decEdit.text, "padded edited");
+  assert.equal(decEdit.ok, false);
+  assert.equal(decEdit.error, "missing_signature");
 
   // Capabilities helper
   assert.deepEqual(
