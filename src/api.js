@@ -1064,6 +1064,24 @@ export class CampfireApiClient {
     });
   }
 
+  uploadAttachment(channelId, ciphertextBytes, attachmentId = null) {
+    const headers = { "Content-Type": "application/octet-stream" };
+    if (attachmentId) headers["x-attachment-id"] = String(attachmentId);
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/attachments`, {
+      method: "POST",
+      rawBody: ciphertextBytes,
+      headers,
+    });
+  }
+
+  uploadAttachmentPreview(attachmentId, ciphertextBytes) {
+    return this.request(`/api/v1/attachments/${encodeURIComponent(attachmentId)}/preview`, {
+      method: "POST",
+      rawBody: ciphertextBytes,
+      headers: { "Content-Type": "application/octet-stream" },
+    });
+  }
+
   downloadEncryptedAttachment(attachmentId) {
     return this.request(`/api/v1/attachments/${encodeURIComponent(attachmentId)}`, {
       responseType: "arrayBuffer",

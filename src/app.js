@@ -26,12 +26,14 @@ import {
 } from "./campsite.js";
 import {
   aesGcmDecrypt,
+  aesGcmEncrypt,
   computeSafetyFingerprint,
   deriveCacheCryptoKey,
   formatFingerprint,
   fromBase64,
   generateAesKeyBytes,
   getPqStatus,
+  getRandomBytes,
   hkdfSha384,
   isPqAvailable,
   pqKemDecapsulate,
@@ -57,6 +59,7 @@ import {
   encryptDeviceLabel,
   encryptMessageEdit,
   normalizeBridgeBadge,
+  padAttachmentPayload,
   parseArchivedOrigin,
   parseBridgedAuthor,
   resolveDisplayedArchivedOrigin,
@@ -112,6 +115,7 @@ import {
   PRESET_LABELS,
   PRESET_ORDER,
   saveThemeState,
+  SYSTEM_PRESET,
 } from "./themes.js";
 import {
   applyToyEvent,
@@ -166,6 +170,17 @@ const MAX_GROUP_DM_PICK = 15;
 const MAX_AI_MEMORY_EVENTS = 20;
 const MAX_AI_MEMORY_JSON_CHARS = 16384;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+const CONTROL_AND_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g;
+const LIGHTBOX_SRC_ALLOWLIST_RE =
+  /^(?:blob:[^\s\u0000-\u001f\u007f]+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+)$/i;
+const PREVIEW_FAILED_CACHE_MAX = 256;
+
+function sanitizeLightboxLabel(raw, maxLen = 128) {
+  return String(raw ?? "")
+    .replace(CONTROL_AND_BIDI_RE, "")
+    .trim()
+    .slice(0, maxLen);
+}
 const HYBRID_KEM_PUB_LEN = 1216;
 const HYBRID_KEM_PRIV_LEN = 2432;
 const HYBRID_SIG_PRIV_LEN = 4064;
@@ -585,6 +600,259 @@ export async function stripImageExifToBytes(
   } finally {
     if (typeof bitmap.close === "function") bitmap.close();
   }
+}
+
+export const ATTACHMENT_MAX_DECODE_DIM = 4096;
+export const ATTACHMENT_MAX_IMAGE_PIXELS = 16_777_216;
+export const ATTACHMENT_MAX_PREVIEW_DIM = 320;
+export const DEFAULT_MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const COMPOSER_MAX_HEIGHT_PX = 160;
+
+export function detectAllowedImageMime(bytes) {
+  if (!bytes || bytes.byteLength < 3) return null;
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return "image/png";
+  }
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  return null;
+}
+
+export function readAttachmentImageDimensions(bytes) {
+  if (!bytes || bytes.byteLength < 10) return null;
+  const len = bytes.byteLength;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+  if (len >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
+  }
+  if (len >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
+  }
+  if (len >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let off = 2;
+    while (off + 9 < len) {
+      if (bytes[off] !== 0xff) {
+        off += 1;
+        continue;
+      }
+      const marker = bytes[off + 1];
+      if (marker === 0xff) {
+        off += 1;
+        continue;
+      }
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+        off += 2;
+        continue;
+      }
+      const segLen = view.getUint16(off + 2, false);
+      if (segLen < 2 || off + 2 + segLen > len) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        return { height: view.getUint16(off + 5, false), width: view.getUint16(off + 7, false) };
+      }
+      off += 2 + segLen;
+    }
+    return null;
+  }
+  if (
+    len >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const tag = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (tag === "VP8X") {
+      return {
+        width: 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)),
+        height: 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16)),
+      };
+    }
+    if (tag === "VP8L" && bytes[20] === 0x2f) {
+      const b0 = bytes[21];
+      const b1 = bytes[22];
+      const b2 = bytes[23];
+      const b3 = bytes[24];
+      return {
+        width: 1 + (((b1 & 0x3f) << 8) | b0),
+        height: 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6)),
+      };
+    }
+    if (tag === "VP8 " && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      return {
+        width: view.getUint16(26, true) & 0x3fff,
+        height: view.getUint16(28, true) & 0x3fff,
+      };
+    }
+  }
+  return null;
+}
+
+export function isSafeAttachmentImage(bytes) {
+  const mime = detectAllowedImageMime(bytes);
+  if (!mime) return false;
+  const dims = readAttachmentImageDimensions(bytes);
+  if (!dims || dims.width < 1 || dims.height < 1) return false;
+  if (dims.width > ATTACHMENT_MAX_DECODE_DIM || dims.height > ATTACHMENT_MAX_DECODE_DIM) {
+    return false;
+  }
+  return dims.width * dims.height <= ATTACHMENT_MAX_IMAGE_PIXELS;
+}
+
+export async function stripAttachmentImageExif(raw) {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const detectedMime = detectAllowedImageMime(bytes);
+  if (!detectedMime) return bytes;
+  if (!isSafeAttachmentImage(bytes)) {
+    throw new Error("Image dimensions exceed safety limits or header is invalid.");
+  }
+  if (
+    typeof createImageBitmap !== "function" ||
+    typeof document === "undefined" ||
+    typeof document.createElement !== "function" ||
+    typeof Blob === "undefined"
+  ) {
+    throw new Error("Failed to strip image metadata: canvas APIs unavailable.");
+  }
+  const bmp = await createImageBitmap(new Blob([bytes.slice()], { type: detectedMime }));
+  try {
+    if (
+      bmp.width < 1 ||
+      bmp.height < 1 ||
+      bmp.width > ATTACHMENT_MAX_DECODE_DIM ||
+      bmp.height > ATTACHMENT_MAX_DECODE_DIM ||
+      bmp.width * bmp.height > ATTACHMENT_MAX_IMAGE_PIXELS
+    ) {
+      throw new Error("Image dimensions exceed safety limits.");
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = bmp.width;
+    canvas.height = bmp.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Failed to strip image metadata: canvas 2D context unavailable.");
+    }
+    ctx.drawImage(bmp, 0, 0);
+    const blob = await new Promise((resolve) =>
+      canvas.toBlob(resolve, detectedMime, detectedMime === "image/png" ? undefined : 0.92),
+    );
+    if (!blob) {
+      throw new Error("Failed to strip image metadata: canvas re-encoding failed.");
+    }
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    if (typeof bmp.close === "function") bmp.close();
+  }
+}
+
+export async function createAttachmentPreviewWebp(safeRaw, maxDim = ATTACHMENT_MAX_PREVIEW_DIM) {
+  const bytes = safeRaw instanceof Uint8Array ? safeRaw : new Uint8Array(safeRaw);
+  const detectedMime = detectAllowedImageMime(bytes);
+  if (!detectedMime || !isSafeAttachmentImage(bytes)) return null;
+  if (
+    typeof createImageBitmap !== "function" ||
+    typeof document === "undefined" ||
+    typeof document.createElement !== "function" ||
+    typeof Blob === "undefined"
+  ) {
+    return null;
+  }
+  let bmp = null;
+  try {
+    bmp = await createImageBitmap(new Blob([bytes.slice()], { type: detectedMime }));
+    if (
+      bmp.width < 1 ||
+      bmp.height < 1 ||
+      bmp.width > ATTACHMENT_MAX_DECODE_DIM ||
+      bmp.height > ATTACHMENT_MAX_DECODE_DIM ||
+      bmp.width * bmp.height > ATTACHMENT_MAX_IMAGE_PIXELS
+    ) {
+      return null;
+    }
+    const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(bmp, 0, 0, w, h);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/webp", 0.8));
+    if (!blob) return null;
+    return new Uint8Array(await blob.arrayBuffer());
+  } catch {
+    return null;
+  } finally {
+    if (bmp && typeof bmp.close === "function") bmp.close();
+  }
+}
+
+export function wrapComposerSelection(textarea, prefix, suffix = prefix) {
+  const value = String(textarea?.value ?? "");
+  const start = Number.isInteger(textarea?.selectionStart) ? textarea.selectionStart : value.length;
+  const end = Number.isInteger(textarea?.selectionEnd) ? textarea.selectionEnd : start;
+  const lo = Math.max(0, Math.min(start, end, value.length));
+  const hi = Math.max(lo, Math.min(Math.max(start, end), value.length));
+  const selected = value.slice(lo, hi);
+  const nextValue = `${value.slice(0, lo)}${prefix}${selected}${suffix}${value.slice(hi)}`;
+  const nextStart = lo + prefix.length;
+  const nextEnd = nextStart + selected.length;
+  if (textarea && typeof textarea === "object") {
+    textarea.value = nextValue;
+    try {
+      textarea.selectionStart = nextStart;
+      textarea.selectionEnd = nextEnd;
+    } catch {
+      // Ignore selection assignment errors on detached/mock nodes.
+    }
+  }
+  return { value: nextValue, selectionStart: nextStart, selectionEnd: nextEnd };
+}
+
+export function autoGrowTextarea(textarea, maxPx = COMPOSER_MAX_HEIGHT_PX) {
+  if (!textarea || !textarea.style) return;
+  textarea.style.height = "auto";
+  const rawScroll = Number(textarea.scrollHeight);
+  if (Number.isFinite(rawScroll) && rawScroll > 0) {
+    textarea.style.height = `${Math.min(maxPx, rawScroll)}px`;
+  }
+}
+
+function normalizeAttachmentUploadId(uploaded, fallbackId) {
+  const candidate = uploaded?.attachment_id ?? uploaded?.id;
+  if (candidate !== undefined && candidate !== null && String(candidate).trim() !== "") {
+    return String(candidate).trim();
+  }
+  return String(fallbackId);
 }
 
 export async function subscribeWebPushWithVapid({ api, registration, vapidPublicKey = null }) {
@@ -1795,6 +2063,24 @@ export class CampfireApp {
     this.root = root;
     this.themeState = loadThemeState();
     applyThemeToDocument(this.themeState.preset, this.themeState);
+    this._themeMediaQuery = null;
+    this._onThemeMediaChange = () => {
+      if (this.themeState.preset === SYSTEM_PRESET) {
+        applyThemeToDocument(SYSTEM_PRESET, this.themeState);
+      }
+    };
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      try {
+        this._themeMediaQuery = window.matchMedia("(prefers-color-scheme: light)");
+        if (typeof this._themeMediaQuery?.addEventListener === "function") {
+          this._themeMediaQuery.addEventListener("change", this._onThemeMediaChange);
+        } else if (typeof this._themeMediaQuery?.addListener === "function") {
+          this._themeMediaQuery.addListener(this._onThemeMediaChange);
+        }
+      } catch {
+        this._themeMediaQuery = null;
+      }
+    }
 
     this.api = new CampfireApiClient();
     this.api.onTokensRefreshed = ({ accessToken }) => {
@@ -1849,9 +2135,17 @@ export class CampfireApp {
     this._p2pSessions = new Map();
     this._rtcPeerConnectionImpl = null;
     this._pendingFileInputDm = null;
+    this._previewUrlCache = new Map();
+    this._previewInflight = new Set();
+    this._previewFailedIds = new Set();
     this._modalPrevFocus = null;
     this._onWindowKeyDown = (event) => {
       if (!event || event.key !== "Escape") return;
+      if (this.state.lightbox) {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        this.closeLightbox();
+        return;
+      }
       if (!this.state.modal) return;
       if (typeof event.preventDefault === "function") event.preventDefault();
       this._closeActiveModal({ restoreFocus: true });
@@ -1919,6 +2213,10 @@ export class CampfireApp {
       channelMembersByChannel: {},
       friendHandleInput: "",
       modal: null, // null | "themes" | "verify" | "profile" | "new_group" | "group_members" | "ai_agents" | "campsite"
+      lightbox: null, // null | { src, alt, filename }
+      maxUploadBytes: DEFAULT_MAX_UPLOAD_BYTES,
+      verifiedPeerIds: new Set(),
+      verifyPeerUserId: "",
       verifyFingerprint: "",
       verifyError: "",
       themeImportError: "",
@@ -2200,6 +2498,7 @@ export class CampfireApp {
     this._stopToyTimerTick();
     this._cancelAllP2pTransfers();
     this._revokeAllTraceObjectUrls();
+    this._revokeAllPreviewObjectUrls();
     this._clearDmCallState();
     clearMarkdownCache();
     this._zeroE2eeState(this._e2ee);
@@ -2225,6 +2524,18 @@ export class CampfireApp {
       this._onWindowKeyDown
     ) {
       window.removeEventListener("keydown", this._onWindowKeyDown);
+    }
+    if (this._themeMediaQuery && this._onThemeMediaChange) {
+      try {
+        if (typeof this._themeMediaQuery.removeEventListener === "function") {
+          this._themeMediaQuery.removeEventListener("change", this._onThemeMediaChange);
+        } else if (typeof this._themeMediaQuery.removeListener === "function") {
+          this._themeMediaQuery.removeListener(this._onThemeMediaChange);
+        }
+      } catch {
+        // Ignore matchMedia cleanup errors.
+      }
+      this._themeMediaQuery = null;
     }
     this._modalPrevFocus = null;
     if (
@@ -3313,25 +3624,40 @@ export class CampfireApp {
     }
   }
 
-  _recordPinMismatch({ pinKey, kind = "peer", label = "", oldFingerprint, newFingerprint }) {
+  _recordPinMismatch({
+    pinKey,
+    kind = "peer",
+    userId = "",
+    label = "",
+    oldFingerprint,
+    newFingerprint,
+  }) {
     const key = String(pinKey ?? "").trim();
     const oldFp = String(oldFingerprint ?? "").trim().toLowerCase();
     const newFp = String(newFingerprint ?? "").trim().toLowerCase();
     if (!key || !HEX_SHA384_LOWER_RE.test(oldFp) || !HEX_SHA384_LOWER_RE.test(newFp)) return null;
     if (oldFp === newFp) return null;
 
+    const normalizedKind = kind === "server" ? "server" : "peer";
     const list = Array.isArray(this.state.pinMismatches) ? [...this.state.pinMismatches] : [];
     const existingIdx = list.findIndex((m) => m.pinKey === key);
     const prev = existingIdx >= 0 ? list[existingIdx] : null;
+    const resolvedUserId =
+      normalizedKind === "peer"
+        ? String(
+            userId || prev?.userId || this._e2ee.peerKeysByDeviceId?.get(key)?.userId || "",
+          ).trim()
+        : "";
     const preserveStep =
       prev && prev.oldFingerprint === oldFp && prev.newFingerprint === newFp ? prev.step : 0;
     const cleanLabel = sanitizeRemoteDisplay(
-      label || (kind === "server" ? key.replace(/^server:/, "") : key.slice(0, 12)),
+      label || (normalizedKind === "server" ? key.replace(/^server:/, "") : key.slice(0, 12)),
       64,
     );
     const entry = {
       pinKey: key,
-      kind: kind === "server" ? "server" : "peer",
+      kind: normalizedKind,
+      ...(resolvedUserId ? { userId: resolvedUserId } : {}),
       label: cleanLabel,
       oldFingerprint: oldFp,
       newFingerprint: newFp,
@@ -3345,8 +3671,16 @@ export class CampfireApp {
       list.push(entry);
     }
     this.state.pinMismatches = list;
+    let clearedVerified = false;
+    if (resolvedUserId && this.state.verifiedPeerIds instanceof Set) {
+      clearedVerified = this.state.verifiedPeerIds.delete(resolvedUserId);
+    }
     this.render(
-      RENDER_REGIONS.BANNERS | (this.state.modal === "pin_recovery" ? RENDER_REGIONS.MODAL : 0),
+      RENDER_REGIONS.BANNERS |
+        (this.state.modal === "pin_recovery" ? RENDER_REGIONS.MODAL : 0) |
+        (clearedVerified
+          ? RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.MODAL
+          : 0),
     );
     return entry;
   }
@@ -3421,6 +3755,10 @@ export class CampfireApp {
       return { ok: false, error: "confirmation_required" };
     }
     this._e2ee.tofuFingerprints.set(entry.pinKey, entry.newFingerprint);
+    let clearedVerified = false;
+    if (entry.userId && this.state.verifiedPeerIds instanceof Set) {
+      clearedVerified = this.state.verifiedPeerIds.delete(String(entry.userId));
+    }
     this.state.pinMismatches = list.filter((m) => m.pinKey !== key);
     await this._persistTofuPins();
     if (this.state.pinMismatches.length === 0 && this.state.modal === "pin_recovery") {
@@ -3432,7 +3770,11 @@ export class CampfireApp {
         ? `Saved safety key updated for server ${entry.label}.`
         : `Saved safety key updated for ${entry.label}. New messages can now be checked.`,
     );
-    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.MODAL);
+    this.render(
+      RENDER_REGIONS.BANNERS |
+        RENDER_REGIONS.MODAL |
+        (clearedVerified ? RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL : 0),
+    );
     return { ok: true, pinKey: entry.pinKey, fingerprint: entry.newFingerprint };
   }
 
@@ -4593,6 +4935,7 @@ export class CampfireApp {
         this._recordPinMismatch({
           pinKey: senderDevId,
           kind: "peer",
+          userId: senderEntry.userId || "",
           label: senderEntry.username || senderDevId.slice(0, 12),
           oldFingerprint: pinnedFp,
           newFingerprint: actualFp,
@@ -7109,6 +7452,7 @@ export class CampfireApp {
           this._recordPinMismatch({
             pinKey: devId,
             kind: "peer",
+            userId,
             label: item.username || devId.slice(0, 12),
             oldFingerprint: pinned,
             newFingerprint: fp,
@@ -7284,6 +7628,7 @@ export class CampfireApp {
         this._recordPinMismatch({
           pinKey: devId,
           kind: "peer",
+          userId,
           label: item.username || devId.slice(0, 12),
           oldFingerprint: pinned,
           newFingerprint: fp,
@@ -9373,6 +9718,10 @@ export class CampfireApp {
       try {
         const info = await this.api.getServerInfo();
         this.state.aiAgentsEnabled = Boolean(info?.ai_agents_enabled);
+        const capNum = Number(info?.max_upload_bytes);
+        if (Number.isFinite(capNum) && capNum > 0) {
+          this.state.maxUploadBytes = capNum;
+        }
         this.state.homeDomain = sanitizePeerDomain(info?.home_domain || user?.home_domain);
         this.state.federationEnabled = Boolean(info?.federation_enabled);
         const phase16Caps = detectPhase16Capabilities(info);
@@ -9660,6 +10009,12 @@ export class CampfireApp {
     this.state.vapidPublicKey = "";
     this.state.pushBusy = false;
     this._revokeAllTraceObjectUrls();
+    this._revokeAllPreviewObjectUrls();
+    if (this.state.verifiedPeerIds instanceof Set) {
+      this.state.verifiedPeerIds.clear();
+    }
+    this.state.lightbox = null;
+    this.state.verifyPeerUserId = "";
     this.state.tracesByChannel = {};
     this.state.emberByChannel = {};
     this.state.tracesModalChannelId = "";
@@ -9750,6 +10105,7 @@ export class CampfireApp {
       }
     }
 
+    this.state.verifyPeerUserId = targetPeerId;
     if (this.state.demoMode || !selfId || !targetPeerId || targetPeerId === selfId) {
       failClosed(
         "Safety fingerprint unavailable: select a peer DM or load real post-quantum identity keys first.",
@@ -11093,6 +11449,341 @@ export class CampfireApp {
     }
   }
 
+  _revokeAllPreviewObjectUrls() {
+    if (this._previewUrlCache && this._previewUrlCache.size > 0) {
+      for (const url of this._previewUrlCache.values()) {
+        if (typeof url === "string" && url.startsWith("blob:")) {
+          this._revokeTransferUrl(url);
+        }
+      }
+      this._previewUrlCache.clear();
+    }
+    if (this._previewInflight) {
+      this._previewInflight.clear();
+    }
+    if (this._previewFailedIds) {
+      this._previewFailedIds.clear();
+    }
+  }
+
+  _markPreviewFailed(cacheKey) {
+    if (!cacheKey || this._destroyed) return;
+    if (!(this._previewFailedIds instanceof Set)) {
+      this._previewFailedIds = new Set();
+    }
+    if (this._previewFailedIds.has(cacheKey)) {
+      this._previewFailedIds.delete(cacheKey);
+    } else if (this._previewFailedIds.size >= PREVIEW_FAILED_CACHE_MAX) {
+      const oldest = this._previewFailedIds.values().next().value;
+      if (oldest !== undefined) this._previewFailedIds.delete(oldest);
+    }
+    this._previewFailedIds.add(cacheKey);
+  }
+
+  _isPeerVerified(peerUserId) {
+    if (!peerUserId || !(this.state.verifiedPeerIds instanceof Set)) return false;
+    return this.state.verifiedPeerIds.has(String(peerUserId));
+  }
+
+  togglePeerVerified(peerUserId) {
+    const pid = String(peerUserId || "").trim();
+    if (!pid) return false;
+    if (!(this.state.verifiedPeerIds instanceof Set)) {
+      this.state.verifiedPeerIds = new Set();
+    }
+    let next = false;
+    if (this.state.verifiedPeerIds.has(pid)) {
+      this.state.verifiedPeerIds.delete(pid);
+      next = false;
+    } else {
+      this.state.verifiedPeerIds.add(pid);
+      next = true;
+    }
+    this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL | RENDER_REGIONS.MODAL);
+    return next;
+  }
+
+  openLightbox({ src, alt = "Image preview", filename = "" } = {}) {
+    const safeSrc = typeof src === "string" ? src.trim() : "";
+    if (!safeSrc || !LIGHTBOX_SRC_ALLOWLIST_RE.test(safeSrc)) return;
+    const safeFilename = sanitizeLightboxLabel(filename, 128);
+    const safeAlt = sanitizeLightboxLabel(alt, 128) || "Image preview";
+    this.state.lightbox = { src: safeSrc, alt: safeAlt, filename: safeFilename };
+    this.render(RENDER_REGIONS.MODAL);
+  }
+
+  closeLightbox() {
+    if (!this.state.lightbox) return;
+    this.state.lightbox = null;
+    this.render(RENDER_REGIONS.MODAL);
+  }
+
+  async loadAttachmentPreview(channelId, attachment) {
+    const previewId = attachment?.preview_attachment_id;
+    const keyB64 = attachment?.file_key_b64 || attachment?.file_key;
+    const nonceB64 = attachment?.preview_nonce_b64;
+    const cacheKey = String(attachment?.attachment_id || previewId || "");
+    if (!previewId || !keyB64 || !nonceB64 || !cacheKey) return null;
+    if (this._previewUrlCache?.has(cacheKey)) {
+      return this._previewUrlCache.get(cacheKey);
+    }
+    if (this._previewFailedIds?.has(cacheKey)) return null;
+    if (this._previewInflight?.has(cacheKey)) return null;
+    if (typeof this.api?.downloadAttachmentPreview !== "function") return null;
+    this._previewInflight.add(cacheKey);
+    try {
+      const encBuf = await this.api.downloadAttachmentPreview(previewId);
+      const encBytes = encBuf instanceof Uint8Array ? encBuf : new Uint8Array(encBuf);
+      const fileKey = fromBase64(String(keyB64));
+      let raw;
+      try {
+        const nonce = fromBase64(String(nonceB64));
+        const aad = utf8Encode(
+          `campfire-att-v1|${String(channelId).trim().toLowerCase()}|${String(previewId).trim().toLowerCase()}|preview`,
+        );
+        raw = await aesGcmDecrypt(fileKey, nonce, encBytes, aad);
+      } finally {
+        zeroBytes(fileKey);
+      }
+      const padV = Number(attachment.preview_pad_v ?? 0);
+      if (padV === 1) {
+        raw = unpadAttachmentPayload(raw);
+      } else if (padV !== 0) {
+        throw new Error("Unsupported preview padding version.");
+      }
+      const expectedSha = String(attachment.preview_sha384_hex ?? "").trim().toLowerCase();
+      if (expectedSha) {
+        const gotSha = await sha384Hex(raw);
+        if (gotSha.toLowerCase() !== expectedSha) {
+          throw new Error("Preview integrity verification failed.");
+        }
+      }
+      const mime = detectAllowedImageMime(raw);
+      if (!mime || !isSafeAttachmentImage(raw)) {
+        this._markPreviewFailed(cacheKey);
+        return null;
+      }
+      let url = null;
+      if (
+        typeof Blob !== "undefined" &&
+        typeof URL !== "undefined" &&
+        typeof URL.createObjectURL === "function"
+      ) {
+        url = URL.createObjectURL(new Blob([raw], { type: mime }));
+      } else {
+        url = `data:${mime};base64,${toBase64(raw)}`;
+      }
+      if (this._destroyed) {
+        if (url.startsWith("blob:")) this._revokeTransferUrl(url);
+        return null;
+      }
+      this._previewFailedIds?.delete(cacheKey);
+      this._previewUrlCache.set(cacheKey, url);
+      this.render(RENDER_REGIONS.MESSAGES);
+      return url;
+    } catch {
+      this._markPreviewFailed(cacheKey);
+      return null;
+    } finally {
+      this._previewInflight.delete(cacheKey);
+    }
+  }
+
+  async uploadAndSendAttachment(file, captionOverride = null) {
+    if (!file) return null;
+    const chId = this.state.activeChannelId;
+    const activeChannel = this.state.channels.find((c) => c.id === chId) ?? null;
+    if (activeChannel?.is_archived === true) {
+      this.setNotice("warning", "This channel is archived and read-only.");
+      return null;
+    }
+    const maxBytes =
+      Number.isFinite(Number(this.state.maxUploadBytes)) && Number(this.state.maxUploadBytes) > 0
+        ? Number(this.state.maxUploadBytes)
+        : DEFAULT_MAX_UPLOAD_BYTES;
+    const fileSize = Number(file.size ?? 0);
+    if (fileSize > maxBytes) {
+      this.setNotice(
+        "warning",
+        `File is too large to upload (${formatByteSize(fileSize)} exceeds the ${formatByteSize(maxBytes)} server limit). Try a smaller file or direct P2P transfer.`,
+      );
+      return null;
+    }
+    if (!this.state.demoMode && !isPqAvailable()) {
+      this.setNotice(
+        "danger",
+        "Refusing to upload attachment: ML-KEM-768 / ML-DSA-65 WASM provider is not loaded (fail-closed).",
+      );
+      return null;
+    }
+    if (!this.state.demoMode && isPqAvailable() && (!this._e2ee.ikSigPriv || !this._e2ee.deviceId)) {
+      this.setNotice(
+        "danger",
+        "Refusing to upload attachment: active post-quantum device identity is not initialized (fail-closed).",
+      );
+      return null;
+    }
+    const isDirect1to1 = this._isDirect1to1Dm(chId);
+    const hasActiveRatchet = isDirect1to1 && this._hasActiveDmRatchet(chId);
+    const dmRatchet = hasActiveRatchet ? this.getDmRatchet(chId) : null;
+    const latest = this._getLatestCek(chId);
+    if (!latest && !hasActiveRatchet) {
+      this.setNotice(
+        "warning",
+        "No channel encryption key (CEK) available yet — waiting for PQ key envelope.",
+      );
+      return null;
+    }
+
+    const fileKey = await generateAesKeyBytes();
+    try {
+      const rawBuf = await file.arrayBuffer();
+      const rawOrig = rawBuf instanceof Uint8Array ? rawBuf : new Uint8Array(rawBuf);
+      const raw = await stripAttachmentImageExif(rawOrig);
+      const rawSha = await sha384Hex(raw);
+      const padded = padAttachmentPayload(raw);
+      const attachmentId = generateClientUuid();
+      const nonce = getRandomBytes(12);
+      const aad = utf8Encode(
+        `campfire-att-v1|${String(chId).trim().toLowerCase()}|${String(attachmentId).trim().toLowerCase()}|file`,
+      );
+      const enc = await aesGcmEncrypt(fileKey, padded, aad, nonce);
+      const uploadFn =
+        typeof this.api.uploadAttachment === "function"
+          ? (cId, bytes, attId) => this.api.uploadAttachment(cId, bytes, attId)
+          : (cId, bytes, attId) => this.api.uploadEncryptedAttachment(cId, bytes, attId);
+      const uploaded = await uploadFn(chId, enc.ciphertext, attachmentId);
+      const resolvedAttachmentId = normalizeAttachmentUploadId(uploaded, attachmentId);
+
+      let previewId = null;
+      let previewNonceB64 = null;
+      let previewSha = null;
+      let previewPadV = undefined;
+      const previewRaw = await createAttachmentPreviewWebp(raw);
+      if (previewRaw && typeof this.api.uploadAttachmentPreview === "function") {
+        try {
+          const pSha = await sha384Hex(previewRaw);
+          const pPadded = padAttachmentPayload(previewRaw);
+          const pNonce = getRandomBytes(12);
+          const pAad = utf8Encode(
+            `campfire-att-v1|${String(chId).trim().toLowerCase()}|${String(resolvedAttachmentId).trim().toLowerCase()}|preview`,
+          );
+          const pEnc = await aesGcmEncrypt(fileKey, pPadded, pAad, pNonce);
+          await this.api.uploadAttachmentPreview(resolvedAttachmentId, pEnc.ciphertext);
+          previewId = resolvedAttachmentId;
+          previewNonceB64 = toBase64(pNonce);
+          previewSha = pSha;
+          previewPadV = 1;
+        } catch (previewErr) {
+          console.warn(
+            "Attachment preview upload failed; sending attachment without preview.",
+            previewErr,
+          );
+          previewId = null;
+          previewNonceB64 = null;
+          previewSha = null;
+          previewPadV = undefined;
+        }
+      }
+
+      const safeName =
+        String(file.name || "attachment")
+          .replace(/[\\/\x00-\x1f\x7f<>:"|?*]+/g, "_")
+          .replace(/^\.+/, "")
+          .slice(0, 128) || "attachment";
+
+      const attachmentMeta = {
+        attachment_id: resolvedAttachmentId,
+        filename: safeName,
+        mime_type: String(file.type || "application/octet-stream"),
+        size_bytes: raw.byteLength,
+        ciphertext_byte_size: enc.ciphertext.byteLength,
+        file_key_b64: toBase64(fileKey),
+        nonce_b64: toBase64(nonce),
+        sha384_hex: rawSha,
+        pad_v: 1,
+        preview_attachment_id: previewId,
+        preview_nonce_b64: previewNonceB64,
+        preview_sha384_hex: previewSha,
+        ...(previewPadV !== undefined ? { preview_pad_v: previewPadV } : {}),
+      };
+
+      const caption =
+        captionOverride !== null && captionOverride !== undefined
+          ? String(captionOverride).trim()
+          : this.state.composerText.trim();
+      const messageId = generateClientUuid();
+      const epochToUse = latest?.epoch ?? 1;
+      const isDeniable = Boolean(
+        this.state.deniableDmV1Enabled && isDirect1to1 && hasActiveRatchet,
+      );
+      const envelope = await encryptChannelMessage({
+        channelId: chId,
+        messageId,
+        authorId: this.state.user?.id,
+        senderDeviceId: this._e2ee.deviceId,
+        epoch: epochToUse,
+        replyToId: null,
+        payloadObj: {
+          v: 1,
+          kind: "text",
+          body: caption,
+          attachments: [attachmentMeta],
+        },
+        cek: latest?.cek ?? null,
+        ikSigPriv: this._e2ee.ikSigPriv,
+        messageType: "default",
+        attachmentIds: [resolvedAttachmentId],
+        deniable: isDeniable,
+        pad: true,
+        dmRatchet,
+      });
+      if (hasActiveRatchet) {
+        await this._persistDmRatchets();
+      }
+      const sent = await this.api.sendMessage(chId, envelope);
+      const list = this.state.messagesByChannel[chId] ?? [];
+      const sentId = String(sent?.id || messageId);
+      if (!list.some((m) => m && String(m.id) === sentId)) {
+        const now = new Date();
+        const hh = String(now.getHours()).padStart(2, "0");
+        const mm = String(now.getMinutes()).padStart(2, "0");
+        this.state.messagesByChannel = {
+          ...this.state.messagesByChannel,
+          [chId]: [
+            ...list,
+            {
+              id: sentId,
+              channel_id: chId,
+              author_id: String(this.state.user?.id || ""),
+              sender_device_id: this._e2ee.deviceId,
+              epoch: epochToUse,
+              author: this.state.user?.username || "you",
+              isBot: false,
+              time: formatMessageTime(sent?.created_at) || `${hh}:${mm}`,
+              text: caption,
+              verified: !isDeniable,
+              attachments: [attachmentMeta],
+              reactions: [],
+            },
+          ],
+        };
+        this.render(RENDER_REGIONS.MESSAGES);
+      }
+      if (captionOverride === null && caption) {
+        this.state.composerText = "";
+        this.state.commandMatches = [];
+        this.render(RENDER_REGIONS.COMPOSER);
+      }
+      return attachmentMeta;
+    } catch (err) {
+      this.setNotice("danger", formatFederationError(err, "Failed to encrypt and upload attachment."));
+      return null;
+    } finally {
+      zeroBytes(fileKey);
+    }
+  }
+
   async downloadDmAttachment(channelId, attachment) {
     if (!attachment?.attachment_id) return null;
     try {
@@ -11108,12 +11799,16 @@ export class CampfireApp {
         return null;
       }
       const fileKey = fromBase64(String(keyB64));
-      const nonce = fromBase64(String(nonceB64));
-      const aad = utf8Encode(
-        `campfire-att-v1|${String(channelId).trim().toLowerCase()}|${String(attachment.attachment_id).trim().toLowerCase()}|file`,
-      );
-      let raw = await aesGcmDecrypt(fileKey, nonce, encBytes, aad);
-      zeroBytes(fileKey);
+      let raw;
+      try {
+        const nonce = fromBase64(String(nonceB64));
+        const aad = utf8Encode(
+          `campfire-att-v1|${String(channelId).trim().toLowerCase()}|${String(attachment.attachment_id).trim().toLowerCase()}|file`,
+        );
+        raw = await aesGcmDecrypt(fileKey, nonce, encBytes, aad);
+      } finally {
+        zeroBytes(fileKey);
+      }
       const padV = Number(attachment.pad_v ?? 0);
       if (padV === 1) {
         raw = unpadAttachmentPayload(raw);
@@ -11999,7 +12694,10 @@ export class CampfireApp {
     const attachmentsSig =
       Array.isArray(m.attachments) && m.attachments.length
         ? m.attachments
-            .map((a) => `${a.attachment_id}:${a.ciphertext_byte_size}:${a.origin_domain || ""}`)
+            .map(
+              (a) =>
+                `${a.attachment_id}:${a.ciphertext_byte_size}:${a.origin_domain || ""}:${this._previewUrlCache?.get(String(a.attachment_id || a.preview_attachment_id || "")) || ""}`,
+            )
             .join(",")
         : "";
     const archivedOrigin = resolveDisplayedArchivedOrigin(m, activeChannel);
@@ -12027,6 +12725,8 @@ export class CampfireApp {
       m.author_id ?? "",
       m.edited_at ?? "",
       Boolean(m.deleted),
+      m.ok === false,
+      m.decryptError ?? "",
       Boolean(m.verified),
       m.text ?? "",
       m.author ?? "",
@@ -12174,6 +12874,16 @@ export class CampfireApp {
               ? el("span", { className: "badge bot" }, ["BOT"])
               : null,
           isToyEvent ? el("span", { className: "badge toy" }, ["[Toy]"]) : null,
+          m.ok === false || Boolean(m.decryptError)
+            ? el(
+                "span",
+                {
+                  className: "badge warning trust-warning",
+                  title: "Message verification or decryption failed",
+                },
+                ["⚠ Unverified"],
+              )
+            : null,
           el("span", { className: "message-time" }, [m.time]),
         ]),
         m.text ? el("div", { className: "message-text" }, [renderMarkdownToFragment(m.text)]) : null,
@@ -12188,9 +12898,51 @@ export class CampfireApp {
           ? el(
               "div",
               { className: "attachments-row" },
-              m.attachments.map((att) =>
-                el("div", { className: "attachment-chip" }, [
-                  el("span", {}, [`📎 ${formatByteSize(att.ciphertext_byte_size)}`]),
+              m.attachments.map((att) => {
+                const previewCacheKey = String(att.attachment_id || att.preview_attachment_id || "");
+                const previewUrl = previewCacheKey ? this._previewUrlCache?.get(previewCacheKey) : null;
+                if (
+                  !previewUrl &&
+                  previewCacheKey &&
+                  !this._previewFailedIds?.has(previewCacheKey) &&
+                  !this._previewInflight?.has(previewCacheKey) &&
+                  att.preview_attachment_id &&
+                  att.preview_nonce_b64 &&
+                  typeof this.api?.downloadAttachmentPreview === "function"
+                ) {
+                  void this.loadAttachmentPreview(channelId, att);
+                }
+                const safePreviewLabel =
+                  sanitizeLightboxLabel(att.filename || "image attachment", 128) ||
+                  "image attachment";
+                const attLabel = att.filename
+                  ? `📎 ${sanitizeRemoteDisplay(att.filename, 64)}`
+                  : `📎 ${formatByteSize(att.ciphertext_byte_size ?? att.size_bytes ?? 0)}`;
+                return el("div", { className: "attachment-chip" }, [
+                  previewUrl
+                    ? el(
+                        "button",
+                        {
+                          type: "button",
+                          className: "attachment-preview-btn",
+                          "aria-label": `Open preview of ${safePreviewLabel}`,
+                          onClick: () =>
+                            this.openLightbox({
+                              src: previewUrl,
+                              alt: safePreviewLabel,
+                              filename: att.filename || "",
+                            }),
+                        },
+                        [
+                          el("img", {
+                            className: "attachment-preview-img",
+                            src: previewUrl,
+                            alt: safePreviewLabel,
+                          }),
+                        ],
+                      )
+                    : null,
+                  el("span", {}, [attLabel]),
                   att.origin_domain
                     ? el("span", { className: "badge visitor" }, [att.origin_domain])
                     : null,
@@ -12203,8 +12955,8 @@ export class CampfireApp {
                     },
                     ["Download"],
                   ),
-                ]),
-              ),
+                ]);
+              }),
             )
           : null,
         Array.isArray(m.reactions) && m.reactions.length
@@ -13143,6 +13895,9 @@ export class CampfireApp {
                     fIsRemote && fDomain
                       ? el("span", { className: "badge visitor" }, [formatVisitorBadge(fDomain)])
                       : null,
+                    this._isPeerVerified(f.id || f.user_id)
+                      ? el("span", { className: "badge live trust-verified", title: "Safety code verified" }, ["✓ Verified"])
+                      : null,
                     f.isBot ? el("span", { className: "badge bot" }, ["BOT"]) : null,
                     ...occBadges,
                   ]),
@@ -13319,7 +14074,22 @@ export class CampfireApp {
               )
             : []),
           el("div", { className: "row-inline" }, [
-            el("button", { className: "primary", onClick: close }, ["Done"]),
+            this.state.verifyPeerUserId
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: this._isPeerVerified(this.state.verifyPeerUserId) ? "ghost" : "primary",
+                    onClick: () => this.togglePeerVerified(this.state.verifyPeerUserId),
+                  },
+                  [
+                    this._isPeerVerified(this.state.verifyPeerUserId)
+                      ? "Remove Verified Mark"
+                      : "Mark Verified",
+                  ],
+                )
+              : null,
+            el("button", { className: this.state.verifyPeerUserId ? "ghost" : "primary", onClick: close }, ["Done"]),
           ]),
         ];
       }
@@ -14318,17 +15088,28 @@ export class CampfireApp {
         el(
           "div",
           { className: "theme-grid" },
-          PRESET_ORDER.map((id) =>
+          [
             el(
               "button",
               {
                 type: "button",
-                className: this.themeState.preset === id ? "theme-btn active" : "theme-btn",
-                onClick: () => this.setThemePreset(id),
+                className: this.themeState.preset === SYSTEM_PRESET ? "theme-btn active" : "theme-btn",
+                onClick: () => this.setThemePreset(SYSTEM_PRESET),
               },
-              [PRESET_LABELS[id]],
+              [PRESET_LABELS[SYSTEM_PRESET]],
             ),
-          ),
+            ...PRESET_ORDER.map((id) =>
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: this.themeState.preset === id ? "theme-btn active" : "theme-btn",
+                  onClick: () => this.setThemePreset(id),
+                },
+                [PRESET_LABELS[id]],
+              ),
+            ),
+          ],
         ),
         allCustomIds.length ? el("div", { className: "section-label" }, ["Custom Themes"]) : null,
         allCustomIds.length
@@ -14418,6 +15199,22 @@ export class CampfireApp {
           ["☰"],
         ),
         el("span", { className: "pane-title" }, [headerTitle]),
+        (() => {
+          if (!dm || dm.is_group) return null;
+          const selfId = this.state.user?.id ? String(this.state.user.id) : "";
+          const peer = Array.isArray(dm.participants)
+            ? dm.participants.find((p) => p?.id && String(p.id) !== selfId)
+            : null;
+          if (!peer?.id || !this._isPeerVerified(peer.id)) return null;
+          return el(
+            "span",
+            {
+              className: "badge live trust-verified",
+              title: "Peer safety code verified",
+            },
+            ["✓ Verified"],
+          );
+        })(),
         ch?.is_archived === true ? el("span", { className: "badge archived" }, ["[Archived]"]) : null,
         bridgeBadgeText
           ? el("span", { className: "badge bridge", title: bridgeTooltip }, [bridgeBadgeText])
@@ -14743,19 +15540,85 @@ export class CampfireApp {
     const toysHost = el("div", { className: "toys-host" });
 
     const composerPopupHost = el("div", {});
-    const composerInput = el("input", {
-      type: "text",
+    const composerFileInput = el("input", {
+      type: "file",
+      className: "composer-file-input-hidden",
+      "aria-label": "Upload encrypted attachment",
+      onChange: (e) => {
+        const file = e.target?.files?.[0] ?? null;
+        if (e.target) {
+          try {
+            e.target.value = "";
+          } catch {
+            // Ignore reset errors on mock inputs.
+          }
+        }
+        if (file) {
+          void this.uploadAndSendAttachment(file);
+        }
+      },
+    });
+    const composerAttachBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "ghost composer-attach-btn",
+        "aria-label": "Attach file",
+        title: "Attach encrypted file",
+        onClick: () => {
+          if (composerFileInput.disabled) return;
+          if (typeof composerFileInput.click === "function") composerFileInput.click();
+        },
+      },
+      ["📎"],
+    );
+    const composerInput = el("textarea", {
+      rows: "1",
       className: "composer-input",
       "aria-label": "Message composer",
+      title: "Enter to send · Shift+Enter for new line",
       placeholder: "Message (supports /commands, **bold**, `code`, links)…",
       value: this.state.composerText,
       onInput: (e) => {
         this.state.composerText = e.target.value;
+        autoGrowTextarea(e.target, COMPOSER_MAX_HEIGHT_PX);
         this.updateCommandAutocomplete(this.state.composerText);
         this.renderCommandPopupOnly(composerPopupHost);
       },
+      onKeyDown: (e) => {
+        if (!e || e.isComposing) return;
+        const key = String(e.key || "");
+        if (key === "Enter" && !e.shiftKey) {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          void this.submitComposer();
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+          const lower = key.toLowerCase();
+          let wrap = null;
+          if (lower === "b") wrap = "**";
+          else if (lower === "i") wrap = "*";
+          else if (lower === "u") wrap = "__";
+          if (wrap) {
+            if (typeof e.preventDefault === "function") e.preventDefault();
+            const res = wrapComposerSelection(composerInput, wrap, wrap);
+            this.state.composerText = res.value;
+            autoGrowTextarea(composerInput, COMPOSER_MAX_HEIGHT_PX);
+            this.updateCommandAutocomplete(this.state.composerText);
+            this.renderCommandPopupOnly(composerPopupHost);
+          }
+        }
+      },
     });
-    const composerSendBtn = el("button", { type: "submit", className: "primary" }, ["Send"]);
+    const composerSendBtn = el(
+      "button",
+      {
+        type: "submit",
+        className: "primary",
+        title: "Enter to send · Shift+Enter for new line",
+      },
+      ["Send"],
+    );
     const composerWrap = el("div", { className: "composer-wrap" }, [
       composerPopupHost,
       el(
@@ -14767,7 +15630,7 @@ export class CampfireApp {
             this.submitComposer();
           },
         },
-        [composerInput, composerSendBtn],
+        [composerFileInput, composerAttachBtn, composerInput, composerSendBtn],
       ),
     ]);
 
@@ -14859,6 +15722,8 @@ export class CampfireApp {
       toysHost,
       composerPopupHost,
       composerWrap,
+      composerFileInput,
+      composerAttachBtn,
       composerInput,
       composerSendBtn,
       rightRailEl,
@@ -15419,6 +16284,13 @@ export class CampfireApp {
         : "Message (supports /commands, **bold**, `code`, links)…",
     );
     ws.composerInput.disabled = isArchived;
+    autoGrowTextarea(ws.composerInput, COMPOSER_MAX_HEIGHT_PX);
+    if (ws.composerAttachBtn) {
+      ws.composerAttachBtn.disabled = isArchived;
+    }
+    if (ws.composerFileInput) {
+      ws.composerFileInput.disabled = isArchived;
+    }
     if (ws.composerSendBtn) {
       ws.composerSendBtn.disabled = isArchived;
     }
@@ -15444,6 +16316,55 @@ export class CampfireApp {
     restoreScrollTop(ws.railScrollEl, saved);
   }
 
+  _renderLightbox() {
+    const lb = this.state.lightbox;
+    const safeSrc = typeof lb?.src === "string" ? lb.src.trim() : "";
+    if (!safeSrc || !LIGHTBOX_SRC_ALLOWLIST_RE.test(safeSrc)) return null;
+    const safeFilename = sanitizeLightboxLabel(lb.filename, 128);
+    const safeAlt = sanitizeLightboxLabel(lb.alt, 128) || "Image preview";
+    const close = () => this.closeLightbox();
+    return el(
+      "div",
+      {
+        className: "lightbox-backdrop",
+        onClick: (e) => {
+          if (e.target === e.currentTarget) close();
+        },
+      },
+      [
+        el(
+          "div",
+          {
+            className: "lightbox-dialog",
+            role: "dialog",
+            "aria-modal": "true",
+            "aria-label": safeFilename || safeAlt || "Image preview",
+          },
+          [
+            el(
+              "button",
+              {
+                type: "button",
+                className: "ghost lightbox-close",
+                "aria-label": "Close image preview",
+                onClick: close,
+              },
+              ["✕"],
+            ),
+            el("img", {
+              className: "lightbox-img",
+              src: safeSrc,
+              alt: safeAlt,
+            }),
+            safeFilename
+              ? el("div", { className: "lightbox-caption" }, [safeFilename])
+              : null,
+          ],
+        ),
+      ],
+    );
+  }
+
   _patchModal() {
     if (this.state.modal !== "campsite" || this.state.guestMode) {
       this._shell.campsiteRefs = null;
@@ -15452,7 +16373,8 @@ export class CampfireApp {
     }
     const prevModalName = this._shell.modalName;
     const modal = this.renderModal();
-    if (!modal) {
+    const lightbox = this._renderLightbox();
+    if (!modal && !lightbox) {
       this._shell.modalName = null;
       this._shell.campsiteRefs = null;
       this._campsiteCanvas = null;
@@ -15472,8 +16394,11 @@ export class CampfireApp {
     if (!prevModalName && typeof document !== "undefined" && document.activeElement) {
       this._modalPrevFocus = document.activeElement;
     }
-    this._shell.modalName = this.state.modal;
-    replaceChildrenSafe(this._shell.modalHost, [modal]);
+    this._shell.modalName = this.state.modal || (lightbox ? "lightbox" : null);
+    const overlays = [];
+    if (modal) overlays.push(modal);
+    if (lightbox) overlays.push(lightbox);
+    replaceChildrenSafe(this._shell.modalHost, overlays);
     if (this.state.modal === "tabletop") {
       this._renderTabletopCanvas();
     }

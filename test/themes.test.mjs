@@ -123,12 +123,42 @@ const EXPECTED_PRESETS = {
     mention_bg: "#fce9c6",
     code_bg: "#dededa",
   },
+  pager_dark: {
+    bg_base: "#0f1015",
+    bg_surface: "#17181f",
+    bg_elevated: "#1e202a",
+    border: "#2b2e3a",
+    text_primary: "#eceef4",
+    text_muted: "#8b90a0",
+    accent: "#6c8cff",
+    accent_hover: "#829dff",
+    success: "#3dd68c",
+    warning: "#e5a93c",
+    danger: "#ef5d5d",
+    mention_bg: "#1e243a",
+    code_bg: "#14161c",
+  },
+  pager_light: {
+    bg_base: "#fafbfc",
+    bg_surface: "#f1f2f6",
+    bg_elevated: "#ffffff",
+    border: "#d1d5dc",
+    text_primary: "#181b24",
+    text_muted: "#5c6374",
+    accent: "#3d63dd",
+    accent_hover: "#3355c4",
+    success: "#167447",
+    warning: "#8a5900",
+    danger: "#cc3636",
+    mention_bg: "#eef2fc",
+    code_bg: "#e4e7ee",
+  },
 };
 
-test("all 7 presets x 13 semantic tokens match Godot ThemeManager byte-for-byte", () => {
+test("all 9 presets x 13 semantic tokens match canonical palettes and pass WCAG AA", () => {
   assert.equal(REQUIRED_TOKENS.length, 13);
   assert.deepEqual([...PRESET_ORDER], Object.keys(EXPECTED_PRESETS));
-  assert.equal(Object.keys(PRESETS).length, 7);
+  assert.equal(Object.keys(PRESETS).length, 9);
 
   for (const presetId of PRESET_ORDER) {
     assert.deepEqual(Object.keys(PRESETS[presetId]), [...REQUIRED_TOKENS]);
@@ -137,6 +167,14 @@ test("all 7 presets x 13 semantic tokens match Godot ThemeManager byte-for-byte"
     const contrast = computeContrast(PRESETS[presetId].text_primary, PRESETS[presetId].bg_base);
     assert.ok(contrast >= 4.5, `${presetId} contrast ${contrast.toFixed(2)} < 4.5`);
   }
+  const mentionAccentContrast = computeContrast(
+    PRESETS.pager_light.accent,
+    PRESETS.pager_light.mention_bg,
+  );
+  assert.ok(
+    mentionAccentContrast >= 4.5,
+    `pager_light accent on mention_bg contrast ${mentionAccentContrast.toFixed(2)} < 4.5`,
+  );
 });
 
 test("validateCustomTheme accepts valid 13-token theme and normalizes hex lowercase", () => {
