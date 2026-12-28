@@ -1824,10 +1824,33 @@ function validateSafeMigrationApiBaseUrl(rawUrl, expectedDomain) {
   return { ok: true, url: rawUrl.replace(/\/+$/, ""), origin: parsed.origin };
 }
 
+const MAX_MIGRATION_REASON_LEN = 256;
+const STRICT_UTC_ISO_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|\+00:00)$/;
+
 function validateIssuedAt(value) {
   if (isStrictSafeInt(value) && value > 0) return true;
-  if (typeof value === "string" && value.trim().length > 0) return true;
-  return false;
+  if (typeof value !== "string") return false;
+  if (value.length === 0 || value !== value.trim()) return false;
+  const match = STRICT_UTC_ISO_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return false;
+  const d = new Date(ms);
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() + 1 === month &&
+    d.getUTCDate() === day &&
+    d.getUTCHours() === hour &&
+    d.getUTCMinutes() === minute &&
+    d.getUTCSeconds() === second
+  );
 }
 
 /**
@@ -1938,6 +1961,9 @@ export async function verifyDomainMigrationCert(
   if (typeof cert.reason !== "string") {
     return { ok: false, reason: "invalid_reason" };
   }
+  if (cert.reason.length > MAX_MIGRATION_REASON_LEN) {
+    return { ok: false, reason: "reason_too_long" };
+  }
   if (typeof cert.old_domain !== "string" || !IMMORTAL_DOMAIN_RE.test(cert.old_domain)) {
     return { ok: false, reason: "invalid_old_domain" };
   }
@@ -2002,6 +2028,9 @@ export async function verifyDomainMigrationCert(
 
   if (!Array.isArray(cert.quorum_sigs)) {
     return { ok: false, reason: "quorum_sigs_must_be_list" };
+  }
+  if (cert.quorum_sigs.length > MAX_COMMUNITY_STEWARDS) {
+    return { ok: false, reason: "too_many_quorum_sigs" };
   }
 
   const payload = {};

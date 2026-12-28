@@ -5,6 +5,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { CampfireApiClient } from "../src/api.js";
+import { CampfireApp } from "../src/app.js";
+import { registerPqProvider } from "../src/crypto.js";
 import {
   ALLOWED_REPLICATION_ENTRY_TYPES,
   canonicalJsonUtf8,
@@ -12,6 +14,7 @@ import {
   COMMUNITY_ROOT_DOMAIN,
   computeCommunityId,
   computeReplicationEntryHash,
+  MAX_COMMUNITY_STEWARDS,
   REPLICATION_LOG_GENESIS_PREV_HASH,
   REPLICATION_LOG_SIG_DOMAIN,
   verifyDomainMigrationCert,
@@ -35,6 +38,7 @@ const wasmBytes = new Uint8Array(await readFile(WASM_PATH));
 const pq = await createDirectWasmPqProvider(wasmBytes, {
   expectedSha384: WASM_INTEGRITY_SHA384,
 });
+registerPqProvider(pq);
 const verifyHybridSig = (msg, sig, pub) => pq.sigVerify(msg, sig, pub);
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -214,21 +218,79 @@ test("verifyDomainMigrationCert verifies valid vector and rejects tampered/insuf
   assert.equal(badServerFp.reason, "new_server_sig_fp_mismatch");
 
   // ISO string issued_at is accepted by validator (signature check runs).
-  let sigCalledWithIso = false;
-  const isoRes = await verifyDomainMigrationCert(
-    { ...vectors.migration_cert_valid, issued_at: "2026-01-01T00:00:00Z" },
+  for (const goodIssuedAt of [
+    "2026-01-01T00:00:00Z",
+    "2026-01-01T00:00:00+00:00",
+    "2026-01-01T00:00:00.123Z",
+  ]) {
+    let sigCalledWithIso = false;
+    const isoRes = await verifyDomainMigrationCert(
+      { ...vectors.migration_cert_valid, issued_at: goodIssuedAt },
+      stewards,
+      {
+        requiredThreshold: vectors.threshold,
+        verifySigFn: async () => {
+          sigCalledWithIso = true;
+          return false;
+        },
+      },
+    );
+    assert.equal(sigCalledWithIso, true, `Expected valid issued_at: ${goodIssuedAt}`);
+    assert.equal(isoRes.ok, false);
+    assert.equal(isoRes.reason, "invalid_steward_signature");
+  }
+
+  // Invalid issued_at values fail closed before signature check.
+  for (const badIssuedAt of [
+    0,
+    -5,
+    1.5,
+    "",
+    "not-a-date",
+    "2026-01-01",
+    "2026-01-01T00:00:00+02:00",
+    "2026-02-31T00:00:00Z",
+    " 2026-01-01T00:00:00Z ",
+    null,
+  ]) {
+    const res = await verifyDomainMigrationCert(
+      { ...vectors.migration_cert_valid, issued_at: badIssuedAt },
+      stewards,
+      {
+        requiredThreshold: vectors.threshold,
+        verifySigFn: verifyHybridSig,
+      },
+    );
+    assert.equal(res.ok, false, `Expected rejection for issued_at=${String(badIssuedAt)}`);
+    assert.equal(res.reason, "invalid_issued_at");
+  }
+
+  // Oversized reason (>256 chars) rejected.
+  const longReason = await verifyDomainMigrationCert(
+    { ...vectors.migration_cert_valid, reason: "x".repeat(257) },
     stewards,
     {
       requiredThreshold: vectors.threshold,
-      verifySigFn: async () => {
-        sigCalledWithIso = true;
-        return false;
-      },
+      verifySigFn: verifyHybridSig,
     },
   );
-  assert.equal(sigCalledWithIso, true);
-  assert.equal(isoRes.ok, false);
-  assert.equal(isoRes.reason, "invalid_steward_signature");
+  assert.equal(longReason.ok, false);
+  assert.equal(longReason.reason, "reason_too_long");
+
+  // Excessive quorum_sigs (> MAX_COMMUNITY_STEWARDS) rejected.
+  const tooManySigs = Array.from({ length: MAX_COMMUNITY_STEWARDS + 1 }, () => ({
+    ...vectors.migration_cert_valid.quorum_sigs[0],
+  }));
+  const tooManyRes = await verifyDomainMigrationCert(
+    { ...vectors.migration_cert_valid, quorum_sigs: tooManySigs },
+    stewards,
+    {
+      requiredThreshold: vectors.threshold,
+      verifySigFn: verifyHybridSig,
+    },
+  );
+  assert.equal(tooManyRes.ok, false);
+  assert.equal(tooManyRes.reason, "too_many_quorum_sigs");
 });
 
 test("computeReplicationEntryHash and verifyReplicationLogEntry match vector chain byte-for-byte", async () => {
@@ -348,6 +410,30 @@ test("sw.js bypasses /api/v1/community/* and /api/v1/keeper/* and purgeOriginCac
     assert.equal(acks[0].ok, true);
     assert.equal(acks[0].newOrigin, "https://new.campfire.example");
     assert.deepEqual(acks[0].deletedCaches, ["campfire-shell-v0.15.0"]);
+
+    // Non-loopback http: origin must NOT be echoed; loopback http: IS allowed.
+    for (const [inputOrigin, expectedOrigin] of [
+      ["http://evil.campfire.example", null],
+      ["http://127.0.0.1.evil.example", null],
+      ["javascript:alert(1)", null],
+      ["http://localhost:8080", "http://localhost:8080"],
+      ["http://127.0.0.1:8080", "http://127.0.0.1:8080"],
+      ["http://[::1]:8080", "http://[::1]:8080"],
+      ["https://new.campfire.example", "https://new.campfire.example"],
+    ]) {
+      const originAcks = [];
+      let originWaited = null;
+      onMessage({
+        data: { type: "campfire_domain_migration", newOrigin: inputOrigin },
+        ports: [{ postMessage: (m) => originAcks.push(m) }],
+        waitUntil(p) {
+          originWaited = p;
+        },
+      });
+      await originWaited;
+      assert.equal(originAcks.length, 1);
+      assert.equal(originAcks[0].newOrigin, expectedOrigin, `Unexpected ack for ${inputOrigin}`);
+    }
   } finally {
     globalThis.self = prevSelf;
     globalThis.caches = prevCaches;
@@ -427,6 +513,197 @@ test("PHASE15_WS_EVENTS export and CampfireApiClient Phase 15 route/method wirin
 
   // Rejects invalid keeper quota.
   assert.throws(() => api.registerKeeper(100), /quota_bytes/i);
+});
+
+test("loadCommunityRoot rejects swapped steward_sig_pub, honors latest_migration_cert, and surfaces non-404 errors", async () => {
+  const validStewards = vectors.stewards.map((s) => ({
+    label: s.label,
+    steward_sig_fp: s.steward_sig_fp,
+    steward_sig_pub: s.steward_sig_pub_b64,
+  }));
+
+  function createMockApp(getCommunityRoot) {
+    const notices = [];
+    return {
+      _destroyed: false,
+      notices,
+      state: {
+        demoMode: false,
+        communityRoots: Object.create(null),
+        activeCommunityId: null,
+        activeCommunityOrigin: "",
+        homeDomain: "old.campfire.example",
+        communityRootLoading: false,
+        communityRootError: "",
+        modal: null,
+      },
+      api: {
+        getBaseUrl: () => "https://old.campfire.example",
+        getCommunityRoot,
+      },
+      setNotice(kind, text) {
+        notices.push({ kind, text });
+      },
+      render() {},
+    };
+  }
+
+  // Swapped steward_sig_pub (pubkey from steward 1 paired with fp of steward 0) must be rejected.
+  const swappedStewards = [
+    { ...validStewards[0], steward_sig_pub: validStewards[1].steward_sig_pub },
+    validStewards[1],
+    validStewards[2],
+  ];
+  const swappedApp = createMockApp(async () => ({
+    community_id: vectors.community_id,
+    quorum_threshold: vectors.threshold,
+    quorum_seq: 1,
+    stewards: swappedStewards,
+  }));
+  const swappedRes = await CampfireApp.prototype.loadCommunityRoot.call(swappedApp);
+  assert.equal(swappedRes, null);
+  assert.equal(swappedApp.state.activeCommunityId, null);
+  assert.equal(Object.keys(swappedApp.state.communityRoots).length, 0);
+  assert.equal(swappedApp.notices[0]?.kind, "danger");
+
+  // Valid root with latest_migration_cert must pin root AND honor verified migration.
+  const migratedApp = createMockApp(async () => ({
+    community_id: vectors.community_id,
+    quorum_threshold: vectors.threshold,
+    quorum_seq: 1,
+    stewards: validStewards,
+    latest_migration_cert: vectors.migration_cert_valid,
+  }));
+  const migratedRes = await CampfireApp.prototype.loadCommunityRoot.call(migratedApp);
+  assert.ok(migratedRes);
+  assert.equal(migratedRes.community_id, vectors.community_id);
+  assert.equal(migratedRes.last_migration_seq, 1);
+  assert.equal(migratedRes.active_domain, "new.campfire.example");
+  assert.equal(migratedRes.active_api_base_url, "https://new.campfire.example");
+  assert.equal(migratedApp.state.activeCommunityOrigin, "https://new.campfire.example");
+  assert.equal(migratedApp.state.homeDomain, "new.campfire.example");
+
+  // Non-404 error must be surfaced honestly (warning notice + communityRootError + console.warn).
+  const prevWarn = console.warn;
+  const warned = [];
+  console.warn = (...args) => warned.push(args);
+  try {
+    const errApp = createMockApp(async () => {
+      const err = new Error("Service temporarily unavailable");
+      err.status = 503;
+      throw err;
+    });
+    const errRes = await CampfireApp.prototype.loadCommunityRoot.call(errApp);
+    assert.equal(errRes, null);
+    assert.equal(errApp.state.communityRootError, "Service temporarily unavailable");
+    assert.equal(warned.length, 1);
+    assert.equal(errApp.notices[0]?.kind, "warning");
+    assert.match(errApp.notices[0]?.text ?? "", /Service temporarily unavailable/);
+
+    // 404 should stay quiet (no notice, no communityRootError).
+    const notFoundApp = createMockApp(async () => {
+      const err = new Error("Not found");
+      err.status = 404;
+      throw err;
+    });
+    const notFoundRes = await CampfireApp.prototype.loadCommunityRoot.call(notFoundApp);
+    assert.equal(notFoundRes, null);
+    assert.equal(notFoundApp.state.communityRootError, "");
+    assert.equal(notFoundApp.notices.length, 0);
+  } finally {
+    console.warn = prevWarn;
+  }
+});
+
+test("handleCommunityMigrationAnnounced reports honest SW cache-purge status and plain-language transition copy", async () => {
+  const validStewards = vectors.stewards.map((s) => ({
+    label: s.label,
+    steward_sig_fp: s.steward_sig_fp,
+    steward_sig_pub: s.steward_sig_pub_b64,
+  }));
+
+  function createPinnedApp() {
+    const notices = [];
+    const roots = Object.create(null);
+    roots[vectors.community_id] = {
+      community_id: vectors.community_id,
+      quorum_threshold: vectors.threshold,
+      quorum_seq: 1,
+      stewards: validStewards,
+      last_migration_seq: 0,
+      active_domain: "old.campfire.example",
+      active_api_base_url: "https://old.campfire.example",
+      active_server_sig_fp: "",
+    };
+    return {
+      notices,
+      state: {
+        communityRoots: roots,
+        activeCommunityId: vectors.community_id,
+        activeCommunityOrigin: "https://old.campfire.example",
+        homeDomain: "old.campfire.example",
+        modal: null,
+      },
+      setNotice(kind, text) {
+        notices.push({ kind, text });
+      },
+      render() {},
+    };
+  }
+
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  try {
+    // Absent SW controller -> honest copy saying cache was NOT purged automatically.
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { serviceWorker: { controller: null } },
+    });
+    const noSwApp = createPinnedApp();
+    const noSwRes = await CampfireApp.prototype.handleCommunityMigrationAnnounced.call(
+      noSwApp,
+      vectors.migration_cert_valid,
+    );
+    assert.equal(noSwRes.ok, true);
+    assert.equal(noSwRes.cachePurgeRequested, false);
+    assert.equal(noSwApp.notices[0]?.kind, "success");
+    assert.match(noSwApp.notices[0]?.text ?? "", /old\.campfire\.example.*new\.campfire\.example/);
+    assert.match(noSwApp.notices[0]?.text ?? "", /not purged/i);
+
+    // Present SW controller -> posts migration message and reports cache purge requested.
+    const posted = [];
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { serviceWorker: { controller: { postMessage: (msg) => posted.push(msg) } } },
+    });
+    const withSwApp = createPinnedApp();
+    const withSwRes = await CampfireApp.prototype.handleCommunityMigrationAnnounced.call(
+      withSwApp,
+      vectors.migration_cert_valid,
+    );
+    assert.equal(withSwRes.ok, true);
+    assert.equal(withSwRes.cachePurgeRequested, true);
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].type, "campfire_domain_migration");
+    assert.equal(posted[0].newOrigin, "https://new.campfire.example");
+    assert.match(withSwApp.notices[0]?.text ?? "", /purge requested/i);
+
+    // Rejection notice must NOT leak raw internal error codes like "(insufficient_quorum)".
+    const badApp = createPinnedApp();
+    const badRes = await CampfireApp.prototype.handleCommunityMigrationAnnounced.call(
+      badApp,
+      vectors.migration_cert_insufficient_quorum,
+    );
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.reason, "insufficient_quorum");
+    assert.equal(badApp.notices[0]?.kind, "danger");
+    assert.equal(badApp.notices[0]?.text.includes("insufficient_quorum"), false);
+  } finally {
+    if (prevNavigatorDesc) {
+      Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
 });
 
 test("Security invariants: zero unsafe DOM sinks and zero hardcoded hex colors in touched files", async () => {

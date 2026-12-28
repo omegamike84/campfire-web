@@ -119,6 +119,28 @@ export function shouldBypassCache(urlOrPath, method = "GET", sameOrigin = "https
   return false;
 }
 
+function isLoopbackOriginHost(hostname) {
+  const h = String(hostname ?? "").trim().toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
+}
+
+function sanitizeMigrationOrigin(rawOrigin) {
+  if (typeof rawOrigin !== "string" || !rawOrigin.trim()) return null;
+  try {
+    const parsed = new URL(rawOrigin.trim());
+    const host = String(parsed.hostname || "").trim().toLowerCase();
+    if (
+      parsed.protocol === "https:" ||
+      (parsed.protocol === "http:" && isLoopbackOriginHost(host))
+    ) {
+      return parsed.origin;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
   self.addEventListener("install", (event) => {
     event.waitUntil(
@@ -171,17 +193,7 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
     const data = event?.data;
     if (!data || typeof data !== "object") return;
     if (data.type === "campfire_domain_migration") {
-      let safeOrigin = null;
-      if (typeof data.newOrigin === "string" && data.newOrigin.trim()) {
-        try {
-          const parsed = new URL(data.newOrigin.trim());
-          if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-            safeOrigin = parsed.origin;
-          }
-        } catch {
-          safeOrigin = null;
-        }
-      }
+      const safeOrigin = sanitizeMigrationOrigin(data.newOrigin);
       const work = purgeOriginCaches(typeof caches !== "undefined" ? caches : null).then(
         (deletedCaches) => {
           const ack = {

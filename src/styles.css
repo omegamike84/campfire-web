@@ -61,6 +61,11 @@ button:hover:not(:disabled) {
   border-color: var(--cf-accent);
 }
 
+button:focus-visible {
+  outline: 2px solid var(--cf-accent);
+  outline-offset: 2px;
+}
+
 button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
@@ -2342,6 +2347,11 @@ button.badge.ai-agent:hover:not(:disabled) {
 }
 
 /* Phase 15: Community Root Quorum status */
+.community-root-desc {
+  font-size: 0.84em;
+  margin-bottom: 0.45rem;
+}
+
 .community-root-card {
   display: flex;
   flex-direction: column;
@@ -2354,10 +2364,19 @@ button.badge.ai-agent:hover:not(:disabled) {
 
 .community-root-row {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.25rem 0.5rem;
   font-size: 0.88em;
+}
+
+.community-root-val-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  min-width: 0;
 }
 
 .community-root-key {

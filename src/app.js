@@ -169,6 +169,37 @@ export const ZERO_METADATA_PUSH_COPY =
 export const COMMUNITY_ROOTS_STORAGE_KEY = "campfire_community_roots_v1";
 const HEX_SHA384_LOWER_RE = /^[0-9a-f]{96}$/;
 const FORBIDDEN_ROOT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MIGRATION_REASON_COPY = Object.freeze({
+  invalid_payload: "the announcement was malformed",
+  community_not_pinned: "this community root is not pinned on your device yet",
+  stale_monotonic_seq: "this migration notice is older than the one already applied",
+  insufficient_quorum: "not enough steward signatures were included",
+  duplicate_steward_sig: "a steward signature was duplicated",
+  invalid_steward_signature: "a steward signature could not be verified",
+  unknown_steward_signer: "an unrecognized steward tried to sign the move",
+  community_id_mismatch: "it did not match this community's permanent ID",
+  new_api_base_url_host_mismatch: "the destination server URL did not match its domain",
+  insecure_new_api_base_url: "the destination server URL must use HTTPS",
+  new_server_sig_fp_mismatch: "the destination server key fingerprint did not match",
+  threshold_mismatch: "the quorum threshold did not match the pinned root",
+  invalid_issued_at: "the timestamp was invalid",
+  reason_too_long: "the migration reason exceeded the maximum length",
+  too_many_quorum_sigs: "it included more steward signatures than allowed",
+});
+
+function decodeStrictHybridSigPub(pubB64) {
+  if (typeof pubB64 !== "string" || pubB64.length === 0 || /\s/.test(pubB64)) {
+    return null;
+  }
+  try {
+    const bytes = fromBase64(pubB64);
+    if (bytes.byteLength !== HYBRID_SIG_PUB_LEN) return null;
+    if (toBase64(bytes) !== pubB64) return null;
+    return bytes;
+  } catch {
+    return null;
+  }
+}
 
 export function formatShortCommunityId(communityId) {
   const cid = String(communityId ?? "").trim().toLowerCase();
@@ -1907,6 +1938,8 @@ export class CampfireApp {
       activeCommunityId: null,
       activeCommunityOrigin: "",
       communityRootLoading: false,
+      communityRootError: "",
+      communityIdCopied: false,
     };
     this._tabletopHost = null;
     this._tabletopCanvas = null;
@@ -1915,6 +1948,7 @@ export class CampfireApp {
     this._campsiteCanvas = null;
     this._lastCampsiteNodes = [];
     this._contactCardCopiedTimer = null;
+    this._communityIdCopiedTimer = null;
 
     while (this.root.firstChild) this.root.removeChild(this.root.firstChild);
     const bannersHost = el("div", { className: "shell-banners-host" });
@@ -3862,6 +3896,7 @@ export class CampfireApp {
       return null;
     }
     this.state.communityRootLoading = true;
+    this.state.communityRootError = "";
     try {
       const root = await this.api.getCommunityRoot();
       if (!root || typeof root !== "object") return null;
@@ -3869,20 +3904,66 @@ export class CampfireApp {
       if (!HEX_SHA384_LOWER_RE.test(cid)) return null;
       const threshold = Number(root.quorum_threshold);
       const quorumSeq = Number(root.quorum_seq ?? 0);
-      const stewards = Array.isArray(root.stewards) ? root.stewards : [];
+      const rawStewards = Array.isArray(root.stewards) ? root.stewards : [];
       if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > 16) return null;
       if (!Number.isSafeInteger(quorumSeq) || quorumSeq < 0) return null;
-      if (stewards.length < threshold || stewards.length > 16) return null;
+      if (rawStewards.length < threshold || rawStewards.length > 16) return null;
 
-      const stewardFps = stewards
-        .map((s) => String(s?.steward_sig_fp ?? "").trim().toLowerCase())
-        .filter((fp) => HEX_SHA384_LOWER_RE.test(fp));
-      if (stewardFps.length !== stewards.length) return null;
-      const derivedCid = await computeCommunityId(threshold, stewardFps);
-      if (derivedCid !== cid) {
+      const stewardFps = [];
+      const seenStewardFps = new Set();
+      const verifiedStewards = [];
+      for (const s of rawStewards) {
+        if (!s || typeof s !== "object" || Array.isArray(s)) {
+          this.setNotice(
+            "danger",
+            "Rejected inconsistent community root: invalid steward entry.",
+          );
+          return null;
+        }
+        const fp = String(s.steward_sig_fp ?? "").trim().toLowerCase();
+        if (!HEX_SHA384_LOWER_RE.test(fp) || seenStewardFps.has(fp)) {
+          this.setNotice(
+            "danger",
+            "Rejected inconsistent community root: steward fingerprint is invalid or duplicated.",
+          );
+          return null;
+        }
+        const pubB64 = s.steward_sig_pub ?? s.steward_sig_pub_b64;
+        const pubBytes = decodeStrictHybridSigPub(pubB64);
+        if (!pubBytes) {
+          this.setNotice(
+            "danger",
+            "Rejected inconsistent community root: steward public key is missing or malformed.",
+          );
+          return null;
+        }
+        const actualFp = await sha384Hex(pubBytes);
+        if (!constantTimeEqual(actualFp, fp)) {
+          this.setNotice(
+            "danger",
+            "Rejected inconsistent community root: steward public key does not match its fingerprint.",
+          );
+          return null;
+        }
+        seenStewardFps.add(fp);
+        stewardFps.push(fp);
+        verifiedStewards.push({ ...s, steward_sig_fp: fp });
+      }
+
+      let derivedCid;
+      try {
+        derivedCid = await computeCommunityId(threshold, stewardFps);
+      } catch {
         this.setNotice(
           "danger",
-          "Rejected inconsistent community root: steward quorum does not match community_id.",
+          "Rejected inconsistent community root: steward quorum could not be verified.",
+        );
+        return null;
+      }
+      if (!constantTimeEqual(derivedCid, cid)) {
+        this.setNotice(
+          "danger",
+          "Rejected inconsistent community root: steward quorum does not match community ID.",
         );
         return null;
       }
@@ -3894,7 +3975,7 @@ export class CampfireApp {
           community_id: cid,
           quorum_threshold: threshold,
           quorum_seq: quorumSeq,
-          stewards,
+          stewards: verifiedStewards,
           last_migration_seq: 0,
           active_domain: this.state.homeDomain || "",
           active_api_base_url: this.api?.getBaseUrl?.() || "",
@@ -3905,14 +3986,76 @@ export class CampfireApp {
           ...existing,
           quorum_threshold: threshold,
           quorum_seq: quorumSeq,
-          stewards,
+          stewards: verifiedStewards,
         };
       }
+
+      let entry = nextRoots[cid];
+      if (
+        root.latest_migration_cert &&
+        typeof root.latest_migration_cert === "object" &&
+        !Array.isArray(root.latest_migration_cert)
+      ) {
+        try {
+          const certResult = await verifyDomainMigrationCert(
+            root.latest_migration_cert,
+            entry.stewards,
+            {
+              requiredThreshold: entry.quorum_threshold,
+              expectedCommunityId: cid,
+              lastSeq: Number(entry.last_migration_seq ?? 0),
+              verifySigFn: pqSigVerify,
+            },
+          );
+          if (certResult?.ok) {
+            entry = {
+              ...entry,
+              last_migration_seq: certResult.monotonicSeq,
+              active_domain: certResult.newDomain,
+              active_api_base_url: certResult.newApiBaseUrl,
+              active_server_sig_fp: certResult.newServerSigFp,
+            };
+            nextRoots[cid] = entry;
+            this.state.activeCommunityOrigin = certResult.newOrigin;
+            this.state.homeDomain = certResult.newDomain;
+          } else {
+            const certSeq = Number(root.latest_migration_cert.monotonic_seq);
+            const alreadyApplied =
+              certResult?.reason === "stale_monotonic_seq" &&
+              Number.isSafeInteger(certSeq) &&
+              certSeq <= Number(entry.last_migration_seq ?? 0);
+            if (!alreadyApplied) {
+              this.setNotice(
+                "warning",
+                "Ignored an unverified migration record returned with the community root.",
+              );
+            }
+          }
+        } catch {
+          this.setNotice(
+            "warning",
+            "Ignored an unverified migration record returned with the community root.",
+          );
+        }
+      }
+
       this.state.communityRoots = nextRoots;
       this.state.activeCommunityId = cid;
       savePinnedCommunityRoots(nextRoots);
       return nextRoots[cid];
-    } catch {
+    } catch (err) {
+      const status = Number(err?.status ?? 0);
+      if (status === 404) {
+        this.state.communityRootError = "";
+        return null;
+      }
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Unable to load community root.";
+      this.state.communityRootError = msg;
+      console.warn("[campfire] Failed to load community root:", err);
+      this.setNotice("warning", `Could not load community root: ${msg}`);
       return null;
     } finally {
       this.state.communityRootLoading = false;
@@ -3920,6 +4063,42 @@ export class CampfireApp {
         this.render(RENDER_REGIONS.MODAL);
       }
     }
+  }
+
+  async copyCommunityId(communityId = this.state.activeCommunityId) {
+    const cid = String(communityId ?? "").trim().toLowerCase();
+    if (!HEX_SHA384_LOWER_RE.test(cid)) return false;
+    const clip = globalThis.navigator?.clipboard;
+    let copied = false;
+    if (clip && typeof clip.writeText === "function") {
+      try {
+        await clip.writeText(cid);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    this.state.communityIdCopied = copied;
+    if (copied) {
+      if (this._communityIdCopiedTimer) {
+        clearTimeout(this._communityIdCopiedTimer);
+      }
+      this._communityIdCopiedTimer = setTimeout(() => {
+        this._communityIdCopiedTimer = null;
+        if (this.state.communityIdCopied) {
+          this.state.communityIdCopied = false;
+          if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+        }
+      }, 2000);
+      if (typeof this._communityIdCopiedTimer?.unref === "function") {
+        this._communityIdCopiedTimer.unref();
+      }
+      this.setNotice("info", "Permanent community ID copied to clipboard.");
+    } else {
+      this.setNotice("warning", "Clipboard unavailable — copy the community ID manually.");
+    }
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    return copied;
   }
 
   async handleCommunityMigrationAnnounced(payload) {
@@ -3939,7 +4118,7 @@ export class CampfireApp {
     if (!pinned) {
       this.setNotice(
         "warning",
-        "Ignored migration announcement: community root is not pinned on this client.",
+        "Ignored migration announcement: this community root is not pinned on your device yet.",
       );
       return { ok: false, reason: "community_not_pinned" };
     }
@@ -3956,11 +4135,15 @@ export class CampfireApp {
       result = { ok: false, reason: "verification_error" };
     }
     if (!result?.ok) {
+      const reasonCode = result?.reason || "verification_failed";
+      const plainReason = Object.hasOwn(MIGRATION_REASON_COPY, reasonCode)
+        ? MIGRATION_REASON_COPY[reasonCode]
+        : "the steward signatures or migration details could not be verified";
       this.setNotice(
         "danger",
-        `Rejected invalid domain migration certificate (${result?.reason || "verification_failed"}).`,
+        `Rejected domain migration announcement because ${plainReason}.`,
       );
-      return { ok: false, reason: result?.reason || "verification_failed" };
+      return { ok: false, reason: reasonCode };
     }
 
     const nextRoots = toNullProtoMap(this.state.communityRoots);
@@ -3978,6 +4161,7 @@ export class CampfireApp {
     savePinnedCommunityRoots(nextRoots);
 
     // Notify service worker to purge stale shell caches for the old origin.
+    let cachePurgeRequested = false;
     try {
       const swController =
         typeof navigator !== "undefined" ? navigator.serviceWorker?.controller : null;
@@ -3986,14 +4170,18 @@ export class CampfireApp {
           type: "campfire_domain_migration",
           newOrigin: result.newOrigin,
         });
+        cachePurgeRequested = true;
       }
     } catch {
-      // Non-fatal if service worker controller is unavailable.
+      cachePurgeRequested = false;
     }
 
+    const cacheStatusText = cachePurgeRequested
+      ? "Offline cache purge requested."
+      : "No active service worker — offline cache was not purged automatically.";
     this.setNotice(
       "success",
-      `Community migrated to ${result.newDomain} (seq #${result.monotonicSeq}). Stale cache purged.`,
+      `Community moved from ${result.oldDomain} -> ${result.newDomain} (update #${result.monotonicSeq}). ${cacheStatusText}`,
     );
     this.render(
       RENDER_REGIONS.HEADER |
@@ -4002,10 +4190,12 @@ export class CampfireApp {
     return {
       ok: true,
       communityId: cid,
+      oldDomain: result.oldDomain,
       newDomain: result.newDomain,
       newOrigin: result.newOrigin,
       newApiBaseUrl: result.newApiBaseUrl,
       monotonicSeq: result.monotonicSeq,
+      cachePurgeRequested,
     };
   }
 
@@ -8855,6 +9045,12 @@ export class CampfireApp {
       clearTimeout(this._contactCardCopiedTimer);
       this._contactCardCopiedTimer = null;
     }
+    this.state.communityRootError = "";
+    this.state.communityIdCopied = false;
+    if (this._communityIdCopiedTimer) {
+      clearTimeout(this._communityIdCopiedTimer);
+      this._communityIdCopiedTimer = null;
+    }
     this._resetTabletopRuntime();
     this._pendingWsPosture = null;
     this.state.view = "auth";
@@ -12486,22 +12682,48 @@ export class CampfireApp {
         ]),
         el("div", { className: "settings-section community-root-section" }, [
           el("div", { className: "section-label" }, ["Community Root Quorum"]),
+          el("div", { className: "muted community-root-desc" }, [
+            "Your permanent community ID stays the same across server moves; M-of-N stewards must co-sign any domain migration.",
+          ]),
           (() => {
             const cid = this.state.activeCommunityId;
             const pinned = cid && this.state.communityRoots ? this.state.communityRoots[cid] : null;
             if (!pinned) {
+              if (this.state.communityRootLoading) {
+                return el("div", { className: "muted" }, [
+                  "Loading immutable community root…",
+                ]);
+              }
+              if (this.state.communityRootError) {
+                return el("div", { className: "muted", role: "alert" }, [
+                  `Could not load community root: ${this.state.communityRootError}`,
+                ]);
+              }
               return el("div", { className: "muted" }, [
-                this.state.communityRootLoading
-                  ? "Loading immutable community root…"
-                  : "No immutable community root pinned yet.",
+                "No community root configured yet — stewards can initialize a quorum.",
               ]);
             }
             const stewardCount = Array.isArray(pinned.stewards) ? pinned.stewards.length : 0;
+            const migrationSeq = Number(pinned.last_migration_seq) || 0;
             return el("div", { className: "community-root-card", role: "status" }, [
               el("div", { className: "community-root-row" }, [
                 el("span", { className: "community-root-key" }, ["Community ID"]),
-                el("span", { className: "community-root-val", title: pinned.community_id }, [
-                  formatShortCommunityId(pinned.community_id),
+                el("span", { className: "community-root-val-group" }, [
+                  el("span", { className: "community-root-val", title: pinned.community_id }, [
+                    formatShortCommunityId(pinned.community_id),
+                  ]),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "compact-btn community-root-copy-btn",
+                      "aria-label": "Copy permanent community ID",
+                      onClick: () => {
+                        void this.copyCommunityId(pinned.community_id);
+                      },
+                    },
+                    [this.state.communityIdCopied ? "Copied" : "Copy ID"],
+                  ),
                 ]),
               ]),
               el("div", { className: "community-root-row" }, [
@@ -12516,6 +12738,12 @@ export class CampfireApp {
                   `#${Number(pinned.quorum_seq) || 0}`,
                 ]),
               ]),
+              migrationSeq > 0
+                ? el("div", { className: "community-root-row" }, [
+                    el("span", { className: "community-root-key" }, ["Migration Seq"]),
+                    el("span", { className: "community-root-val" }, [`#${migrationSeq}`]),
+                  ])
+                : null,
               pinned.active_domain
                 ? el("div", { className: "community-root-row" }, [
                     el("span", { className: "community-root-key" }, ["Active Domain"]),
