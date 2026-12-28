@@ -109,9 +109,15 @@ export const viewMethods = {
       this._tabletopCanvas = null;
     }
     if (this.state.modal === "profile") {
-      this.state.mfaDisablePassword = "";
-      this.state.mfaDisableCode = "";
-      this.state.mfaEnrollCode = "";
+      if (typeof this._clearMfaState === "function") {
+        this._clearMfaState();
+      } else {
+        this.state.mfaEnrollData = null;
+        this.state.mfaBackupCodes = null;
+        this.state.mfaDisablePassword = "";
+        this.state.mfaDisableCode = "";
+        this.state.mfaEnrollCode = "";
+      }
     }
     this.state.modal = null;
     this.state.aiMemoryModalAgent = null;

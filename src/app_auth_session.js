@@ -208,9 +208,22 @@ export const authSessionMethods = {
     } finally {
       if (derived?.authSecret) zeroBytes(derived.authSecret);
       this.state.mfaDisablePassword = "";
+      this.state.mfaDisableCode = "";
       this.state.mfaBusy = false;
       if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
     }
+  },
+
+  _clearMfaState() {
+    this.state.mfaStatus = null;
+    this.state.mfaEnrollData = null;
+    this.state.mfaEnrollCode = "";
+    this.state.mfaBackupCodes = null;
+    this.state.mfaDisableOpen = false;
+    this.state.mfaDisablePassword = "";
+    this.state.mfaDisableCode = "";
+    this.state.mfaError = "";
+    this.state.mfaBusy = false;
   },
 
   _buildQrCodeNode(otpauthUri) {
@@ -1869,6 +1882,7 @@ export const authSessionMethods = {
     this.state.user = null;
     this.state.accessToken = null;
     this.state.mfaRequired = false;
+    this._clearMfaState();
     this.state.authUsername = "";
     this.state.avatarDataUrl = null;
     this.state.avatarsByUserId = {};
