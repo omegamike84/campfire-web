@@ -1807,6 +1807,9 @@ export class CampfireApp {
       partyWhisperStatusByChannel: Object.create(null),
       visitKeysByChannel: Object.create(null),
       retentionTtlByChannel: Object.create(null),
+      rekeyInFlight: false,
+      rekeyChannelId: null,
+      replyToId: null,
       inboundReachability: "friends_only",
       contactCards: [],
       contactCardDraftLabel: "",
@@ -3706,6 +3709,7 @@ export class CampfireApp {
           const expiredSet = new Set(expiredIds.map((id) => id.toLowerCase()));
           const nextByChannel = { ...this.state.messagesByChannel };
           let mutated = false;
+          let removedCount = 0;
           for (const key of Object.keys(nextByChannel)) {
             if (!Object.hasOwn(nextByChannel, key)) continue;
             if (key.toLowerCase() !== normChId) continue;
@@ -3714,6 +3718,7 @@ export class CampfireApp {
               (m) => !(m && expiredSet.has(String(m.id ?? "").trim().toLowerCase())),
             );
             if (filtered.length !== list.length) {
+              removedCount += list.length - filtered.length;
               nextByChannel[key] = filtered;
               mutated = true;
             }
@@ -3721,9 +3726,23 @@ export class CampfireApp {
           if (mutated) {
             this.state.messagesByChannel = nextByChannel;
           }
+          if (
+            this.state.replyToId &&
+            expiredSet.has(String(this.state.replyToId).trim().toLowerCase())
+          ) {
+            this.state.replyToId = null;
+          }
+          this._shell?.virtualList?.evictKeys?.(rawChId, expiredIds);
           clearMarkdownCache();
           void this.purgeExpiredMessagesFromCache(rawChId, expiredIds);
+          const expiredCount = removedCount > 0 ? removedCount : expiredIds.length;
           if (String(this.state.activeChannelId ?? "").trim().toLowerCase() === normChId) {
+            this.setNotice(
+              "info",
+              expiredCount === 1
+                ? "1 message expired."
+                : `${expiredCount} messages expired.`,
+            );
             this.render(RENDER_REGIONS.MESSAGES);
           }
         }
@@ -7795,6 +7814,9 @@ export class CampfireApp {
       this.state.partyWhisperStatusByChannel = Object.create(null);
       this.state.visitKeysByChannel = Object.create(null);
       this.state.retentionTtlByChannel = Object.create(null);
+    this.state.rekeyInFlight = false;
+    this.state.rekeyChannelId = null;
+    this.state.replyToId = null;
       this._resetTabletopRuntime();
       this._pendingWsPosture = null;
       this.state.modal = null;
@@ -8574,6 +8596,9 @@ export class CampfireApp {
     this.state.partyWhisperStatusByChannel = Object.create(null);
     this.state.visitKeysByChannel = Object.create(null);
     this.state.retentionTtlByChannel = Object.create(null);
+    this.state.rekeyInFlight = false;
+    this.state.rekeyChannelId = null;
+    this.state.replyToId = null;
     this.state.inboundReachability = "friends_only";
     this.state.contactCards = [];
     this.state.contactCardDraftLabel = "";
@@ -11453,7 +11478,17 @@ export class CampfireApp {
       this.render(RENDER_REGIONS.HEADER);
       return res ?? { channel_id: chId, disappearing_ttl_seconds: resolvedTtl };
     } catch (err) {
-      this.setNotice("warning", err?.message || "Failed to update disappearing message retention.");
+      if (err?.status === 403) {
+        this.setNotice(
+          "warning",
+          isDm
+            ? "Only DM participants can change disappearing message settings."
+            : "Only server staff can change disappearing message settings.",
+        );
+      } else {
+        this.setNotice("warning", err?.message || "Failed to update disappearing message retention.");
+      }
+      this.render(RENDER_REGIONS.HEADER);
       return null;
     }
   }
@@ -11577,6 +11612,7 @@ export class CampfireApp {
   async rekeyActiveSession(channelId) {
     const chId = String(channelId ?? "").trim();
     if (!chId || this.state.guestMode) return null;
+    if (this.state.rekeyInFlight) return null;
     if (this.state.demoMode) {
       this.setNotice("success", "Session re-key requested (demo mode).");
       return { ok: true, demo: true };
@@ -11589,15 +11625,19 @@ export class CampfireApp {
     const dm = this.state.dms.find((d) => d.channelId === chId) ?? null;
     const currentEpoch = Number(ch?.epoch ?? dm?.epoch ?? 1);
     const nextEpoch = Number.isFinite(currentEpoch) && currentEpoch >= 1 ? currentEpoch + 1 : 2;
+    this.state.rekeyInFlight = true;
+    this.state.rekeyChannelId = chId;
+    this.render(RENDER_REGIONS.HEADER);
     let cek = null;
     try {
       cek = await generateAesKeyBytes();
       await this.api.createChannelEpoch(chId, {
         epoch: nextEpoch,
         sender_device_id: this._e2ee.deviceId,
-        pqc_suite_version: PQC_SUITE_VERSION,
+        rotation_reason: "manual",
       });
-      await this._wrapAndUploadCekEnvelopes(chId, nextEpoch, cek);
+      await this.wrapAndUploadCekForChannel(chId, nextEpoch, cek);
+      this._setCek(chId, nextEpoch, cek);
       this.state.channels = this.state.channels.map((c) =>
         c.id === chId ? { ...c, epoch: nextEpoch } : c,
       );
@@ -11605,7 +11645,6 @@ export class CampfireApp {
         d.channelId === chId ? { ...d, epoch: nextEpoch } : d,
       );
       this.setNotice("success", `Session re-keyed to epoch ${nextEpoch}.`);
-      this.render(RENDER_REGIONS.HEADER);
       return { ok: true, epoch: nextEpoch };
     } catch (err) {
       if (err?.status === 403) {
@@ -11618,43 +11657,50 @@ export class CampfireApp {
       return null;
     } finally {
       if (cek) zeroBytes(cek);
+      this.state.rekeyInFlight = false;
+      this.state.rekeyChannelId = null;
+      this.render(RENDER_REGIONS.HEADER);
     }
   }
 
   _buildRetentionControl(channelId, isDm) {
     const currentTtl = this.getChannelRetentionTtl(channelId);
     const selectValue = currentTtl === null ? "" : String(currentTtl);
-    const labelText = formatDisappearingTtlLabel(currentTtl);
-    return el("label", { className: "retention-control", title: `Disappearing messages: ${labelText}` }, [
+    const tooltip =
+      "New messages expire after the timer. Existing history stays. Recipients can still screenshot or save before expiry.";
+    const selectEl = el(
+      "select",
+      {
+        className: "retention-select",
+        title: tooltip,
+        "aria-label": "Disappearing message timer",
+        value: selectValue,
+        onChange: (e) => {
+          const raw = e?.target?.value ?? "";
+          void this.setRetentionTtl(channelId, raw === "" ? null : Number(raw), { isDm });
+        },
+      },
+      DISAPPEARING_TTL_OPTIONS.map((opt) =>
+        el(
+          "option",
+          {
+            value: opt.value === null ? "" : String(opt.value),
+            selected: opt.value === currentTtl,
+          },
+          [opt.label],
+        ),
+      ),
+    );
+    selectEl.value = selectValue;
+    return el("label", { className: "retention-control", title: tooltip }, [
       el(
         "span",
         {
-          className: currentTtl !== null ? "badge retention active" : "badge retention",
+          className: currentTtl !== null ? "retention-label active" : "retention-label",
         },
-        [currentTtl !== null ? `TTL: ${labelText}` : "TTL: Off"],
+        ["Timer"],
       ),
-      el(
-        "select",
-        {
-          className: "retention-select",
-          "aria-label": "Disappearing message TTL",
-          value: selectValue,
-          onChange: (e) => {
-            const raw = e?.target?.value ?? "";
-            void this.setRetentionTtl(channelId, raw === "" ? null : Number(raw), { isDm });
-          },
-        },
-        DISAPPEARING_TTL_OPTIONS.map((opt) =>
-          el(
-            "option",
-            {
-              value: opt.value === null ? "" : String(opt.value),
-              selected: opt.value === currentTtl,
-            },
-            [opt.label],
-          ),
-        ),
-      ),
+      selectEl,
     ]);
   }
 
@@ -12905,19 +12951,27 @@ export class CampfireApp {
       ]),
       el("div", { className: "header-actions" }, [
         !this.state.guestMode && (ch || dm)
-          ? el(
-              "button",
-              {
-                type: "button",
-                className: "ghost rekey-btn",
-                "aria-label": "Re-Key Session",
-                title: "Rotate post-quantum session key epoch",
-                onClick: () => {
-                  void this.rekeyActiveSession(ch ? ch.id : dm.channelId);
+          ? (() => {
+              const targetChId = ch ? ch.id : dm.channelId;
+              const isRekeyingThis = Boolean(
+                this.state.rekeyInFlight && this.state.rekeyChannelId === targetChId,
+              );
+              return el(
+                "button",
+                {
+                  type: "button",
+                  className: "ghost rekey-btn",
+                  disabled: Boolean(this.state.rekeyInFlight),
+                  "aria-label": isRekeyingThis ? "Re-Keying..." : "Re-Key Session",
+                  "aria-busy": isRekeyingThis ? "true" : "false",
+                  title: "Rotate post-quantum session key epoch",
+                  onClick: () => {
+                    void this.rekeyActiveSession(targetChId);
+                  },
                 },
-              },
-              ["Re-Key Session"],
-            )
+                [isRekeyingThis ? "Re-Keying..." : "Re-Key Session"],
+              );
+            })()
           : null,
         dm && !this.state.guestMode && !this.state.demoMode
           ? el(

@@ -287,6 +287,8 @@ code {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  min-width: 0;
   gap: 0.5rem;
   padding: 0.7rem 0.85rem;
   border-bottom: 1px solid var(--cf-border);
@@ -2308,15 +2310,15 @@ button.badge.ai-agent:hover:not(:disabled) {
   gap: 0.3rem;
 }
 
-.badge.retention {
-  background: var(--cf-bg-elevated);
-  border: 1px solid var(--cf-border);
+.retention-label {
+  font-size: 0.78em;
   color: var(--cf-text-muted);
+  white-space: nowrap;
 }
 
-.badge.retention.active {
-  border-color: var(--cf-warning);
+.retention-label.active {
   color: var(--cf-warning);
+  font-weight: 600;
 }
 
 .retention-select {

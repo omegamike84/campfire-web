@@ -5,7 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { CampfireApiClient } from "../src/api.js";
-import { CampfireApp } from "../src/app.js";
+import { CampfireApp, RENDER_REGIONS } from "../src/app.js";
 import { createMemoryStoreAdapter, EncryptedCache } from "../src/cache.js";
 import {
   buildMsgRatchetAad,
@@ -43,6 +43,7 @@ import {
   x25519Dh,
 } from "../src/ratchet.js";
 import { APP_SHELL_ASSETS } from "../src/sw.js";
+import { VirtualMessageList } from "../src/virtual_list.js";
 import { KNOWN_WS_EVENTS, PHASE145_WS_EVENTS } from "../src/ws.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -563,12 +564,35 @@ test("app.js handles retention_updated, header UI controls, and messages_expired
     assert.equal(app.state.channels[0].disappearing_ttl_seconds, 300);
 
     const header = app._buildHeaderContent();
-    assert.equal(collectText(header).includes("TTL: 5m"), true);
-    assert.equal(collectText(header).includes("Re-Key Session"), true);
-    assert.equal(findByClass(header, "retention-select").length, 1);
+    const headerText = collectText(header);
+    assert.equal(headerText.includes("Timer"), true);
+    assert.equal(headerText.includes("TTL: 5m"), false);
+    assert.equal(headerText.includes("TTL: Off"), false);
+    assert.equal(headerText.includes("Re-Key Session"), true);
+    const selects = findByClass(header, "retention-select");
+    assert.equal(selects.length, 1);
+    assert.equal(selects[0].value, "300");
+    assert.equal(
+      selects[0].getAttribute("title"),
+      "New messages expire after the timer. Existing history stays. Recipients can still screenshot or save before expiry.",
+    );
     assert.equal(findByClass(header, "rekey-btn").length, 1);
 
-    // Handle messages_expired -> purges live message list AND encrypted local cache/search index
+    // Wire a spy virtualList and stale replyToId to confirm eviction + clearing + notice
+    const evictCalls = [];
+    app._shell.virtualList = {
+      evictKeys(cId, ids) {
+        evictCalls.push({ cId, ids });
+        return ids.length;
+      },
+      update() {},
+      destroy() {},
+      clearChannel() {},
+      resetAll() {},
+    };
+    app.state.replyToId = "m-exp-1";
+
+    // Handle messages_expired -> purges live message list, evicts virtual list cache, clears replyToId, shows notice, shreds cache
     app.handleWsEvent({
       type: "messages_expired",
       payload: { channel_id: chId, message_ids: ["m-exp-1", "m-exp-2"] },
@@ -579,6 +603,9 @@ test("app.js handles retention_updated, header UI controls, and messages_expired
       app.state.messagesByChannel[chId].map((m) => m.id),
       ["m-keep-1"],
     );
+    assert.equal(app.state.replyToId, null);
+    assert.deepEqual(evictCalls, [{ cId: chId, ids: ["m-exp-1", "m-exp-2"] }]);
+    assert.equal(app.state.notice?.text, "2 messages expired.");
     assert.equal(await cache.getJson(`msg:${chId}:m-exp-1`), null);
     assert.equal(await cache.getJson(`msg:${chId}:latest`), null);
     assert.deepEqual(await cache.getJson(`msg:${chId}:m-keep-1`), {
@@ -591,6 +618,217 @@ test("app.js handles retention_updated, header UI controls, and messages_expired
     assert.deepEqual(await cache.getJson(`search:${chId}`), [
       { id: "m-keep-1", text: "permanent message" },
     ]);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("rekeyActiveSession sends rotation_reason: manual, uploads CEK envelopes before persisting, disables button in-flight, and handles 403/409", async () => {
+  const dom = installFakeDom();
+  try {
+    const app = new CampfireApp(dom.root);
+    const chId = "ch-rekey-1";
+    app.state.demoMode = false;
+    app.state.guestMode = false;
+    app.state.channels = [{ id: chId, name: "vault", kind: "text", epoch: 3 }];
+    app.state.activeChannelId = chId;
+    app._e2ee.deviceId = "dev-rekey-1";
+    app._e2ee.ikSigPriv = new Uint8Array(64).fill(5);
+
+    const epochPayloads = [];
+    const callOrder = [];
+    let midFlightHeaderBtn = null;
+    app.api = {
+      async createChannelEpoch(id, payload) {
+        callOrder.push("createChannelEpoch");
+        epochPayloads.push({ id, payload });
+        // Capture in-flight header button state
+        const hdr = app._buildHeaderContent();
+        midFlightHeaderBtn = findByClass(hdr, "rekey-btn")[0] ?? null;
+        return { epoch: payload.epoch };
+      },
+    };
+    app.wrapAndUploadCekForChannel = async (id, epoch, cek) => {
+      callOrder.push("wrapAndUploadCekForChannel");
+      assert.equal(id, chId);
+      assert.equal(epoch, 4);
+      assert.equal(cek instanceof Uint8Array, true);
+      assert.equal(cek.byteLength, 32);
+      // CEK MUST NOT be persisted locally before upload completes
+      assert.equal(app._getCek(chId, 4), null);
+      return { totalWrapped: 1, totalStored: 1 };
+    };
+
+    const res = await app.rekeyActiveSession(chId);
+    assert.deepEqual(res, { ok: true, epoch: 4 });
+    assert.deepEqual(callOrder, ["createChannelEpoch", "wrapAndUploadCekForChannel"]);
+    assert.deepEqual(epochPayloads, [
+      {
+        id: chId,
+        payload: {
+          epoch: 4,
+          sender_device_id: "dev-rekey-1",
+          rotation_reason: "manual",
+        },
+      },
+    ]);
+    assert.equal(Object.hasOwn(epochPayloads[0].payload, "pqc_suite_version"), false);
+    assert.equal(Boolean(midFlightHeaderBtn?.disabled), true);
+    assert.equal(collectText(midFlightHeaderBtn).includes("Re-Keying..."), true);
+    assert.equal(app._getCek(chId, 4)?.byteLength, 32);
+    assert.equal(app.state.channels[0].epoch, 4);
+    assert.equal(app.state.rekeyInFlight, false);
+
+    // If envelope upload fails, CEK MUST NOT be persisted locally and epoch must NOT advance
+    app.wrapAndUploadCekForChannel = async () => {
+      const err = new Error("upload failed");
+      err.status = 500;
+      throw err;
+    };
+    const failRes = await app.rekeyActiveSession(chId);
+    assert.equal(failRes, null);
+    assert.equal(app._getCek(chId, 5), null);
+    assert.equal(app.state.channels[0].epoch, 4);
+    assert.equal(app.state.rekeyInFlight, false);
+
+    // 403 handling
+    app.api.createChannelEpoch = async () => {
+      const err = new Error("Forbidden");
+      err.status = 403;
+      throw err;
+    };
+    const res403 = await app.rekeyActiveSession(chId);
+    assert.equal(res403, null);
+    assert.equal(app.state.notice?.kind, "warning");
+    assert.equal(app.state.notice?.text.includes("staff"), true);
+    assert.equal(app.state.rekeyInFlight, false);
+
+    // 409 handling
+    app.api.createChannelEpoch = async () => {
+      const err = new Error("Conflict");
+      err.status = 409;
+      throw err;
+    };
+    const res409 = await app.rekeyActiveSession(chId);
+    assert.equal(res409, null);
+    assert.equal(app.state.notice?.kind, "warning");
+    assert.equal(app.state.notice?.text.includes("already rotated"), true);
+    assert.equal(app.state.rekeyInFlight, false);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("setRetentionTtl rolls back header select and shows staff-only copy on 403", async () => {
+  const dom = installFakeDom();
+  try {
+    const app = new CampfireApp(dom.root);
+    const chId = "ch-ttl-403";
+    app.state.demoMode = false;
+    app.state.guestMode = false;
+    app.state.channels = [{ id: chId, name: "general", kind: "text", epoch: 1 }];
+    app.state.activeChannelId = chId;
+    app.state.retentionTtlByChannel[chId] = 3600;
+
+    const renderedRegions = [];
+    const origRender = app.render.bind(app);
+    app.render = (region) => {
+      renderedRegions.push(region);
+      return origRender(region);
+    };
+
+    app.api = {
+      async setChannelRetention() {
+        const err = new Error("Forbidden");
+        err.status = 403;
+        throw err;
+      },
+      async setDmRetention() {
+        const err = new Error("Forbidden");
+        err.status = 403;
+        throw err;
+      },
+    };
+
+    const res = await app.setRetentionTtl(chId, 300, { isDm: false });
+    assert.equal(res, null);
+    assert.equal(app.getChannelRetentionTtl(chId), 3600);
+    assert.equal(app.state.notice?.kind, "warning");
+    assert.equal(app.state.notice?.text, "Only server staff can change disappearing message settings.");
+    assert.equal(renderedRegions.some((r) => (r & RENDER_REGIONS.HEADER) !== 0), true);
+
+    const header = app._buildHeaderContent();
+    const select = findByClass(header, "retention-select")[0];
+    assert.equal(select.value, "3600");
+
+    // DM 403 copy
+    const dmRes = await app.setRetentionTtl(chId, 300, { isDm: true });
+    assert.equal(dmRes, null);
+    assert.equal(app.state.notice?.text, "Only DM participants can change disappearing message settings.");
+  } finally {
+    dom.restore();
+  }
+});
+
+test("VirtualMessageList.evictKeys purges expired DOM nodes and falls back scroll anchor on top-row expiry", () => {
+  const dom = installFakeDom();
+  try {
+    const container = dom.root;
+    container.scrollTop = 0;
+    container.clientHeight = 200;
+    const vl = new VirtualMessageList(container, globalThis.document);
+    const chId = "ch-vl-exp";
+
+    const items = [];
+    for (let i = 0; i < 10; i += 1) {
+      items.push({ id: `m-${i}`, text: `msg-${i}` });
+    }
+    const renderRow = (m) => {
+      const node = globalThis.document.createElement("div");
+      node.className = "message-row";
+      node.setAttribute("data-id", m.id);
+      return node;
+    };
+
+    vl.update({
+      channelId: chId,
+      items,
+      getKey: (m) => m.id,
+      getSig: (m) => m.text,
+      renderRow,
+    });
+    // Initially pinned to bottom (m-1..m-9 cached); scroll to top so m-0 is also cached.
+    assert.equal(vl.getStats().cachedNodes, 9);
+    container.scrollTop = 0;
+    vl.onScroll();
+    assert.equal(vl.getStats().cachedNodes, 10);
+
+    // Scroll down to row 2 (offset 136) and unpin from bottom
+    container.scrollTop = 136;
+    vl.onScroll();
+    assert.equal(vl.getStats().pinnedToBottom, false);
+
+    // Evict rows 0, 1, 2 (including top visible anchor row m-2)
+    const evicted = vl.evictKeys(chId, ["m-0", "m-1", "m-2"]);
+    assert.equal(evicted, 3);
+    const chEntry = vl._channels.get(chId);
+    assert.equal(chEntry.nodeCache.has("m-0"), false);
+    assert.equal(chEntry.nodeCache.has("m-1"), false);
+    assert.equal(chEntry.nodeCache.has("m-2"), false);
+    assert.equal(chEntry.nodeCache.has("m-3"), true);
+    assert.equal(vl._windowEl.childNodes.some((n) => n.getAttribute("data-id") === "m-2"), false);
+
+    // Updating with surviving items falls back scroll anchor to m-3 (now at index 0, scrollTop 0)
+    const surviving = items.slice(3);
+    vl.update({
+      channelId: chId,
+      items: surviving,
+      getKey: (m) => m.id,
+      getSig: (m) => m.text,
+      renderRow,
+    });
+    assert.equal(vl.getStats().cachedNodes, 7);
+    assert.equal(container.scrollTop, 0);
   } finally {
     dom.restore();
   }
