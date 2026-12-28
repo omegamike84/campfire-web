@@ -5,7 +5,78 @@
  * sent to peered servers during discovery or guest passport exchange.
  */
 
+import { fromBase64, toBase64 } from "./crypto.js";
 import { sanitizeUrl } from "./sanitize.js";
+
+const MERKLE_ROOT_BYTES = 48;
+const MERKLE_ROOT_HEX_RE = /^[0-9a-fA-F]{96}$/;
+
+function bytesFromHex(hexStr) {
+  const out = new Uint8Array(hexStr.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(hexStr.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function normalizeMerkleRootB64(value) {
+  if (value instanceof Uint8Array) {
+    if (value.byteLength !== MERKLE_ROOT_BYTES) {
+      throw new ApiError(`merkle_root must be exactly ${MERKLE_ROOT_BYTES} bytes.`, {
+        code: "invalid_merkle_root",
+      });
+    }
+    return toBase64(value);
+  }
+  if (typeof value !== "string") {
+    throw new ApiError("merkle_root must be a 48-byte base64 or 96-char hex string.", {
+      code: "invalid_merkle_root",
+    });
+  }
+  const trimmed = value.trim();
+  if (MERKLE_ROOT_HEX_RE.test(trimmed)) {
+    return toBase64(bytesFromHex(trimmed));
+  }
+  let decoded;
+  try {
+    decoded = fromBase64(trimmed);
+  } catch {
+    throw new ApiError("merkle_root must be valid 48-byte base64 or 96-char hex.", {
+      code: "invalid_merkle_root",
+    });
+  }
+  if (decoded.byteLength !== MERKLE_ROOT_BYTES) {
+    throw new ApiError(`merkle_root must decode to exactly ${MERKLE_ROOT_BYTES} bytes.`, {
+      code: "invalid_merkle_root",
+    });
+  }
+  return toBase64(decoded);
+}
+
+function normalizeWireB64Field(value, fieldName, { required = true } = {}) {
+  if (value === undefined || value === null) {
+    if (required) {
+      throw new ApiError(`${fieldName} is required.`, { code: `invalid_${fieldName}` });
+    }
+    return undefined;
+  }
+  if (value instanceof Uint8Array) {
+    if (required && value.byteLength === 0) {
+      throw new ApiError(`${fieldName} must not be empty.`, { code: `invalid_${fieldName}` });
+    }
+    return toBase64(value);
+  }
+  if (typeof value !== "string") {
+    throw new ApiError(`${fieldName} must be a base64 string or Uint8Array.`, {
+      code: `invalid_${fieldName}`,
+    });
+  }
+  const trimmed = value.trim();
+  if (required && trimmed.length === 0) {
+    throw new ApiError(`${fieldName} must not be empty.`, { code: `invalid_${fieldName}` });
+  }
+  return trimmed;
+}
 
 const ERROR_SLUG_RE = /^[a-z][a-z0-9_]+$/;
 
@@ -544,6 +615,161 @@ export class CampfireApiClient {
     });
   }
 
+  uploadEnvelopesMerkle(channelId, payload = {}) {
+    if (!payload || typeof payload !== "object") {
+      throw new ApiError("Merkle batch payload must be an object.", {
+        code: "invalid_merkle_batch",
+      });
+    }
+    const rawEnvelopes = payload.envelopes;
+    if (!Array.isArray(rawEnvelopes)) {
+      throw new ApiError("envelopes must be an array.", { code: "invalid_envelopes" });
+    }
+    const rawRoot =
+      payload.merkle_root ??
+      payload.merkle_root_hex ??
+      payload.merkleRoot ??
+      payload.merkleRootHex;
+    const rawBatchSig =
+      payload.batch_sig ?? payload.batch_sig_b64 ?? payload.batchSig ?? payload.batchSigB64;
+
+    const normalizedEnvelopes = rawEnvelopes.map((env) => {
+      if (!env || typeof env !== "object") {
+        throw new ApiError("Each envelope entry must be an object.", {
+          code: "invalid_envelopes",
+        });
+      }
+      const recipientDeviceId = String(
+        env.recipient_device_id ?? env.recipientDeviceId ?? "",
+      ).trim();
+      const item = {
+        recipient_device_id: recipientDeviceId,
+        kem_ciphertext: normalizeWireB64Field(
+          env.kem_ciphertext ??
+            env.kem_ciphertext_b64 ??
+            env.kemCiphertext ??
+            env.kemCiphertextB64,
+          "kem_ciphertext",
+        ),
+        wrapped_cek: normalizeWireB64Field(
+          env.wrapped_cek ?? env.wrapped_cek_b64 ?? env.wrappedCek ?? env.wrappedCekB64,
+          "wrapped_cek",
+        ),
+      };
+      const rawSenderSig = env.sender_sig ?? env.senderSig;
+      if (rawSenderSig !== undefined && rawSenderSig !== null && rawSenderSig !== "") {
+        item.sender_sig = normalizeWireB64Field(rawSenderSig, "sender_sig");
+      }
+      const rawProof = env.merkle_proof ?? env.merkleProof;
+      if (Array.isArray(rawProof)) {
+        item.merkle_proof = rawProof.map((step) => ({
+          hash: step.hash,
+          side: step.side,
+        }));
+      }
+      return item;
+    });
+
+    const body = {
+      epoch: payload.epoch,
+      sender_device_id: String(payload.sender_device_id ?? payload.senderDeviceId ?? "").trim(),
+      envelopes: normalizedEnvelopes,
+      mode: "merkle_batch",
+      merkle_root: normalizeMerkleRootB64(rawRoot),
+      batch_sig: normalizeWireB64Field(rawBatchSig, "batch_sig"),
+      leaf_count: payload.leaf_count ?? payload.leafCount ?? normalizedEnvelopes.length,
+    };
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/envelopes`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  getChannelTreekemState(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/keys/tree`);
+  }
+
+  commitChannelTreekem(channelId, payload = {}) {
+    if (!payload || typeof payload !== "object") {
+      throw new ApiError("TreeKEM commit payload must be an object.", {
+        code: "invalid_treekem_commit",
+      });
+    }
+    const rawUpdated = payload.updated_nodes ?? payload.updatedNodes ?? [];
+    const rawCopath = payload.copath_ciphertexts ?? payload.copathCiphertexts ?? [];
+    const rawRemoved = payload.removed_leaf_indices ?? payload.removedLeafIndices ?? [];
+    if (!Array.isArray(rawUpdated) || !Array.isArray(rawCopath) || !Array.isArray(rawRemoved)) {
+      throw new ApiError(
+        "TreeKEM commit removed_leaf_indices, updated_nodes, and copath_ciphertexts must be arrays.",
+        { code: "invalid_treekem_commit" },
+      );
+    }
+
+    const updatedNodes = rawUpdated.map((n) => {
+      const nodeItem = {
+        node_idx: Number(n.node_idx ?? n.nodeIdx),
+        node_pub_b64: normalizeWireB64Field(
+          n.node_pub_b64 ?? n.node_pub ?? n.nodePubB64 ?? n.kem_pub,
+          "node_pub_b64",
+        ),
+        encrypted_node_priv_b64: normalizeWireB64Field(
+          n.encrypted_node_priv_b64 ?? n.encrypted_node_priv ?? n.encryptedNodePrivB64,
+          "encrypted_node_priv_b64",
+        ),
+      };
+      const devId = n.device_id ?? n.deviceId;
+      if (devId !== undefined && devId !== null && String(devId).trim() !== "") {
+        nodeItem.device_id = String(devId).trim();
+      }
+      return nodeItem;
+    });
+
+    const copathCiphertexts = rawCopath.map((c) => ({
+      node_idx: Number(c.node_idx ?? c.nodeIdx),
+      target_node_idx: Number(c.target_node_idx ?? c.targetNodeIdx),
+      kem_ciphertext_b64: normalizeWireB64Field(
+        c.kem_ciphertext_b64 ?? c.kem_ciphertext ?? c.kemCiphertextB64,
+        "kem_ciphertext_b64",
+      ),
+      wrapped_path_secret_b64: normalizeWireB64Field(
+        c.wrapped_path_secret_b64 ??
+          c.wrapped_path_secret ??
+          c.wrappedPathSecretB64 ??
+          c.wrapped_secret,
+        "wrapped_path_secret_b64",
+      ),
+    }));
+
+    const body = {
+      epoch: Number(payload.epoch),
+      sender_device_id: String(payload.sender_device_id ?? payload.senderDeviceId ?? "").trim(),
+      leaf_count: Number(payload.leaf_count ?? payload.leafCount),
+      removed_leaf_indices: rawRemoved.map((idx) => Number(idx)),
+      updated_nodes: updatedNodes,
+      copath_ciphertexts: copathCiphertexts,
+      sender_sig_b64: normalizeWireB64Field(
+        payload.sender_sig_b64 ?? payload.senderSigB64 ?? payload.commit_sig ?? payload.commitSig,
+        "sender_sig_b64",
+      ),
+    };
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/keys/tree/commit`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  listChannelTreekemCommits(channelId, { sinceEpoch = 1, since_epoch = undefined, limit = 200 } = {}) {
+    const params = new URLSearchParams();
+    const resolvedSince = since_epoch !== undefined ? since_epoch : sinceEpoch;
+    const cleanSince = Math.max(1, Number.parseInt(String(resolvedSince ?? 1), 10) || 1);
+    const cleanLimit = Math.min(500, Math.max(1, Number.parseInt(String(limit ?? 200), 10) || 200));
+    params.set("since_epoch", String(cleanSince));
+    params.set("limit", String(cleanLimit));
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/keys/tree/commits?${params.toString()}`,
+    );
+  }
+
   // --- Users & Avatars ---
   listUsers({ paginated = true, limit = 200, afterId = null } = {}) {
     const params = new URLSearchParams();
@@ -899,6 +1125,599 @@ export class CampfireApiClient {
     return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/leave`, {
       method: "POST",
       body: {},
+    });
+  }
+
+  setRoomPosture(channelId, posture) {
+    const normalized = String(posture ?? "").trim().toLowerCase();
+    if (normalized !== "open" && normalized !== "listening" && normalized !== "heads_down") {
+      throw new ApiError("Invalid posture (must be one of: open, listening, heads_down).", {
+        code: "invalid_posture",
+      });
+    }
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/posture`, {
+      method: "PUT",
+      body: { posture: normalized },
+    });
+  }
+
+  // --- Phase 12 Wave 2: Bard Mode & Co-Watch Media Sync ---
+  getMediaSync(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/media-sync`);
+  }
+
+  bardEnqueue(channelId, body) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/bard/queue`, {
+      method: "POST",
+      body: body ?? {},
+    });
+  }
+
+  bardRemove(channelId, itemId) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/bard/queue/${encodeURIComponent(itemId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  bardTransport(channelId, body) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/bard/transport`, {
+      method: "PUT",
+      body: body ?? {},
+    });
+  }
+
+  cowatchTransport(channelId, body) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/cowatch/transport`, {
+      method: "PUT",
+      body: body ?? {},
+    });
+  }
+
+  cowatchHandoff(channelId, body) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/cowatch/handoff`, {
+      method: "POST",
+      body: body ?? {},
+    });
+  }
+
+  // --- Phase 13: Tabletop OS (Ephemeral WASM Cartridges & Private Slices) ---
+  // Note: `tableId` MUST preserve exact case (e.g. "Table_hearth_01").
+  listTables(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/tables`);
+  }
+
+  openTable(channelId, tableId, payload = {}) {
+    const body = {
+      cartridge_id: payload?.cartridge_id ?? payload?.cartridgeId ?? "",
+      cartridge_sha384: payload?.cartridge_sha384 ?? payload?.cartridgeSha384 ?? "",
+      max_seats: payload?.max_seats ?? payload?.maxSeats ?? 4,
+    };
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/open`,
+      {
+        method: "POST",
+        body,
+      },
+    );
+  }
+
+  seatTable(channelId, tableId, payload = {}) {
+    const action = String(payload?.action ?? "").trim().toLowerCase();
+    if (action !== "join" && action !== "leave") {
+      throw new ApiError("Invalid table seat action (must be 'join' or 'leave').", {
+        code: "invalid_seat_action",
+      });
+    }
+    const body = {
+      action,
+      seat_index: payload?.seat_index ?? payload?.seatIndex ?? null,
+    };
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/seat`,
+      {
+        method: "POST",
+        body,
+      },
+    );
+  }
+
+  closeTable(channelId, tableId) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/close`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  postTableEnvelope(channelId, tableId, payload = {}) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/envelope`,
+      {
+        method: "POST",
+        body: payload ?? {},
+      },
+    );
+  }
+
+  postTableSlices(channelId, tableId, payload = {}) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/slices`,
+      {
+        method: "POST",
+        body: payload ?? {},
+      },
+    );
+  }
+
+  getTableSlices(channelId, tableId, { epoch = null, deviceId = null, device_id = null } = {}) {
+    const params = new URLSearchParams();
+    if (epoch !== null && epoch !== undefined && String(epoch).trim() !== "") {
+      params.set("epoch", String(epoch));
+    }
+    const resolvedDeviceId = device_id ?? deviceId;
+    if (resolvedDeviceId !== null && resolvedDeviceId !== undefined && String(resolvedDeviceId).trim() !== "") {
+      params.set("device_id", String(resolvedDeviceId));
+    }
+    const qs = params.toString();
+    const base = `/api/v1/channels/${encodeURIComponent(channelId)}/tables/${encodeURIComponent(tableId)}/slices`;
+    return this.request(qs ? `${base}?${qs}` : base);
+  }
+
+  // --- Phase 14: Diegetic Portals, Party Travel, Squad Whisper, Reachability & Contact Cards ---
+  // Note: `portalId` MUST preserve exact case (e.g. "Portal_hearth_01").
+  getChannelPortals(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/portals`);
+  }
+
+  upsertChannelPortal(channelId, portalId, payload = {}) {
+    const body = {
+      target_domain: String(payload?.target_domain ?? payload?.targetDomain ?? "").trim(),
+      target_channel_id: payload?.target_channel_id ?? payload?.targetChannelId ?? null,
+      display_label: String(payload?.display_label ?? payload?.displayLabel ?? "").slice(0, 80),
+    };
+    return this.request(
+      `/api/v1/admin/channels/${encodeURIComponent(channelId)}/portals/${encodeURIComponent(portalId)}`,
+      {
+        method: "PUT",
+        body,
+      },
+    );
+  }
+
+  deleteChannelPortal(channelId, portalId) {
+    return this.request(
+      `/api/v1/admin/channels/${encodeURIComponent(channelId)}/portals/${encodeURIComponent(portalId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  gatherParty(channelId, payload = {}) {
+    const body = {
+      target_domain: String(payload?.target_domain ?? payload?.targetDomain ?? "").trim(),
+      target_channel_id: payload?.target_channel_id ?? payload?.targetChannelId ?? null,
+    };
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/party/gather`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  joinParty(channelId, payload = {}) {
+    const partyId = payload?.party_id ?? payload?.partyId ?? "";
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/party/join`, {
+      method: "POST",
+      body: { party_id: String(partyId) },
+    });
+  }
+
+  leaveParty(channelId, payload = {}) {
+    const partyId = payload?.party_id ?? payload?.partyId ?? "";
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/party/leave`, {
+      method: "POST",
+      body: { party_id: String(partyId) },
+    });
+  }
+
+  departParty(channelId, payload = {}) {
+    const body = {
+      party_id: String(payload?.party_id ?? payload?.partyId ?? ""),
+      target_domain: String(payload?.target_domain ?? payload?.targetDomain ?? "").trim(),
+      target_channel_id: String(payload?.target_channel_id ?? payload?.targetChannelId ?? ""),
+      ttl_seconds: Math.min(
+        300,
+        Math.max(30, Number(payload?.ttl_seconds ?? payload?.ttlSeconds) || 300),
+      ),
+    };
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/party/depart`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  returnHomeParty(channelId, payload = {}) {
+    const partyId = payload?.party_id ?? payload?.partyId ?? null;
+    const body = partyId ? { party_id: String(partyId) } : { party_id: null };
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/party/return-home`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  postPartyWhisperEnvelopes(channelId, payload = {}) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/party/whisper-envelopes`,
+      {
+        method: "POST",
+        body: payload ?? {},
+      },
+    );
+  }
+
+  getPartyWhisperEnvelopes(
+    channelId,
+    { partyId = null, party_id = null, epoch = null, deviceId = null, device_id = null } = {},
+  ) {
+    const params = new URLSearchParams();
+    const resolvedPartyId = party_id ?? partyId;
+    if (resolvedPartyId !== null && resolvedPartyId !== undefined && String(resolvedPartyId).trim() !== "") {
+      params.set("party_id", String(resolvedPartyId));
+    }
+    if (epoch !== null && epoch !== undefined && String(epoch).trim() !== "") {
+      params.set("epoch", String(epoch));
+    }
+    const resolvedDeviceId = device_id ?? deviceId;
+    if (resolvedDeviceId !== null && resolvedDeviceId !== undefined && String(resolvedDeviceId).trim() !== "") {
+      params.set("device_id", String(resolvedDeviceId));
+    }
+    const qs = params.toString();
+    const base = `/api/v1/channels/${encodeURIComponent(channelId)}/party/whisper-envelopes`;
+    return this.request(qs ? `${base}?${qs}` : base);
+  }
+
+  updateMyReachability(inboundReachability) {
+    const mode = String(inboundReachability ?? "").trim().toLowerCase();
+    const allowed = new Set([
+      "friends_only",
+      "peered_servers",
+      "message_requests",
+      "contact_card_only",
+    ]);
+    if (!allowed.has(mode)) {
+      throw new ApiError(
+        "Invalid reachability mode (must be friends_only, peered_servers, message_requests, or contact_card_only).",
+        { code: "invalid_reachability" },
+      );
+    }
+    return this.request("/api/v1/users/me/reachability", {
+      method: "PUT",
+      body: { inbound_reachability: mode },
+    });
+  }
+
+  listMyContactCards() {
+    return this.request("/api/v1/users/me/contact-cards");
+  }
+
+  createContactCard(payload = {}) {
+    const body = {
+      label: String(payload?.label ?? "").trim().slice(0, 64),
+      max_uses: Math.min(
+        1000,
+        Math.max(1, Number.parseInt(String(payload?.max_uses ?? payload?.maxUses ?? 10), 10) || 10),
+      ),
+    };
+    const expires = payload?.expires_in_hours ?? payload?.expiresInHours ?? null;
+    if (expires !== null && expires !== undefined && String(expires).trim() !== "") {
+      const h = Number.parseInt(String(expires), 10);
+      if (Number.isFinite(h) && h >= 1 && h <= 8760) {
+        body.expires_in_hours = h;
+      }
+    }
+    return this.request("/api/v1/users/me/contact-cards", {
+      method: "POST",
+      body,
+    });
+  }
+
+  deleteContactCard(cardId) {
+    return this.request(`/api/v1/users/me/contact-cards/${encodeURIComponent(cardId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  updateChannelFederationAccess(channelId, federationAccess) {
+    const mode = String(federationAccess ?? "").trim().toLowerCase();
+    const allowed = new Set(["local_only", "peered_only", "open_guests"]);
+    if (!allowed.has(mode)) {
+      throw new ApiError(
+        "Invalid channel federation access (must be local_only, peered_only, or open_guests).",
+        { code: "invalid_federation_access" },
+      );
+    }
+    return this.request(
+      `/api/v1/admin/channels/${encodeURIComponent(channelId)}/federation-access`,
+      {
+        method: "PUT",
+        body: { federation_access: mode },
+      },
+    );
+  }
+
+  postVisitKeys(channelId, payload = {}) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/visit-keys`, {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
+
+  getVisitKeys(channelId, { epoch = null, deviceId = null, device_id = null } = {}) {
+    const params = new URLSearchParams();
+    if (epoch !== null && epoch !== undefined && String(epoch).trim() !== "") {
+      params.set("epoch", String(epoch));
+    }
+    const resolvedDeviceId = device_id ?? deviceId;
+    if (resolvedDeviceId !== null && resolvedDeviceId !== undefined && String(resolvedDeviceId).trim() !== "") {
+      params.set("device_id", String(resolvedDeviceId));
+    }
+    const qs = params.toString();
+    const base = `/api/v1/channels/${encodeURIComponent(channelId)}/visit-keys`;
+    return this.request(qs ? `${base}?${qs}` : base);
+  }
+
+  // --- Phase 10 Wave 2: "Campfire Lit" Gathering Rituals & Zero-Metadata WebPush ---
+  getHearthStatus() {
+    return this.request("/api/v1/hearth/status");
+  }
+
+  lightSpark(payload = {}) {
+    return this.request("/api/v1/sparks", {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
+
+  extinguishSpark() {
+    return this.request("/api/v1/sparks/me", {
+      method: "DELETE",
+    });
+  }
+
+  getVapidPublicKey() {
+    return this.request("/api/v1/push/vapid-public-key");
+  }
+
+  getNotificationPreferences() {
+    return this.request("/api/v1/push/preferences");
+  }
+
+  updateNotificationPreferences(payload = {}) {
+    return this.request("/api/v1/push/preferences", {
+      method: "PUT",
+      body: payload ?? {},
+    });
+  }
+
+  listPushSubscriptions() {
+    return this.request("/api/v1/push/subscriptions");
+  }
+
+  registerPushSubscription(payload = {}) {
+    return this.request("/api/v1/push/subscriptions", {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
+
+  deletePushSubscription(subId) {
+    return this.request(`/api/v1/push/subscriptions/${encodeURIComponent(subId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  // --- Phase 10 Wave 3: Async Hearth Traces & Living Ember Warmth ---
+  getChannelTraces(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/traces`);
+  }
+
+  createChannelTrace(channelId, payload = {}) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/traces`, {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
+
+  uploadTraceBlob(channelId, traceId, bytes) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/traces/${encodeURIComponent(traceId)}/blob`,
+      {
+        method: "PUT",
+        rawBody: bytes,
+        headers: { "Content-Type": "application/octet-stream" },
+      },
+    );
+  }
+
+  downloadTraceBlob(channelId, traceId) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/traces/${encodeURIComponent(traceId)}/blob`,
+      {
+        responseType: "arrayBuffer",
+      },
+    );
+  }
+
+  deleteChannelTrace(channelId, traceId) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/traces/${encodeURIComponent(traceId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  // --- Phase 14.5: PQC Ratchet Prekeys & Disappearing Message Retention ---
+  uploadPrekeys(payload = {}) {
+    return this.request("/api/v1/keys/prekeys", {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
+
+  getMyPrekeyCount() {
+    return this.request("/api/v1/keys/prekeys/me/count");
+  }
+
+  claimUserPrekeys(userId) {
+    return this.request(`/api/v1/keys/prekeys/${encodeURIComponent(userId)}`);
+  }
+
+  setChannelRetention(channelId, disappearingTtlSeconds) {
+    const ttl = disappearingTtlSeconds === null || disappearingTtlSeconds === undefined
+      ? null
+      : Number(disappearingTtlSeconds);
+    if (ttl !== null && (!Number.isInteger(ttl) || ttl < 300 || ttl > 2592000)) {
+      throw new ApiError(
+        "Disappearing TTL must be null or an integer between 300 and 2592000 seconds.",
+        { code: "invalid_retention_ttl" },
+      );
+    }
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/retention`, {
+      method: "PUT",
+      body: { disappearing_ttl_seconds: ttl },
+    });
+  }
+
+  setDmRetention(dmId, disappearingTtlSeconds, retentionMode = null) {
+    const ttl = disappearingTtlSeconds === null || disappearingTtlSeconds === undefined
+      ? null
+      : Number(disappearingTtlSeconds);
+    if (ttl !== null && (!Number.isInteger(ttl) || ttl < 300 || ttl > 2592000)) {
+      throw new ApiError(
+        "Disappearing TTL must be null or an integer between 300 and 2592000 seconds.",
+        { code: "invalid_retention_ttl" },
+      );
+    }
+    if (
+      retentionMode !== null &&
+      retentionMode !== undefined &&
+      retentionMode !== "archive" &&
+      retentionMode !== "disappearing" &&
+      retentionMode !== "delete_on_delivery"
+    ) {
+      throw new ApiError(`Invalid retention_mode: ${String(retentionMode)}`, {
+        code: "invalid_retention_mode",
+      });
+    }
+    const body = { disappearing_ttl_seconds: ttl };
+    if (retentionMode !== null && retentionMode !== undefined) {
+      body.retention_mode = retentionMode;
+    }
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/retention`, {
+      method: "PUT",
+      body,
+    });
+  }
+
+  ackDmMessages(dmId, messageIds, deviceId) {
+    const ids = Array.isArray(messageIds)
+      ? messageIds.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
+      : [];
+    const dev = String(deviceId ?? "").trim().toLowerCase();
+    if (!dev || ids.length === 0 || ids.length > 100) {
+      throw new ApiError("ackDmMessages requires a deviceId and 1..100 messageIds.", {
+        code: "invalid_ack_request",
+      });
+    }
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/acks`, {
+      method: "POST",
+      body: { device_id: dev, message_ids: ids },
+    });
+  }
+
+  // --- Phase 15: Immortal Communities M-of-N Quorum & Hearth Keeper ---
+  getCommunityRoot() {
+    return this.request("/api/v1/community/root", { auth: false });
+  }
+
+  setCommunityQuorum(payload = {}) {
+    return this.request("/api/v1/admin/community/quorum", {
+      method: "PUT",
+      body: payload ?? {},
+    });
+  }
+
+  publishMigrationCert(cert) {
+    const body =
+      cert && typeof cert === "object" && !Array.isArray(cert) && Object.prototype.hasOwnProperty.call(cert, "cert")
+        ? cert
+        : { cert };
+    return this.request("/api/v1/admin/community/migration-cert", {
+      method: "POST",
+      body,
+    });
+  }
+
+  registerKeeper(quotaBytes) {
+    const rawQuota =
+      quotaBytes && typeof quotaBytes === "object"
+        ? (quotaBytes.quota_bytes ?? quotaBytes.quotaBytes)
+        : quotaBytes;
+    const quota = Number(rawQuota);
+    if (!Number.isSafeInteger(quota) || quota < 1_073_741_824 || quota > 53_687_091_200) {
+      throw new ApiError(
+        "Keeper quota_bytes must be an integer between 1 GiB (1073741824) and 50 GiB (53687091200).",
+        { code: "invalid_keeper_quota" },
+      );
+    }
+    return this.request("/api/v1/keeper/register", {
+      method: "POST",
+      body: { quota_bytes: quota },
+    });
+  }
+
+  getKeeperStatus() {
+    return this.request("/api/v1/keeper/status");
+  }
+
+  unregisterKeeper() {
+    return this.request("/api/v1/keeper/register", {
+      method: "DELETE",
+    });
+  }
+
+  triggerKeeperSnapshot() {
+    return this.request("/api/v1/keeper/snapshot", {
+      method: "POST",
+      body: {},
+    });
+  }
+
+  getKeeperLog({ sinceSeq = 0, since_seq = undefined, limit = 500 } = {}) {
+    const params = new URLSearchParams();
+    const resolvedSince = since_seq !== undefined ? since_seq : sinceSeq;
+    const cleanSince = Math.max(0, Number.parseInt(String(resolvedSince ?? 0), 10) || 0);
+    const cleanLimit = Math.min(500, Math.max(1, Number.parseInt(String(limit ?? 500), 10) || 500));
+    params.set("since_seq", String(cleanSince));
+    params.set("limit", String(cleanLimit));
+    return this.request(`/api/v1/keeper/log?${params.toString()}`);
+  }
+
+  downloadKeeperBlob(blobId) {
+    return this.request(`/api/v1/keeper/blobs/${encodeURIComponent(blobId)}`, {
+      responseType: "arrayBuffer",
+    });
+  }
+
+  repitchCommunity(payload = {}) {
+    return this.request("/api/v1/admin/community/repitch", {
+      method: "POST",
+      body: payload ?? {},
     });
   }
 }

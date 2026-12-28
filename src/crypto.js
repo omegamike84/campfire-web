@@ -134,8 +134,8 @@ export function toHex(bytes) {
   return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function formatFingerprint(hexDigest, groupSize = 4, groups = 12) {
-  const clean = String(hexDigest ?? "").toLowerCase().replace(/[^0-9a-f]/g, "");
+export function formatFingerprint(hexDigest, groupSize = 4, groups = 24) {
+  const clean = String(hexDigest ?? "").toUpperCase().replace(/[^0-9A-F]/g, "");
   const slice = clean.slice(0, groupSize * groups);
   const out = [];
   for (let i = 0; i < slice.length; i += groupSize) {
@@ -162,6 +162,28 @@ export async function importAesKey(rawKeyBytes, usages = ["encrypt", "decrypt"])
 
 export async function generateAesKeyBytes() {
   return getRandomBytes(AES_KEY_BYTES);
+}
+
+/**
+ * Derive a deterministic, non-extractable AES-256-GCM CryptoKey for the
+ * encrypted IndexedDB cache using HKDF-SHA384 over the user's 32-byte vaultKey
+ * and a server/user scope string. Zeroes intermediate key material in `finally`.
+ */
+export async function deriveCacheCryptoKey(vaultKeyBytes, scope = "default") {
+  if (!(vaultKeyBytes instanceof Uint8Array) || vaultKeyBytes.byteLength !== AES_KEY_BYTES) {
+    throw new TypeError(`vaultKeyBytes must be a ${AES_KEY_BYTES}-byte Uint8Array.`);
+  }
+  const info = utf8Encode(`campfire-web-idb-cache-v1|${String(scope || "default")}`);
+  let derived = null;
+  try {
+    derived = await hkdfSha384(vaultKeyBytes, new Uint8Array(0), info, AES_KEY_BYTES);
+    return await getSubtle().importKey("raw", derived, { name: "AES-GCM" }, false, [
+      "encrypt",
+      "decrypt",
+    ]);
+  } finally {
+    if (derived) zeroBytes(derived);
+  }
 }
 
 /**

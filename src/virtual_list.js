@@ -434,6 +434,9 @@ export class VirtualMessageList {
     let anchorKey = null;
     let anchorIntraOffset = 0;
     let anchorOldOffset = 0;
+    let oldKeys = null;
+    let oldOffsets = null;
+    let oldAnchorIdx = -1;
     if (
       !switchedChannel &&
       ch.initialized &&
@@ -455,6 +458,9 @@ export class VirtualMessageList {
           lo = mid + 1;
         }
       }
+      oldKeys = this._keys;
+      oldOffsets = this._offsets;
+      oldAnchorIdx = lo;
       anchorKey = this._keys[lo];
       anchorOldOffset = this._offsets[lo];
       anchorIntraOffset = prevScrollTop - anchorOldOffset;
@@ -530,9 +536,31 @@ export class VirtualMessageList {
       targetScrollTop = viewportH > 0 ? maxScroll : 0;
       shouldAssignScrollTop = viewportH > 0;
     } else if (anchorKey !== null) {
-      const newAnchorIdx = keys.indexOf(anchorKey);
-      if (newAnchorIdx >= 0 && Math.abs(this._offsets[newAnchorIdx] - anchorOldOffset) >= 0.5) {
-        targetScrollTop = this._offsets[newAnchorIdx] + anchorIntraOffset;
+      let newAnchorIdx = keys.indexOf(anchorKey);
+      let resolvedOldOffset = anchorOldOffset;
+      let resolvedIntraOffset = anchorIntraOffset;
+      if (newAnchorIdx < 0 && oldKeys && oldOffsets) {
+        const keyToNewIdx = new Map();
+        for (let i = 0; i < keys.length; i += 1) {
+          keyToNewIdx.set(keys[i], i);
+        }
+        for (let j = oldAnchorIdx + 1; j < oldKeys.length; j += 1) {
+          const candidateIdx = keyToNewIdx.get(oldKeys[j]);
+          if (candidateIdx !== undefined) {
+            newAnchorIdx = candidateIdx;
+            resolvedOldOffset = oldOffsets[j];
+            resolvedIntraOffset = 0;
+            break;
+          }
+        }
+        if (newAnchorIdx < 0 && keys.length > 0) {
+          newAnchorIdx = 0;
+          resolvedOldOffset = 0;
+          resolvedIntraOffset = 0;
+        }
+      }
+      if (newAnchorIdx >= 0 && Math.abs(this._offsets[newAnchorIdx] - resolvedOldOffset) >= 0.5) {
+        targetScrollTop = this._offsets[newAnchorIdx] + resolvedIntraOffset;
         shouldAssignScrollTop = true;
       }
     }
@@ -581,6 +609,77 @@ export class VirtualMessageList {
     } else if (viewportH > 0) {
       this._writeScrollTop(target);
     }
+  }
+
+  evictKeys(channelId, expiredIds = []) {
+    if (this._destroyed) return 0;
+    const rawChId = String(channelId ?? "").trim();
+    const normChId = rawChId.toLowerCase();
+    const ids = (Array.isArray(expiredIds) ? expiredIds : [])
+      .map((id) => String(id ?? "").trim().toLowerCase())
+      .filter(Boolean);
+    if (!normChId || ids.length === 0) return 0;
+    const expiredSet = new Set(ids);
+    const isExpiredKey = (k) => {
+      const lower = String(k ?? "").toLowerCase();
+      if (expiredSet.has(lower)) return true;
+      const hashIdx = lower.lastIndexOf("#");
+      if (hashIdx > 0 && /^\d+$/.test(lower.slice(hashIdx + 1))) {
+        return expiredSet.has(lower.slice(0, hashIdx));
+      }
+      return false;
+    };
+
+    let evictedCount = 0;
+    for (const [key, ch] of this._channels.entries()) {
+      if (key !== rawChId && String(key ?? "").toLowerCase() !== normChId) continue;
+      const isActive = key === this._channelId;
+      for (const cacheKey of Array.from(ch.nodeCache.keys())) {
+        if (!isExpiredKey(cacheKey)) continue;
+        const entry = ch.nodeCache.get(cacheKey);
+        ch.nodeCache.delete(cacheKey);
+        evictedCount += 1;
+        if (isActive && entry?.node) {
+          if (this._observedNodes.has(entry.node)) {
+            if (this._resizeObserver && typeof this._resizeObserver.unobserve === "function") {
+              this._resizeObserver.unobserve(entry.node);
+            }
+            this._observedNodes.delete(entry.node);
+          }
+          if (
+            this._windowEl &&
+            typeof this._windowEl.removeChild === "function" &&
+            Array.isArray(this._windowEl.childNodes) &&
+            this._windowEl.childNodes.includes(entry.node)
+          ) {
+            this._windowEl.removeChild(entry.node);
+          }
+        }
+      }
+      for (const hKey of Array.from(ch.heights.keys())) {
+        if (isExpiredKey(hKey)) {
+          ch.heights.delete(hKey);
+        }
+      }
+      if (isActive) {
+        for (const [node, obsKey] of Array.from(this._observedNodes.entries())) {
+          if (!isExpiredKey(obsKey)) continue;
+          if (this._resizeObserver && typeof this._resizeObserver.unobserve === "function") {
+            this._resizeObserver.unobserve(node);
+          }
+          this._observedNodes.delete(node);
+          if (
+            this._windowEl &&
+            typeof this._windowEl.removeChild === "function" &&
+            Array.isArray(this._windowEl.childNodes) &&
+            this._windowEl.childNodes.includes(node)
+          ) {
+            this._windowEl.removeChild(node);
+          }
+        }
+      }
+    }
+    return evictedCount;
   }
 
   clearChannel(channelId) {

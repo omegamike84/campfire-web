@@ -10,7 +10,17 @@ const PUBLIC_DIR = path.join(ROOT, "public");
 const SRC_DIR = path.join(ROOT, "src");
 const DIST_DIR = path.join(ROOT, "dist");
 
-const PUBLIC_FILES = ["index.html", "manifest.webmanifest", "icon.svg", "assets/campfire_pq.wasm"];
+const PUBLIC_FILES = [
+  "index.html",
+  "manifest.webmanifest",
+  "icon.svg",
+  "assets/campfire_pq.wasm",
+  "cartridges/deck_52.cfcart",
+  "cartridges/liars_dice.cfcart",
+  "cartridges/tavern_chess.cfcart",
+  "cartridges/hearth_battlemap.cfcart",
+  "cartridges/pixel_coaster.cfcart",
+];
 const SRC_ASSETS = [
   "sw.js",
   "themes.js",
@@ -18,6 +28,8 @@ const SRC_ASSETS = [
   "pq_wasm_loader.js",
   "pq_worker.js",
   "e2ee_protocol.js",
+  "ratchet.js",
+  "treekem.js",
   "cache.js",
   "sanitize.js",
   "virtual_list.js",
@@ -28,6 +40,7 @@ const SRC_ASSETS = [
   "avatar_crop.js",
   "toys.js",
   "campsite.js",
+  "wasm_cartridge_host.js",
   "styles.css",
   "app.js",
 ];

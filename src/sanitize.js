@@ -68,7 +68,7 @@ export function escapePlainText(input) {
   return escapeHtml(input).replaceAll("[", "&#91;").replaceAll("]", "&#93;");
 }
 
-const TOKEN_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\[\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+)|(@[a-zA-Z0-9._-]{2,32}))/g;
+const TOKEN_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<![A-Za-z0-9_])__[^_\n]+__(?![A-Za-z0-9_])|\*[^*\n]+\*|\[([^\[\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+)|(@[a-zA-Z0-9._-]{2,32}))/g;
 
 /**
  * Parse a single line of basic Markdown into safe structured tokens.
@@ -90,6 +90,8 @@ export function parseMarkdownTokens(input) {
       tokens.push({ type: "code", value: full.slice(1, -1) });
     } else if (full.startsWith("**") && full.endsWith("**")) {
       tokens.push({ type: "bold", value: full.slice(2, -2) });
+    } else if (full.startsWith("__") && full.endsWith("__")) {
+      tokens.push({ type: "underline", value: full.slice(2, -2) });
     } else if (full.startsWith("*") && full.endsWith("*")) {
       tokens.push({ type: "italic", value: full.slice(1, -1) });
     } else if (match[2] && match[3]) {
@@ -135,6 +137,8 @@ export function renderMarkdownHtml(input) {
               return `<code>${escapeHtml(tok.value)}</code>`;
             case "bold":
               return `<strong>${escapeHtml(tok.value)}</strong>`;
+            case "underline":
+              return `<u>${escapeHtml(tok.value)}</u>`;
             case "italic":
               return `<em>${escapeHtml(tok.value)}</em>`;
             case "link":
@@ -218,6 +222,10 @@ export function renderMarkdownToFragment(input, doc = globalThis.document) {
         frag.appendChild(el);
       } else if (tok.type === "bold") {
         const el = doc.createElement("strong");
+        el.textContent = tok.value;
+        frag.appendChild(el);
+      } else if (tok.type === "underline") {
+        const el = doc.createElement("u");
         el.textContent = tok.value;
         frag.appendChild(el);
       } else if (tok.type === "italic") {

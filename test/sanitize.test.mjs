@@ -5,7 +5,9 @@ import {
   escapeHtml,
   escapePlainText,
   isSafeUrl,
+  parseMarkdownTokens,
   renderMarkdownHtml,
+  renderMarkdownToFragment,
   sanitizeUrl,
 } from "../src/sanitize.js";
 
@@ -63,4 +65,30 @@ test("renderMarkdownHtml safely escapes XSS payloads and blocks malicious links"
       '<a href="https://example.com/docs" target="_blank" rel="noopener noreferrer nofollow">Docs</a>',
     ),
   );
+});
+
+test("underline formatting parses safely, escapes XSS, and ignores code/snake_case", () => {
+  const tokens = parseMarkdownTokens("Check __underline__ and __two words__ and a__b__c and `__not__`");
+  assert.ok(tokens.some((t) => t.type === "underline" && t.value === "underline"));
+  assert.ok(tokens.some((t) => t.type === "underline" && t.value === "two words"));
+  assert.ok(tokens.some((t) => t.type === "code" && t.value === "__not__"));
+  assert.ok(!tokens.some((t) => t.type === "underline" && t.value === "b"));
+
+  const html = renderMarkdownHtml("__<script>alert(1)</script>__");
+  assert.equal(html, "<u>&lt;script&gt;alert(1)&lt;/script&gt;</u>");
+
+  const makeEl = (tag) => ({
+    tag,
+    textContent: "",
+    children: [],
+    setAttribute() {},
+    appendChild(c) { this.children.push(c); },
+  });
+  const fakeDoc = {
+    createDocumentFragment: () => makeEl("#frag"),
+    createElement: (tag) => makeEl(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+  };
+  const frag = renderMarkdownToFragment("hi __world__", fakeDoc);
+  assert.ok(frag.children.some((c) => c.tag === "u" && c.textContent === "world"));
 });

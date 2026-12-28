@@ -138,10 +138,12 @@ test("EncryptedCache stores zero plaintext and wipes completely on logout", asyn
   const secretText = "TOP_SECRET_PLAINTEXT_TOKEN_XYZ999";
   await cache.setJson("msg:ch-1:1", { body: secretText, query: "private search" });
 
-  // Raw persisted blob must contain strictly { iv, ciphertext } and zero plaintext strings.
+  // Raw persisted blob must contain strictly { iv, ciphertext, ts, size } and zero plaintext strings.
   const raw = adapter._dumpRaw();
   const stored = raw["msg:ch-1:1"];
-  assert.deepEqual(Object.keys(stored).sort(), ["ciphertext", "iv"]);
+  assert.deepEqual(Object.keys(stored).sort(), ["ciphertext", "iv", "size", "ts"]);
+  assert.equal(typeof stored.ts, "number");
+  assert.equal(typeof stored.size, "number");
   const serialized = JSON.stringify(raw);
   assert.equal(serialized.includes(secretText), false);
   assert.equal(serialized.includes("private search"), false);

@@ -36,10 +36,64 @@ export const PHASE98_WS_EVENTS = Object.freeze([
   "dm_p2p_signal",
 ]);
 
+export const PHASE10_WAVE3_WS_EVENTS = Object.freeze([
+  "trace_created",
+  "trace_deleted",
+  "ember_warmth_updated",
+]);
+
+export const PHASE11_WAVE2_WS_EVENTS = Object.freeze([
+  "booth_state_changed",
+  "posture_updated",
+]);
+
+export const PHASE12_WS_EVENTS = Object.freeze([
+  "bard_state_updated",
+  "cowatch_state_updated",
+  "activity_updated",
+]);
+
+export const PHASE13_WS_EVENTS = Object.freeze([
+  "table_session_updated",
+  "table_state_updated",
+  "table_private_slice",
+]);
+
+export const PHASE14_WS_EVENTS = Object.freeze([
+  "portal_updated",
+  "party_updated",
+  "party_whisper_envelope",
+  "visit_key_available",
+]);
+
+export const PHASE145_WS_EVENTS = Object.freeze([
+  "retention_updated",
+  "messages_expired",
+]);
+
+export const PHASE15_WS_EVENTS = Object.freeze([
+  "community_migration_announced",
+]);
+
+export const PHASE16_WS_EVENTS = Object.freeze([
+  "treekem_commit",
+]);
+
+export const PHASE165_WS_EVENTS = Object.freeze([
+  "dm_server_purged",
+]);
+
+const VALID_ROOM_POSTURES = new Set(["open", "listening", "heads_down"]);
+const VALID_ACTIVITY_VISIBILITIES = new Set(["friends_only", "all_communities"]);
+const ACTIVITY_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/g;
+const MAX_ACTIVITY_TITLE_LEN = 128;
+const MAX_ACTIVITY_APP_ID = 2147483647;
+
 export const KNOWN_WS_EVENTS = Object.freeze(
   new Set([
     "auth_ok",
     "pong",
+    "room_snapshot",
     "presence_update",
     "occupancy_update",
     "channel_updated",
@@ -51,10 +105,19 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     "cek_rotation_required",
     "cek_envelope_available",
     "dm_thread_created",
+    ...PHASE165_WS_EVENTS,
     ...PHASE6_WS_EVENTS,
     ...PHASE7_WS_EVENTS,
     ...PHASE8_WS_EVENTS,
     ...PHASE98_WS_EVENTS,
+    ...PHASE10_WAVE3_WS_EVENTS,
+    ...PHASE11_WAVE2_WS_EVENTS,
+    ...PHASE12_WS_EVENTS,
+    ...PHASE13_WS_EVENTS,
+    ...PHASE14_WS_EVENTS,
+    ...PHASE145_WS_EVENTS,
+    ...PHASE15_WS_EVENTS,
+    ...PHASE16_WS_EVENTS,
   ]),
 );
 
@@ -264,6 +327,88 @@ export class CampfireWsClient {
     if (this._ws && this._ws.readyState === 1 && this._authenticated) {
       this._ws.send(JSON.stringify({ type: "presence", status }));
     }
+  }
+
+  sendPosture(channelId, posture) {
+    if (!channelId) return false;
+    const normalizedPosture = String(posture ?? "").trim().toLowerCase();
+    if (!VALID_ROOM_POSTURES.has(normalizedPosture)) return false;
+    if (this._ws && this._ws.readyState === 1 && this._authenticated) {
+      this._ws.send(
+        JSON.stringify({
+          type: "set_posture",
+          channel_id: String(channelId),
+          posture: normalizedPosture,
+        }),
+      );
+      return true;
+    }
+    return false;
+  }
+
+  sendActivity(activity, visibility = "friends_only") {
+    const normalizedVisibility = String(visibility ?? "friends_only").trim().toLowerCase();
+    if (!VALID_ACTIVITY_VISIBILITIES.has(normalizedVisibility)) return false;
+    if (!this._ws || this._ws.readyState !== 1 || !this._authenticated) return false;
+    if (activity === null || activity === undefined) {
+      this._ws.send(
+        JSON.stringify({
+          type: "set_activity",
+          activity: null,
+          visibility: normalizedVisibility,
+        }),
+      );
+      return true;
+    }
+    if (typeof activity !== "object" || Array.isArray(activity)) return false;
+    if (typeof activity.title !== "string") return false;
+    const cleanTitle = activity.title
+      .replace(ACTIVITY_CONTROL_CHARS_RE, "")
+      .trim()
+      .slice(0, MAX_ACTIVITY_TITLE_LEN);
+    if (!cleanTitle) return false;
+    const rawAppId = activity.app_id;
+    if (
+      typeof rawAppId !== "number" ||
+      !Number.isInteger(rawAppId) ||
+      rawAppId < 1 ||
+      rawAppId > MAX_ACTIVITY_APP_ID
+    ) {
+      return false;
+    }
+    let startedAt = null;
+    if (activity.started_at !== null && activity.started_at !== undefined) {
+      if (typeof activity.started_at !== "string") return false;
+      const trimmedStarted = activity.started_at.replace(ACTIVITY_CONTROL_CHARS_RE, "").trim();
+      startedAt = trimmedStarted || null;
+    }
+    this._ws.send(
+      JSON.stringify({
+        type: "set_activity",
+        activity: {
+          title: cleanTitle,
+          app_id: rawAppId,
+          started_at: startedAt,
+        },
+        visibility: normalizedVisibility,
+      }),
+    );
+    return true;
+  }
+
+  clearActivity(visibility = "friends_only") {
+    return this.sendActivity(null, visibility);
+  }
+
+  subscribeChannel(channelId) {
+    if (!channelId) return false;
+    if (this._ws && this._ws.readyState === 1 && this._authenticated) {
+      this._ws.send(
+        JSON.stringify({ type: "subscribe_channel", channel_id: String(channelId) }),
+      );
+      return true;
+    }
+    return false;
   }
 
   reauth(newToken) {
