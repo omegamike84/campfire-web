@@ -134,8 +134,8 @@ export function toHex(bytes) {
   return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function formatFingerprint(hexDigest, groupSize = 4, groups = 12) {
-  const clean = String(hexDigest ?? "").toLowerCase().replace(/[^0-9a-f]/g, "");
+export function formatFingerprint(hexDigest, groupSize = 4, groups = 24) {
+  const clean = String(hexDigest ?? "").toUpperCase().replace(/[^0-9A-F]/g, "");
   const slice = clean.slice(0, groupSize * groups);
   const out = [];
   for (let i = 0; i < slice.length; i += groupSize) {

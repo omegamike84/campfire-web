@@ -14,6 +14,7 @@ import {
   validateFederatedCallHostUrl,
 } from "../src/app.js";
 import {
+  aesGcmEncrypt,
   fromBase64,
   pqSigKeypair,
   pqSigSign,
@@ -1394,10 +1395,26 @@ test("Wave 4: sanitizeFilename, P2P offer hardening, octet-stream Blob, device p
     await sendSigned({ txId: txFail, devId: bobDev1, kp: bobKp, signalType: "sdp_answer", obj: { sdp: { type: "answer", sdp: "bad" } } });
     assert.equal(app.state.p2pTransfers.find((t) => t.transferId === txFail).status, "error");
 
-    // Deferred URL.revokeObjectURL on downloadDmAttachment
+    // Deferred URL.revokeObjectURL on decrypted downloadDmAttachment
+    const deferKey = new Uint8Array(32).fill(0x5a);
+    const deferNonce = new Uint8Array(12).fill(0x07);
+    const deferRaw = utf8Encode("decrypted hello");
+    const deferAad = utf8Encode(`campfire-att-v1|${String(dmId).trim().toLowerCase()}|att-defer-1|file`);
+    const deferCt = await aesGcmEncrypt(deferKey, deferRaw, deferAad, deferNonce);
+    const origDlAtt = app.api.downloadAttachment;
+    app.api.downloadAttachment = async () => deferCt.ciphertext;
     const revBefore = revokedUrls.length;
     const schedBefore = scheduledTimers.length;
-    await app.downloadDmAttachment(dmId, { attachment_id: "att-defer-1" });
+    const gotDec = await app.downloadDmAttachment(dmId, {
+      attachment_id: "att-defer-1",
+      filename: "hello.txt",
+      file_key_b64: toBase64(deferKey),
+      nonce_b64: toBase64(deferNonce),
+      sha384: await sha384Hex(deferRaw),
+      pad_v: 0,
+    });
+    app.api.downloadAttachment = origDlAtt;
+    assert.deepEqual(gotDec, deferRaw);
     assert.equal(revokedUrls.length, revBefore, "URL.revokeObjectURL must NOT be called synchronously after a.click()");
     assert.equal(scheduledTimers.length, schedBefore + 1);
     scheduledTimers.at(-1).fn();

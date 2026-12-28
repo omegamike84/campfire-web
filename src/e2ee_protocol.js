@@ -26,6 +26,12 @@ import {
   utf8Encode,
   zeroBytes,
 } from "./crypto.js";
+import {
+  CEK_MERKLE_BATCH_SIG_DOMAIN,
+  CEK_MERKLE_LEAF_DOMAIN,
+  verifyMerkleProof,
+} from "./treekem.js";
+import { sha384 } from "./crypto.js";
 
 export const AUTH_SECRET_INFO = "campfire-auth-v1";
 export const VAULT_KEY_INFO = "campfire-vault-v1";
@@ -511,17 +517,62 @@ export async function unwrapCekEnvelope({
     throw new Error("Wrapped CEK blob is too short.");
   }
 
-  // Fail-closed: verify sender hybrid signature BEFORE KEM decapsulation or AES-GCM decrypt.
-  const sigInput = concatBytes(
-    utf8Encode(CEK_ENVELOPE_SIG_DOMAIN),
-    aad,
-    PIPE_BYTE,
-    kemCt,
-    wrappedCek,
-  );
-  const validSig = await pqSigVerify(sigInput, senderSig, senderIkSigPub);
-  if (!validSig) {
-    throw new Error("CEK envelope signature verification failed.");
+  // Fail-closed: verify sender hybrid signature (pairwise or Merkle-batch) BEFORE KEM decapsulation.
+  if (envelope.merkle_root !== null && envelope.merkle_root !== undefined) {
+    const rawProof = envelope.merkle_proof;
+    const rawLeafCount = envelope.merkle_leaf_count;
+    if (
+      typeof envelope.merkle_root !== "string" ||
+      !Array.isArray(rawProof) ||
+      !Number.isInteger(rawLeafCount) ||
+      rawLeafCount < 1
+    ) {
+      throw new Error("Malformed Merkle-batch CEK envelope metadata.");
+    }
+    const rootBytes = fromBase64(envelope.merkle_root);
+    if (rootBytes.byteLength !== 48) {
+      throw new Error("Invalid Merkle-batch root length.");
+    }
+    const leafBytes = new Uint8Array(4);
+    new DataView(leafBytes.buffer).setUint32(0, rawLeafCount, false);
+    const rootSigPayload = concatBytes(
+      utf8Encode(CEK_MERKLE_BATCH_SIG_DOMAIN),
+      utf8Encode(`${String(ch).trim().toLowerCase()}|${ep}|${String(sDev).trim().toLowerCase()}|`),
+      rootBytes,
+      PIPE_BYTE,
+      leafBytes,
+    );
+    const validRootSig = await pqSigVerify(rootSigPayload, senderSig, senderIkSigPub);
+    if (!validRootSig) {
+      throw new Error("Merkle-batch CEK root signature verification failed.");
+    }
+    const leafHash = await sha384(
+      concatBytes(
+        utf8Encode(CEK_MERKLE_LEAF_DOMAIN),
+        utf8Encode(`${String(ch).trim().toLowerCase()}|${ep}|${String(sDev).trim().toLowerCase()}|${String(rDev).trim().toLowerCase()}|`),
+        kemCt,
+        PIPE_BYTE,
+        wrappedCek,
+      ),
+    );
+    const proofOk = await verifyMerkleProof(leafHash, rawProof, rootBytes, {
+      leafCount: rawLeafCount,
+    });
+    if (!proofOk) {
+      throw new Error("Merkle-batch CEK inclusion proof verification failed.");
+    }
+  } else {
+    const sigInput = concatBytes(
+      utf8Encode(CEK_ENVELOPE_SIG_DOMAIN),
+      aad,
+      PIPE_BYTE,
+      kemCt,
+      wrappedCek,
+    );
+    const validSig = await pqSigVerify(sigInput, senderSig, senderIkSigPub);
+    if (!validSig) {
+      throw new Error("CEK envelope signature verification failed.");
+    }
   }
 
   const sharedSecret = await pqKemDecapsulate(kemCt, recipientDkKemPriv, recipientDkKemPub);
@@ -1684,6 +1735,21 @@ export async function decryptAndVerifyMessage({
       text: "",
       kind: "error",
       error: "missing_cek",
+    };
+  }
+  if (
+    (rawMessage.chain_index !== null && rawMessage.chain_index !== undefined) ||
+    (rawMessage.ratchet_header !== null && rawMessage.ratchet_header !== undefined)
+  ) {
+    return {
+      ok: false,
+      deleted: false,
+      edited,
+      verified: false,
+      payload: null,
+      text: "",
+      kind: "error",
+      error: "unsupported_ratchet_envelope",
     };
   }
 

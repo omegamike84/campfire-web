@@ -16,6 +16,7 @@ import { createMemoryStoreAdapter, EncryptedCache } from "../src/cache.js";
 import { HYBRID_SIG_LEN, HYBRID_SIG_PUB_LEN } from "../src/campsite.js";
 import {
   computeSafetyFingerprint,
+  formatFingerprint,
   generateAesKeyBytes,
   PQC_SUITE_VERSION,
   registerPqProvider,
@@ -300,7 +301,7 @@ test("Item 17: openVerifyModal computes real Safety Fingerprint from ik_sig_pub 
       throw new Error("not found");
     };
 
-    const expectedFp = await computeSafetyFingerprint(localPub, peerActivePub);
+    const expectedFp = formatFingerprint(await sha384Hex(peerActivePub), 4, 24);
     const fakeUsernameFp = await computeSafetyFingerprint(
       utf8Encode(`campfire-local:alice:${PQC_SUITE_VERSION}`),
       utf8Encode("campfire-peer:ch-dm-1"),
@@ -333,7 +334,7 @@ test("Item 17: openVerifyModal computes real Safety Fingerprint from ik_sig_pub 
         : [{ device_id: "dev-b0", ik_sig_pub: toBase64(peerRevokedPub), revoked_at: "2026-01-01T00:00:00Z" }];
     await app.openVerifyModal();
     assert.equal(app.state.verifyFingerprint, "");
-    assert.ok(app.state.verifyError.includes("ik_sig_pub"));
+    assert.ok(app.state.verifyError.includes("identity key"));
     assert.equal(app.state.notice?.kind, "warning");
 
     // Fail closed in demoMode (no placeholder username/channel_id fingerprint).
@@ -352,7 +353,7 @@ test("Item 17: openVerifyModal computes real Safety Fingerprint from ik_sig_pub 
           : [{ device_id: "dev-b1", ik_sig_pub: toBase64(badKey), revoked_at: null }];
       await app.openVerifyModal();
       assert.equal(app.state.verifyFingerprint, "", `Expected rejection for peer key length ${badLen}`);
-      assert.ok(app.state.verifyError.includes("ik_sig_pub"));
+      assert.ok(app.state.verifyError.includes("identity key"));
       assert.equal(app.state.notice?.kind, "warning");
     }
     app.api.listUserKeys = async (userId) =>
@@ -361,7 +362,7 @@ test("Item 17: openVerifyModal computes real Safety Fingerprint from ik_sig_pub 
         : [{ device_id: "dev-b1", ik_sig_pub: toBase64(peerActivePub), revoked_at: null }];
     await app.openVerifyModal();
     assert.equal(app.state.verifyFingerprint, "", "Expected rejection for truncated local ik_sig_pub");
-    assert.ok(app.state.verifyError.includes("ik_sig_pub"));
+    assert.ok(app.state.verifyError.includes("identity key"));
   } finally {
     dom.restore();
   }

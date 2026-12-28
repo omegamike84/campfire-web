@@ -28,6 +28,7 @@ import {
   aesGcmDecrypt,
   computeSafetyFingerprint,
   deriveCacheCryptoKey,
+  formatFingerprint,
   fromBase64,
   generateAesKeyBytes,
   getPqStatus,
@@ -62,6 +63,7 @@ import {
   resolveDisplayedBridgedAuthor,
   signDeviceSelfSig,
   TRACE_AUDIO_MAX_DURATION_MS,
+  unpadAttachmentPayload,
   unwrapCekEnvelope,
   unwrapVault,
   VAULT_AAD_PASSWORD,
@@ -506,6 +508,51 @@ export async function stripImageExifToBytes(
     throw new Error("Canvas image re-encoding is unavailable in this environment (cannot strip EXIF).");
   }
   const safeMime = TRACE_SAFE_IMAGE_MIMES.has(mime) ? mime : "image/webp";
+  // Pre-decode header pixel-bomb guard (<= 4096x4096 / 16M px) before createImageBitmap.
+  if (typeof fileOrBlob.arrayBuffer === "function") {
+    const hdrBuf = new Uint8Array(await fileOrBlob.slice(0, Math.min(fileOrBlob.size ?? 65536, 65536)).arrayBuffer());
+    const dv = new DataView(hdrBuf.buffer, hdrBuf.byteOffset, hdrBuf.byteLength);
+    let w = 0;
+    let h = 0;
+    if (hdrBuf.byteLength >= 24 && hdrBuf[0] === 0x89 && hdrBuf[1] === 0x50 && hdrBuf[2] === 0x4e && hdrBuf[3] === 0x47) {
+      w = dv.getUint32(16, false);
+      h = dv.getUint32(20, false);
+    } else if (hdrBuf.byteLength >= 10 && hdrBuf[0] === 0x47 && hdrBuf[1] === 0x49 && hdrBuf[2] === 0x46) {
+      w = dv.getUint16(6, true);
+      h = dv.getUint16(8, true);
+    } else if (hdrBuf.byteLength >= 30 && hdrBuf[0] === 0x52 && hdrBuf[1] === 0x49 && hdrBuf[2] === 0x46 && hdrBuf[3] === 0x46 && hdrBuf[8] === 0x57 && hdrBuf[9] === 0x45 && hdrBuf[10] === 0x42 && hdrBuf[11] === 0x50) {
+      const tag = String.fromCharCode(hdrBuf[12], hdrBuf[13], hdrBuf[14], hdrBuf[15]);
+      if (tag === "VP8X") {
+        w = 1 + (hdrBuf[24] | (hdrBuf[25] << 8) | (hdrBuf[26] << 16));
+        h = 1 + (hdrBuf[27] | (hdrBuf[28] << 8) | (hdrBuf[29] << 16));
+      } else if (tag === "VP8L" && hdrBuf[20] === 0x2f) {
+        w = 1 + (((hdrBuf[22] & 0x3f) << 8) | hdrBuf[21]);
+        h = 1 + (((hdrBuf[24] & 0x0f) << 10) | (hdrBuf[23] << 2) | ((hdrBuf[22] & 0xc0) >> 6));
+      } else if (tag === "VP8 " && hdrBuf[23] === 0x9d && hdrBuf[24] === 0x01 && hdrBuf[25] === 0x2a) {
+        w = dv.getUint16(26, true) & 0x3fff;
+        h = dv.getUint16(28, true) & 0x3fff;
+      }
+    } else if (hdrBuf.byteLength >= 4 && hdrBuf[0] === 0xff && hdrBuf[1] === 0xd8) {
+      let off = 2;
+      while (off + 9 < hdrBuf.byteLength) {
+        if (hdrBuf[off] !== 0xff) { off += 1; continue; }
+        const mk = hdrBuf[off + 1];
+        if (mk === 0xff) { off += 1; continue; }
+        if (mk === 0xd8 || mk === 0xd9 || (mk >= 0xd0 && mk <= 0xd7)) { off += 2; continue; }
+        const slen = dv.getUint16(off + 2, false);
+        if (slen < 2 || off + 2 + slen > hdrBuf.byteLength) break;
+        if ((mk >= 0xc0 && mk <= 0xc3) || (mk >= 0xc5 && mk <= 0xc7) || (mk >= 0xc9 && mk <= 0xcb) || (mk >= 0xcd && mk <= 0xcf)) {
+          h = dv.getUint16(off + 5, false);
+          w = dv.getUint16(off + 7, false);
+          break;
+        }
+        off += 2 + slen;
+      }
+    }
+    if (w > 4096 || h > 4096 || (w > 0 && h > 0 && w * h > 16_777_216)) {
+      throw new Error("Image dimensions exceed safety limits.");
+    }
+  }
   const bitmap = await createImageBitmap(fileOrBlob);
   try {
     const srcW = Math.max(1, Number(bitmap.width) || 1);
@@ -6456,6 +6503,9 @@ export class CampfireApp {
     }
     this.state.activeChannelId = channelId;
     this.state.sidebarOpen = false;
+    if (typeof this._syncDrawerClasses === "function") {
+      this._syncDrawerClasses();
+    }
     if (this.ws && typeof this.ws.subscribeChannel === "function") {
       try {
         this.ws.subscribeChannel(channelId);
@@ -6814,7 +6864,7 @@ export class CampfireApp {
     const senderEntry = baseMsg.sender_device_id
       ? this._e2ee.peerKeysByDeviceId.get(baseMsg.sender_device_id)
       : null;
-    if (!cek || (hasSig && !senderEntry?.ikSigPub)) {
+    if ((!cek || (hasSig && !senderEntry?.ikSigPub)) || (!hasSig && isDirect1to1Dm && !senderEntry?.ikSigPub)) {
       return {
         ...baseMsg,
         ok: false,
@@ -6917,6 +6967,14 @@ export class CampfireApp {
     }
     if (payloadObj.poll && typeof payloadObj.poll === "object") {
       msg.poll = payloadObj.poll;
+    }
+    if (Array.isArray(payloadObj.attachments) && payloadObj.attachments.length > 0) {
+      msg.attachments = payloadObj.attachments.map((att, idx) => {
+        const outer = Array.isArray(baseMsg.attachments) ? baseMsg.attachments[idx] : null;
+        return outer && typeof outer === "object"
+          ? { ...outer, ...att }
+          : { ...att };
+      });
     }
     return msg;
   }
@@ -9185,22 +9243,41 @@ export class CampfireApp {
         this.api.listUserKeys(selfId),
         this.api.listUserKeys(targetPeerId),
       ]);
-      const localPubBytes = extractActiveIkSigPubBytes(localKeys);
-      const peerPubBytes = extractActiveIkSigPubBytes(peerKeys);
-      if (!localPubBytes || !peerPubBytes) {
+      const isValidActiveKey = (k) => {
+        if (!k || k.revoked_at || typeof k.ik_sig_pub !== "string" || !k.ik_sig_pub.trim()) return false;
+        try {
+          return fromBase64(k.ik_sig_pub.trim()).byteLength === HYBRID_SIG_PUB_LEN;
+        } catch {
+          return false;
+        }
+      };
+      const localActive = Array.isArray(localKeys) ? localKeys.filter(isValidActiveKey) : [];
+      const peerActive = Array.isArray(peerKeys) ? peerKeys.filter(isValidActiveKey) : [];
+      if (localActive.length === 0 || peerActive.length === 0) {
         failClosed(
-          "Safety fingerprint unavailable: active ik_sig_pub key missing for you or your peer.",
+          "Safety code unavailable: active identity key missing for you or your peer.",
         );
         return;
       }
-      const fp = await computeSafetyFingerprint(localPubBytes, peerPubBytes);
-      this.state.verifyFingerprint = fp;
+      const computeDeviceCode = async (k) => {
+        const rawFp = typeof k.fingerprint_sha384 === "string" && k.fingerprint_sha384.trim().length >= 96
+          ? k.fingerprint_sha384.trim()
+          : await sha384Hex(fromBase64(k.ik_sig_pub.trim()));
+        return {
+          deviceId: String(k.device_id ?? ""),
+          code: formatFingerprint(rawFp, 4, 24),
+        };
+      };
+      const localDevices = await Promise.all(localActive.map(computeDeviceCode));
+      const peerDevices = await Promise.all(peerActive.map(computeDeviceCode));
+      this.state.verifyFingerprint = peerDevices[0].code;
+      this.state.verifyDevices = { peer: peerDevices, local: localDevices };
       this.state.verifyError = "";
       this.state.modal = "verify";
       this.render(RENDER_REGIONS.MODAL);
     } catch (err) {
       failClosed(
-        `Safety fingerprint unavailable: failed to load peer identity keys (${err?.message || "network error"}).`,
+        `Safety code unavailable: failed to load peer identity keys (${err?.message || "network error"}).`,
       );
     }
   }
@@ -10476,25 +10553,59 @@ export class CampfireApp {
   async downloadDmAttachment(channelId, attachment) {
     if (!attachment?.attachment_id) return null;
     try {
-      const buf = await this.api.downloadAttachment(attachment.attachment_id);
+      const encBuf = await this.api.downloadAttachment(attachment.attachment_id);
+      const encBytes = encBuf instanceof Uint8Array ? encBuf : new Uint8Array(encBuf);
+      const keyB64 = attachment.file_key_b64 || attachment.file_key;
+      const nonceB64 = attachment.nonce_b64 || attachment.nonce;
+      if (!keyB64 || !nonceB64) {
+        this.setNotice(
+          "warning",
+          "Cannot decrypt this attachment here because its key metadata is missing. Open it in Desktop or Pager.",
+        );
+        return null;
+      }
+      const fileKey = fromBase64(String(keyB64));
+      const nonce = fromBase64(String(nonceB64));
+      const aad = utf8Encode(
+        `campfire-att-v1|${String(channelId).trim().toLowerCase()}|${String(attachment.attachment_id).trim().toLowerCase()}|file`,
+      );
+      let raw = await aesGcmDecrypt(fileKey, nonce, encBytes, aad);
+      zeroBytes(fileKey);
+      const padV = Number(attachment.pad_v ?? 0);
+      if (padV === 1) {
+        raw = unpadAttachmentPayload(raw);
+      } else if (padV !== 0) {
+        throw new Error("Unsupported attachment padding version.");
+      }
+      const expectedSha = String(attachment.sha384_hex ?? attachment.sha384 ?? "").trim().toLowerCase();
+      if (expectedSha) {
+        const gotSha = await sha384Hex(raw);
+        if (gotSha.toLowerCase() !== expectedSha) {
+          throw new Error("Attachment integrity verification failed.");
+        }
+      }
+      const safeName = String(attachment.filename || "attachment")
+        .replace(/[\\/\x00-\x1f\x7f<>:"|?*]+/g, "_")
+        .replace(/^\.+/, "")
+        .slice(0, 128) || "attachment";
       if (
         typeof Blob !== "undefined" &&
         typeof URL !== "undefined" &&
         typeof URL.createObjectURL === "function" &&
         typeof document !== "undefined"
       ) {
-        const blob = new Blob([buf], { type: "application/octet-stream" });
+        const blob = new Blob([raw], { type: "application/octet-stream" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `${attachment.attachment_id}.enc`;
+        a.download = safeName;
         a.click();
         const revokeTimer = setTimeout(() => this._revokeTransferUrl(url), 1000);
         if (typeof revokeTimer?.unref === "function") revokeTimer.unref();
       }
-      return buf;
+      return raw;
     } catch (err) {
-      this.setNotice("danger", formatFederationError(err, "Failed to download attachment."));
+      this.setNotice("danger", formatFederationError(err, "Failed to decrypt and download attachment."));
       return null;
     }
   }
@@ -10709,7 +10820,7 @@ export class CampfireApp {
           el("img", { src: "/icon.svg", alt: "Campfire logo" }),
           el("div", {}, [
             el("h1", {}, ["Campfire Lite"]),
-            el("div", { className: "muted" }, ["Zero-3D Web/PWA Client · Protocol v0.10"]),
+            el("div", { className: "muted" }, ["Fast, private browser chat"]),
           ]),
         ]),
         el("div", { className: pq.available ? "pq-notice ok" : "pq-notice" }, [
@@ -10974,6 +11085,7 @@ export class CampfireApp {
               {
                 className: "ghost",
                 title: "Profile & Avatar",
+                "aria-label": "Profile & Avatar",
                 onClick: () => {
                   this.state.modal = "profile";
                   this.render(RENDER_REGIONS.MODAL);
@@ -11237,7 +11349,7 @@ export class CampfireApp {
           ],
         );
       }),
-      el("div", { className: "muted" }, [`${total} vote${total === 1 ? "" : "s"} · opaque UUID tally`]),
+      el("div", { className: "muted" }, [`${total} vote${total === 1 ? "" : "s"}`]),
     ]);
   }
 
@@ -12509,26 +12621,55 @@ export class CampfireApp {
     let title = "";
     let cardClass = "modal-card";
     if (this.state.modal === "verify") {
-      title = "Safety Fingerprint";
+      title = "Verify Safety Code";
       if (this.state.verifyError || !this.state.verifyFingerprint) {
         body = [
           el("div", { className: "notice warning", role: "alert" }, [
             this.state.verifyError ||
-              "Safety fingerprint unavailable: peer post-quantum identity keys could not be loaded.",
+              "Safety code unavailable: peer identity keys could not be loaded.",
           ]),
           el("div", { className: "muted" }, [
-            "Verification fails closed until both identity keys (ik_sig_pub) are fetched from the server.",
+            "Verification pauses until both devices' identity keys can be loaded from the server.",
           ]),
           el("div", { className: "row-inline" }, [
             el("button", { className: "primary", onClick: close }, ["Close"]),
           ]),
         ];
       } else {
+        const devSets = this.state.verifyDevices;
+        const copyCode = (txt) => {
+          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(txt).then(() =>
+              this.setNotice("info", "Safety code copied."),
+            ).catch(() => {});
+          }
+        };
         body = [
           el("div", { className: "muted" }, [
-            "Compare this SHA-384 safety number out-of-band with your peer to confirm post-quantum key authenticity.",
+            "Compare these 96-character safety codes out-of-band with your peer to confirm no one is intercepting your chat.",
           ]),
-          el("div", { className: "fingerprint-box" }, [this.state.verifyFingerprint]),
+          ...(devSets?.peer?.length
+            ? devSets.peer.map((d) =>
+                el("div", { className: "field" }, [
+                  el("div", { className: "row-inline" }, [
+                    el("span", { className: "muted" }, [`Peer device ${d.deviceId.slice(0, 12)}…`]),
+                    el("button", { type: "button", className: "ghost", onClick: () => copyCode(d.code) }, ["Copy"]),
+                  ]),
+                  el("div", { className: "fingerprint-box" }, [d.code]),
+                ]),
+              )
+            : [el("div", { className: "fingerprint-box" }, [this.state.verifyFingerprint])]),
+          ...(devSets?.local?.length
+            ? devSets.local.map((d) =>
+                el("div", { className: "field" }, [
+                  el("div", { className: "row-inline" }, [
+                    el("span", { className: "muted" }, [`Your device ${d.deviceId.slice(0, 12)}…`]),
+                    el("button", { type: "button", className: "ghost", onClick: () => copyCode(d.code) }, ["Copy"]),
+                  ]),
+                  el("div", { className: "fingerprint-box" }, [d.code]),
+                ]),
+              )
+            : []),
           el("div", { className: "row-inline" }, [
             el("button", { className: "primary", onClick: close }, ["Done"]),
           ]),
@@ -13013,7 +13154,7 @@ export class CampfireApp {
       });
       body = [
         el("div", { className: "pq-notice ok" }, [
-          "Optional status notes are encrypted and ML-DSA-65 signed under the channel CEK — zero plaintext is sent to the server.",
+          "Optional status notes are end-to-end encrypted — the server never sees your note.",
         ]),
         el("div", { className: "field" }, [el("label", {}, ["Channel"]), channelSelect]),
         el("div", { className: "field" }, [el("label", {}, ["Duration"]), ttlSelect]),
@@ -13577,7 +13718,7 @@ export class CampfireApp {
       el("div", { className: cardClass, role: "dialog", "aria-modal": "true" }, [
         el("div", { className: "modal-header" }, [
           el("h2", {}, [title]),
-          el("button", { className: "ghost", onClick: close }, ["✕"]),
+          el("button", { className: "ghost", "aria-label": "Close dialog", onClick: close }, ["✕"]),
         ]),
         ...body,
       ]),
@@ -13604,6 +13745,7 @@ export class CampfireApp {
           "button",
           {
             className: "ghost mobile-only",
+            "aria-label": "Toggle navigation menu",
             onClick: () => {
               this.state.sidebarOpen = !this.state.sidebarOpen;
               this._syncDrawerClasses();
@@ -13668,7 +13810,6 @@ export class CampfireApp {
               );
             })()
           : null,
-        ch ? el("span", { className: "badge" }, [`epoch ${ch.epoch}`]) : null,
         dm?.is_group
           ? el("span", { className: "badge" }, [`${dm.memberCount || dm.participants?.length || 0} members`])
           : null,
@@ -13915,6 +14056,7 @@ export class CampfireApp {
           "button",
           {
             className: "ghost mobile-only",
+            "aria-label": "Close navigation menu",
             onClick: () => {
               this.state.sidebarOpen = false;
               this._syncDrawerClasses();
@@ -13940,6 +14082,7 @@ export class CampfireApp {
     const composerInput = el("input", {
       type: "text",
       className: "composer-input",
+      "aria-label": "Message composer",
       placeholder: "Message (supports /commands, **bold**, `code`, links)…",
       value: this.state.composerText,
       onInput: (e) => {
@@ -13982,6 +14125,7 @@ export class CampfireApp {
     const friendAddInput = el("input", {
       type: "text",
       className: "friend-add-input",
+      "aria-label": "Add friend by handle",
       placeholder: "username@domain",
       value: this.state.friendHandleInput,
       onInput: (e) => {
@@ -14011,6 +14155,7 @@ export class CampfireApp {
           "button",
           {
             className: "ghost mobile-only",
+            "aria-label": "Close friends panel",
             onClick: () => {
               this.state.railOpen = false;
               this._syncDrawerClasses();
