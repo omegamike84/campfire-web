@@ -10,6 +10,7 @@
 
 import { ApiError, CampfireApiClient, constantTimeEqual, enforceSecurePeerUrl } from "./api.js";
 import { cropAvatarToCircularData } from "./avatar_crop.js";
+import { qrToSvgPath } from "./qr_svg.js";
 import { DM_RATCHETS_CACHE_KEY, EncryptedCache, TOFU_PINS_CACHE_KEY } from "./cache.js";
 import {
   buildMutualEdges,
@@ -2250,6 +2251,15 @@ export class CampfireApp {
       unifiedPushDraftUrl: "",
       vapidPublicKey: "",
       pushBusy: false,
+      mfaStatus: null,
+      mfaEnrollData: null,
+      mfaEnrollCode: "",
+      mfaBackupCodes: null,
+      mfaDisableOpen: false,
+      mfaDisablePassword: "",
+      mfaDisableCode: "",
+      mfaBusy: false,
+      mfaError: "",
       tracesByChannel: {},
       emberByChannel: {},
       tracesModalChannelId: "",
@@ -3024,6 +3034,11 @@ export class CampfireApp {
       this.state.tabletopNotice = "";
       this._tabletopCanvas = null;
     }
+    if (this.state.modal === "profile") {
+      this.state.mfaDisablePassword = "";
+      this.state.mfaDisableCode = "";
+      this.state.mfaEnrollCode = "";
+    }
     this.state.modal = null;
     this.state.aiMemoryModalAgent = null;
     this.state.themeImportError = "";
@@ -3273,6 +3288,316 @@ export class CampfireApp {
       RENDER_REGIONS.HEADER | (this.state.modal === "traces" ? RENDER_REGIONS.MODAL : 0),
     );
     return true;
+  }
+
+  async refreshMfaStatus() {
+    if (this.state.demoMode || !this.api.getAccessToken()) return;
+    this.state.mfaError = "";
+    try {
+      const st = await this.api.getMfaStatus();
+      this.state.mfaStatus = st ?? null;
+    } catch (err) {
+      this.state.mfaError = err?.message || "Could not load two-step sign-in status.";
+    } finally {
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async startMfaEnrollment() {
+    if (this.state.demoMode) {
+      this.state.mfaError = "Two-step sign-in requires a live Campfire server connection.";
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return;
+    }
+    this.state.mfaBusy = true;
+    this.state.mfaError = "";
+    this.state.mfaBackupCodes = null;
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    try {
+      const res = await this.api.enrollMfa();
+      this.state.mfaEnrollData = res ?? null;
+      this.state.mfaEnrollCode = "";
+    } catch (err) {
+      this.state.mfaError = err?.message || "Could not start two-step sign-in setup.";
+    } finally {
+      this.state.mfaBusy = false;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async confirmMfaEnrollment() {
+    const enroll = this.state.mfaEnrollData;
+    const code = String(this.state.mfaEnrollCode || "").trim();
+    if (!enroll || !/^\d{6}$/.test(code)) {
+      this.state.mfaError = "Enter the 6-digit code from your authenticator app.";
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return;
+    }
+    this.state.mfaBusy = true;
+    this.state.mfaError = "";
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    try {
+      const res = await this.api.confirmMfa(enroll.pending_enrollment_token, code);
+      this.state.mfaBackupCodes = Array.isArray(res?.backup_codes) ? res.backup_codes : null;
+      this.state.mfaEnrollData = null;
+      this.state.mfaEnrollCode = "";
+      this.state.mfaStatus = await this.api.getMfaStatus().catch(() => ({
+        ...(this.state.mfaStatus ?? {}),
+        mfa_enabled: true,
+      }));
+      this.setNotice("success", "Two-step sign-in enabled. Save your backup codes now.");
+    } catch (err) {
+      this.state.mfaError = err?.message || "Could not verify your authenticator code.";
+    } finally {
+      this.state.mfaBusy = false;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async disableMfaAccount() {
+    const password = String(this.state.mfaDisablePassword || "");
+    const code = String(this.state.mfaDisableCode || "").trim();
+    const username = String(this.state.user?.username || "").trim();
+    if (!password || !code || !username) {
+      this.state.mfaError = "Enter your account password and a current 6-digit or backup code.";
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return;
+    }
+    this.state.mfaBusy = true;
+    this.state.mfaError = "";
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    let derived = null;
+    try {
+      const challenge = await this.api.loginChallenge(username);
+      const saltBytes = fromBase64(challenge.auth_salt);
+      derived = await derivePasswordKeys(password, saltBytes, challenge.kdf_params_json);
+      if (derived.master) zeroBytes(derived.master);
+      if (derived.vaultKey) zeroBytes(derived.vaultKey);
+      const isTotp = /^\d{6}$/.test(code);
+      await this.api.disableMfa({
+        auth_secret_b64: toBase64(derived.authSecret),
+        totp_code: isTotp ? code : undefined,
+        backup_code: isTotp ? undefined : code,
+      });
+      this.state.mfaDisablePassword = "";
+      this.state.mfaDisableCode = "";
+      this.state.mfaDisableOpen = false;
+      this.state.mfaBackupCodes = null;
+      this.state.mfaStatus = await this.api.getMfaStatus().catch(() => ({
+        ...(this.state.mfaStatus ?? {}),
+        mfa_enabled: false,
+        backup_codes_remaining: 0,
+      }));
+      this.setNotice("success", "Two-step sign-in disabled.");
+    } catch (err) {
+      this.state.mfaError = err?.message || "Could not disable two-step sign-in.";
+    } finally {
+      if (derived?.authSecret) zeroBytes(derived.authSecret);
+      this.state.mfaDisablePassword = "";
+      this.state.mfaBusy = false;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  _buildQrCodeNode(otpauthUri) {
+    let qr;
+    try {
+      qr = qrToSvgPath(String(otpauthUri || ""), 4);
+    } catch (err) {
+      return el("div", { className: "muted" }, [
+        `QR code unavailable (${err?.message || "URI too long"}). Use the manual setup secret below instead.`,
+      ]);
+    }
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "qr-code-svg");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "Authenticator QR code");
+    svg.setAttribute("viewBox", `0 0 ${qr.viewBoxSize} ${qr.viewBoxSize}`);
+    const pathEl = document.createElementNS(SVG_NS, "path");
+    pathEl.setAttribute("d", qr.pathData);
+    svg.appendChild(pathEl);
+    return el("div", { className: "qr-code-frame" }, [svg]);
+  }
+
+  _renderMfaSection() {
+    const mfa = this.state.mfaStatus;
+    const enroll = this.state.mfaEnrollData;
+    const backupCodes = this.state.mfaBackupCodes;
+    const statusLabel = mfa?.mfa_enabled
+      ? `Enabled (${Number(mfa.backup_codes_remaining) || 0} backup left)`
+      : mfa?.mfa_enrollment_required
+        ? "Required by server"
+        : "Off";
+    const children = [
+      el("div", { className: "row-inline" }, [
+        el("div", { className: "section-label" }, ["Two-Step Sign-In (TOTP)"]),
+        el("span", { className: "muted" }, [statusLabel]),
+      ]),
+    ];
+    if (this.state.mfaError) {
+      children.push(el("div", { className: "muted push-error", role: "alert" }, [this.state.mfaError]));
+    }
+    if (!mfa?.mfa_enabled && !enroll) {
+      children.push(
+        el("div", { className: "row-inline" }, [
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary",
+              disabled: this.state.mfaBusy,
+              onClick: () => {
+                void this.startMfaEnrollment();
+              },
+            },
+            ["Set Up Two-Step Sign-In"],
+          ),
+        ]),
+      );
+    }
+    if (enroll) {
+      const codeInput = el("input", {
+        type: "text",
+        maxlength: "6",
+        placeholder: "123456",
+        "aria-label": "6-digit authenticator code",
+        value: String(this.state.mfaEnrollCode || ""),
+        onInput: (e) => {
+          this.state.mfaEnrollCode = e.target.value;
+        },
+      });
+      children.push(
+        el("div", { className: "mfa-stack" }, [
+          el("div", { className: "muted" }, [
+            "Scan this QR code or add the setup secret to your authenticator app, then enter the 6-digit code it displays.",
+          ]),
+          this._buildQrCodeNode(enroll.otpauth_uri),
+          el("div", { className: "field" }, [
+            el("label", {}, ["Manual Setup Secret"]),
+            el("code", { className: "mfa-secret-code" }, [String(enroll.secret_b32 || "")]),
+          ]),
+          el("div", { className: "row-inline" }, [
+            codeInput,
+            el(
+              "button",
+              {
+                type: "button",
+                className: "primary",
+                disabled: this.state.mfaBusy,
+                onClick: () => {
+                  void this.confirmMfaEnrollment();
+                },
+              },
+              ["Verify & Enable"],
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                onClick: () => {
+                  this.state.mfaEnrollData = null;
+                  this.state.mfaEnrollCode = "";
+                  this.state.mfaError = "";
+                  if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+                },
+              },
+              ["Cancel"],
+            ),
+          ]),
+        ]),
+      );
+    }
+    if (Array.isArray(backupCodes) && backupCodes.length > 0) {
+      children.push(
+        el("div", { className: "mfa-stack" }, [
+          el("div", { className: "muted" }, ["Single-Use Backup Codes (save these now):"]),
+          el(
+            "div",
+            { className: "backup-codes-grid" },
+            backupCodes.map((code) => el("code", { className: "backup-code-item" }, [String(code)])),
+          ),
+        ]),
+      );
+    }
+    if (mfa?.mfa_enabled) {
+      children.push(
+        el("div", { className: "row-inline" }, [
+          el(
+            "button",
+            {
+              type: "button",
+              className: "danger",
+              disabled: this.state.mfaBusy || Boolean(mfa.mfa_enrollment_required),
+              onClick: () => {
+                this.state.mfaDisableOpen = !this.state.mfaDisableOpen;
+                this.state.mfaDisablePassword = "";
+                this.state.mfaDisableCode = "";
+                this.state.mfaError = "";
+                if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+              },
+            },
+            ["Disable Two-Step Sign-In"],
+          ),
+        ]),
+      );
+      if (this.state.mfaDisableOpen) {
+        const passInput = el("input", {
+          type: "password",
+          placeholder: "Account password",
+          "aria-label": "Account password",
+          value: String(this.state.mfaDisablePassword || ""),
+          onInput: (e) => {
+            this.state.mfaDisablePassword = e.target.value;
+          },
+        });
+        const codeInput = el("input", {
+          type: "text",
+          placeholder: "6-digit or backup code",
+          "aria-label": "Current authenticator or backup code",
+          value: String(this.state.mfaDisableCode || ""),
+          onInput: (e) => {
+            this.state.mfaDisableCode = e.target.value;
+          },
+        });
+        children.push(
+          el("div", { className: "mfa-stack" }, [
+            passInput,
+            codeInput,
+            el("div", { className: "row-inline" }, [
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "danger",
+                  disabled: this.state.mfaBusy,
+                  onClick: () => {
+                    void this.disableMfaAccount();
+                  },
+                },
+                ["Confirm Disable"],
+              ),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "ghost",
+                  onClick: () => {
+                    this.state.mfaDisableOpen = false;
+                    this.state.mfaDisablePassword = "";
+                    this.state.mfaDisableCode = "";
+                    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+                  },
+                },
+                ["Cancel"],
+              ),
+            ]),
+          ]),
+        );
+      }
+    }
+    return el("div", { className: "settings-section mfa-section" }, children);
   }
 
   async refreshNotificationSettings() {
@@ -12398,6 +12723,7 @@ export class CampfireApp {
                   this.state.modal = "profile";
                   this.render(RENDER_REGIONS.MODAL);
                   void this.refreshNotificationSettings();
+                  void this.refreshMfaStatus();
                   void this.loadMyContactCards();
                   void this.loadCommunityRoot();
                 },
@@ -14470,6 +14796,7 @@ export class CampfireApp {
               )
             : el("div", { className: "muted" }, ["No active PQ contact cards."]),
         ]),
+        this._renderMfaSection(),
         el("div", { className: "settings-section community-root-section" }, [
           el("div", { className: "section-label" }, ["Community Root Quorum"]),
           el("div", { className: "muted community-root-desc" }, [

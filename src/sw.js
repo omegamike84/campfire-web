@@ -30,6 +30,7 @@ export const APP_SHELL_ASSETS = [
   "/src/livekit_adapter.js",
   "/src/p2p_file_transfer.js",
   "/src/avatar_crop.js",
+  "/src/qr_svg.js",
   "/src/toys.js",
   "/src/campsite.js",
   "/src/wasm_cartridge_host.js",

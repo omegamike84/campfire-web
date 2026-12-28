@@ -539,6 +539,42 @@ export class CampfireApiClient {
     return this.request("/api/v1/auth/me");
   }
 
+  // --- TOTP MFA ---
+  getMfaStatus() {
+    return this.request("/api/v1/auth/mfa/status");
+  }
+
+  enrollMfa() {
+    return this.request("/api/v1/auth/mfa/enroll", { method: "POST" });
+  }
+
+  confirmMfa(pendingEnrollmentToken, totpCode) {
+    return this.request("/api/v1/auth/mfa/confirm", {
+      method: "POST",
+      body: {
+        pending_enrollment_token: String(pendingEnrollmentToken ?? ""),
+        totp_code: String(totpCode ?? "").trim(),
+      },
+    });
+  }
+
+  regenerateMfaBackupCodes(totpCode) {
+    return this.request("/api/v1/auth/mfa/backup-codes/regenerate", {
+      method: "POST",
+      body: { totp_code: String(totpCode ?? "").trim() },
+    });
+  }
+
+  disableMfa({ auth_secret_b64, totp_code = undefined, backup_code = undefined } = {}) {
+    const body = { auth_secret_b64 };
+    if (totp_code) body.totp_code = String(totp_code).trim();
+    if (backup_code) body.backup_code = String(backup_code).trim();
+    return this.request("/api/v1/auth/mfa/disable", {
+      method: "POST",
+      body,
+    });
+  }
+
   // --- Keys / Devices ---
   registerDevice(payload) {
     return this.request("/api/v1/keys/devices", { method: "POST", body: payload });
