@@ -1205,21 +1205,52 @@ export const VALID_CHANNEL_FED_ACCESS = Object.freeze([
 ]);
 
 const UNSAFE_MAP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const CONTACT_CARD_URI_RE = /^campfire:\/\/contact\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=-]{4,512}$/;
+const CONTACT_CARD_MAX_URI_LEN = 512;
+const CONTACT_CARD_URI_RE = /^campfire:\/\/contact\/([^/?#\s]+)\?([^#\s]+)$/;
+const CONTACT_CARD_LOCAL_RE = /^[a-z0-9._-]{1,64}$/;
+const CONTACT_CARD_DOMAIN_RE =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const CONTACT_CARD_FP_RE = /^[0-9a-f]{96}$/;
+const CONTACT_CARD_INTRO_RE = /^[A-Za-z0-9_-]{8,256}$/;
 const CONTACT_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\s]/;
 
 export function sanitizeContactCardUri(raw) {
   if (typeof raw !== "string") return "";
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 540) return "";
-  if (CONTACT_CONTROL_CHARS_RE.test(trimmed)) return "";
+  if (raw.length === 0 || raw.length > CONTACT_CARD_MAX_URI_LEN) return "";
+  if (raw !== raw.trim()) return "";
+  if (CONTACT_CONTROL_CHARS_RE.test(raw)) return "";
+  if (raw.includes("..")) return "";
   // Guard against script/html injection or alternate schemes.
-  if (!trimmed.startsWith("campfire://contact/")) return "";
-  if (!CONTACT_CARD_URI_RE.test(trimmed)) return "";
-  if (trimmed.includes("<") || trimmed.includes(">") || trimmed.includes('"') || trimmed.includes("'")) {
+  if (raw.includes("<") || raw.includes(">") || raw.includes('"') || raw.includes("'")) {
     return "";
   }
-  return trimmed;
+  const match = CONTACT_CARD_URI_RE.exec(raw);
+  if (!match) return "";
+  const [, rawHandle, rawQuery] = match;
+  if (/[ /?#&=%|]/.test(rawHandle)) return "";
+  const handleParts = rawHandle.toLowerCase().split("@");
+  if (handleParts.length !== 2) return "";
+  const [local, domain] = handleParts;
+  if (!CONTACT_CARD_LOCAL_RE.test(local)) return "";
+  if (!CONTACT_CARD_DOMAIN_RE.test(domain)) return "";
+
+  const params = new Map();
+  for (const segment of rawQuery.split("&")) {
+    const eqIdx = segment.indexOf("=");
+    if (!segment || eqIdx <= 0) return "";
+    const key = segment.slice(0, eqIdx);
+    const val = segment.slice(eqIdx + 1);
+    if (val.includes("=")) return "";
+    if (key !== "fp" && key !== "intro") return "";
+    if (params.has(key)) return "";
+    params.set(key, val);
+  }
+  if (params.size !== 2 || !params.has("fp") || !params.has("intro")) return "";
+  const fp = params.get("fp");
+  const intro = params.get("intro");
+  if (!CONTACT_CARD_FP_RE.test(fp)) return "";
+  if (!CONTACT_CARD_INTRO_RE.test(intro)) return "";
+  return `campfire://contact/${local}@${domain}?fp=${fp}&intro=${intro}`;
 }
 
 export function normalizePortalSummary(raw) {
@@ -1766,6 +1797,7 @@ export class CampfireApp {
       tabletopLastExportUrl: "",
       tabletopLastEmittedState: null,
       portalsByChannel: Object.create(null),
+      selectedPortalByChannel: Object.create(null),
       partiesByChannel: Object.create(null),
       partyWhisperStatusByChannel: Object.create(null),
       visitKeysByChannel: Object.create(null),
@@ -1774,6 +1806,9 @@ export class CampfireApp {
       contactCardDraftLabel: "",
       contactCardDraftMaxUses: "10",
       contactCardLastUri: "",
+      contactCardLastId: "",
+      contactCardCopied: false,
+      contactCardConfirmRevokeId: "",
       contactCardError: "",
       contactCardBusy: false,
     };
@@ -1783,6 +1818,7 @@ export class CampfireApp {
     this._pendingWsPosture = null;
     this._campsiteCanvas = null;
     this._lastCampsiteNodes = [];
+    this._contactCardCopiedTimer = null;
 
     while (this.root.firstChild) this.root.removeChild(this.root.firstChild);
     const bannersHost = el("div", { className: "shell-banners-host" });
@@ -3819,6 +3855,32 @@ export class CampfireApp {
     }
   }
 
+  _getSelectedPortalId(channelId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return "";
+    const container = this.state.selectedPortalByChannel;
+    if (!container || typeof container !== "object" || !Object.hasOwn(container, chId)) {
+      return "";
+    }
+    const pid = String(container[chId] ?? "").trim();
+    return pid && !UNSAFE_MAP_KEYS.has(pid) ? pid : "";
+  }
+
+  _setSelectedPortalId(channelId, portalId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return "";
+    const pid = String(portalId ?? "").trim();
+    const next = toNullProtoMap(this.state.selectedPortalByChannel);
+    if (!pid || UNSAFE_MAP_KEYS.has(pid)) {
+      if (Object.hasOwn(next, chId)) delete next[chId];
+      this.state.selectedPortalByChannel = next;
+      return "";
+    }
+    next[chId] = pid;
+    this.state.selectedPortalByChannel = next;
+    return pid;
+  }
+
   _getChannelParty(channelId) {
     const chId = String(channelId ?? "").trim().toLowerCase();
     if (!chId) return null;
@@ -3892,6 +3954,59 @@ export class CampfireApp {
     } catch (err) {
       this.setNotice("danger", err?.message || "Failed to gather party.");
       return null;
+    }
+  }
+
+  async joinChannelParty(channelId = this.state.activeChannelId, partyId = null) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const party = this._getChannelParty(chId);
+    const targetPartyId = String(partyId ?? party?.party_id ?? "").trim();
+    if (!chId || !targetPartyId) return null;
+    const myUid = String(this.state.user?.id ?? "me").trim().toLowerCase();
+    if (this.state.demoMode || typeof this.api.joinParty !== "function") {
+      if (!party) return null;
+      const memberIds = party.member_ids.includes(myUid)
+        ? party.member_ids
+        : [...party.member_ids, myUid];
+      const p = this._setChannelParty(chId, { ...party, member_ids: memberIds });
+      this.render(RENDER_REGIONS.HEADER);
+      return p;
+    }
+    try {
+      const res = await this.api.joinParty(chId, { party_id: targetPartyId });
+      const p = this._setChannelParty(chId, res?.party ?? res);
+      this.setNotice("success", "Joined travel party.");
+      this.render(RENDER_REGIONS.HEADER);
+      return p;
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to join party.");
+      return null;
+    }
+  }
+
+  async leaveChannelParty(channelId = this.state.activeChannelId, partyId = null) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const party = this._getChannelParty(chId);
+    const targetPartyId = String(partyId ?? party?.party_id ?? "").trim();
+    if (!chId || !targetPartyId) return false;
+    const myUid = String(this.state.user?.id ?? "me").trim().toLowerCase();
+    if (this.state.demoMode || typeof this.api.leaveParty !== "function") {
+      if (!party) return false;
+      const remaining = party.member_ids.filter((id) => id !== myUid);
+      this._setChannelParty(chId, remaining.length > 0 ? { ...party, member_ids: remaining } : null);
+      this.render(RENDER_REGIONS.HEADER);
+      return true;
+    }
+    try {
+      const res = await this.api.leaveParty(chId, { party_id: targetPartyId });
+      const nextParty = res && Object.hasOwn(res, "party") ? res.party : null;
+      this._setChannelParty(chId, nextParty);
+      this.setNotice("success", "Left travel party.");
+      this.render(RENDER_REGIONS.HEADER);
+      return true;
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to leave party.");
+      return false;
     }
   }
 
@@ -3981,17 +4096,63 @@ export class CampfireApp {
     }
   }
 
+  async copyContactCardUri(uri = this.state.contactCardLastUri) {
+    const safeUri = sanitizeContactCardUri(uri);
+    if (!safeUri) return false;
+    const clip = globalThis.navigator?.clipboard;
+    let copied = false;
+    if (clip && typeof clip.writeText === "function") {
+      try {
+        await clip.writeText(safeUri);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    this.state.contactCardCopied = copied;
+    if (copied) {
+      if (this._contactCardCopiedTimer) {
+        clearTimeout(this._contactCardCopiedTimer);
+      }
+      this._contactCardCopiedTimer = setTimeout(() => {
+        this._contactCardCopiedTimer = null;
+        if (this.state.contactCardCopied) {
+          this.state.contactCardCopied = false;
+          if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+        }
+      }, 2000);
+      if (typeof this._contactCardCopiedTimer?.unref === "function") {
+        this._contactCardCopiedTimer.unref();
+      }
+      this.setNotice("info", "PQ Contact Card URI copied to clipboard.");
+    } else {
+      this.setNotice("warning", "Clipboard unavailable — copy the contact card URI manually.");
+    }
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    return copied;
+  }
+
   async createMyContactCard({ label = "", maxUses = 10 } = {}) {
     this.state.contactCardBusy = true;
     this.state.contactCardError = "";
+    this.state.contactCardCopied = false;
     if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
     try {
       if (this.state.demoMode || typeof this.api.createContactCard !== "function") {
+        const demoUser =
+          String(this.state.user?.username || "demo")
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]/g, "")
+            .slice(0, 32) || "demo";
+        const demoFp = "0".repeat(96);
+        const demoIntro = `demo_${Date.now().toString(36)}_card`;
         const safeUri = sanitizeContactCardUri(
-          `campfire://contact/demo.example/card-${Date.now()}`,
+          `campfire://contact/${demoUser}@demo.example?fp=${demoFp}&intro=${demoIntro}`,
         );
         this.state.contactCardLastUri = safeUri;
-        return { contact_uri: safeUri };
+        this.state.contactCardLastId = "demo-card";
+        return { id: "demo-card", contact_uri: safeUri };
       }
       const created = await this.api.createContactCard({
         label: String(label ?? "").trim().slice(0, 64),
@@ -4000,8 +4161,11 @@ export class CampfireApp {
       const safeUri = sanitizeContactCardUri(created?.contact_uri ?? "");
       if (created?.contact_uri && !safeUri) {
         this.state.contactCardError = "Server returned an invalid contact card URI.";
+        this.state.contactCardLastUri = "";
+        this.state.contactCardLastId = "";
       } else {
         this.state.contactCardLastUri = safeUri;
+        this.state.contactCardLastId = String(created?.id ?? created?.card?.id ?? "").trim();
       }
       this.state.contactCardDraftLabel = "";
       await this.loadMyContactCards();
@@ -4019,12 +4183,26 @@ export class CampfireApp {
     if (!cardId) return false;
     this.state.contactCardBusy = true;
     this.state.contactCardError = "";
+    this.state.contactCardConfirmRevokeId = "";
     if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
     try {
       if (!this.state.demoMode && typeof this.api.deleteContactCard === "function") {
         await this.api.deleteContactCard(cardId);
       }
-      this.state.contactCards = (Array.isArray(this.state.contactCards) ? this.state.contactCards : []).filter(
+      const prevCards = Array.isArray(this.state.contactCards) ? this.state.contactCards : [];
+      const removedCard = prevCards.find((c) => String(c?.id ?? "") === String(cardId));
+      const matchesLastId =
+        Boolean(this.state.contactCardLastId) &&
+        String(this.state.contactCardLastId) === String(cardId);
+      const matchesLastUri =
+        Boolean(this.state.contactCardLastUri && removedCard?.contact_uri) &&
+        String(removedCard.contact_uri).trim() === String(this.state.contactCardLastUri).trim();
+      if (matchesLastId || matchesLastUri) {
+        this.state.contactCardLastUri = "";
+        this.state.contactCardLastId = "";
+        this.state.contactCardCopied = false;
+      }
+      this.state.contactCards = prevCards.filter(
         (c) => String(c?.id ?? "") !== String(cardId),
       );
       return true;
@@ -5261,8 +5439,34 @@ export class CampfireApp {
     if (Object.hasOwn(snapshot, "portals")) {
       this._setChannelPortals(chId, snapshot.portals);
     }
-    if (Object.hasOwn(snapshot, "party")) {
-      this._setChannelParty(chId, snapshot.party);
+    if (Object.hasOwn(snapshot, "parties")) {
+      const partiesList = Array.isArray(snapshot.parties) ? snapshot.parties : [];
+      const myUid = String(this.state.user?.id ?? "").trim().toLowerCase();
+      let selectedParty = null;
+      if (myUid) {
+        selectedParty =
+          partiesList.find((raw) => {
+            const norm = normalizePartySummary(raw);
+            return norm && norm.member_ids.includes(myUid);
+          }) ?? null;
+      }
+      if (!selectedParty && partiesList.length > 0) {
+        selectedParty = partiesList[0];
+      }
+      this._setChannelParty(chId, selectedParty);
+    }
+    if (snapshot.visit_epoch !== undefined && snapshot.visit_epoch !== null) {
+      const visitEpochNum = Number.parseInt(String(snapshot.visit_epoch), 10);
+      if (Number.isFinite(visitEpochNum) && visitEpochNum >= 0) {
+        const nextVisit = toNullProtoMap(this.state.visitKeysByChannel);
+        const existing = Object.hasOwn(nextVisit, chId) ? nextVisit[chId] : null;
+        nextVisit[chId] = {
+          ...(existing && typeof existing === "object" ? existing : {}),
+          visit_epoch: visitEpochNum,
+          available: existing?.available === true,
+        };
+        this.state.visitKeysByChannel = nextVisit;
+      }
     }
     this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL);
   }
@@ -6426,6 +6630,18 @@ export class CampfireApp {
           rawEntries.push({ envelope: item, hopDistance: 2, isLocal: false });
         }
         total = Number.isFinite(Number(payload?.total)) ? Number(payload.total) : list.length;
+        if (payload?.limit !== undefined && payload?.limit !== null) {
+          const retLimit = Number.parseInt(String(payload.limit), 10);
+          if (Number.isFinite(retLimit) && retLimit > 0) {
+            this.state.campsiteLimit = Math.min(500, retLimit);
+          }
+        }
+        if (payload?.offset !== undefined && payload?.offset !== null) {
+          const retOffset = Number.parseInt(String(payload.offset), 10);
+          if (Number.isFinite(retOffset) && retOffset >= 0) {
+            this.state.campsiteOffset = retOffset;
+          }
+        }
       } else {
         const payload = await this.api.getFederationDirectory();
         if (payload?.local_card) {
@@ -6904,13 +7120,97 @@ export class CampfireApp {
           }
           return hit;
         };
+        let dragState = null;
+        let suppressNextClick = false;
+        const onPointerDown = (e) => {
+          if (e.button !== undefined && e.button !== 0) return;
+          const startX = Number(e.clientX) || 0;
+          const startY = Number(e.clientY) || 0;
+          dragState = {
+            pointerId: e.pointerId ?? null,
+            startX,
+            startY,
+            lastX: startX,
+            lastY: startY,
+            moved: 0,
+          };
+          suppressNextClick = false;
+          if (typeof canvas.setPointerCapture === "function" && e.pointerId !== undefined) {
+            try {
+              canvas.setPointerCapture(e.pointerId);
+            } catch {
+              // Ignore pointer capture errors.
+            }
+          }
+        };
+        const onPointerMove = (e) => {
+          if (!dragState) return;
+          if (
+            dragState.pointerId !== null &&
+            e.pointerId !== undefined &&
+            e.pointerId !== dragState.pointerId
+          ) {
+            return;
+          }
+          const rect = canvas.getBoundingClientRect?.();
+          const scaleX = rect && rect.width > 0 ? 640 / rect.width : 1;
+          const scaleY = rect && rect.height > 0 ? 300 / rect.height : 1;
+          const curX = Number(e.clientX) || 0;
+          const curY = Number(e.clientY) || 0;
+          const dx = curX - dragState.lastX;
+          const dy = curY - dragState.lastY;
+          dragState.lastX = curX;
+          dragState.lastY = curY;
+          dragState.moved = Math.max(
+            dragState.moved,
+            Math.hypot(curX - dragState.startX, curY - dragState.startY),
+          );
+          if (dragState.moved > 4) {
+            suppressNextClick = true;
+            this.state.campsiteViewport = panConstellationBy(
+              this.state.campsiteViewport,
+              dx * scaleX,
+              dy * scaleY,
+            );
+            this._drawCampsiteCanvas();
+          }
+        };
+        const onPointerUp = (e) => {
+          if (!dragState) return;
+          if (
+            dragState.pointerId !== null &&
+            e.pointerId !== undefined &&
+            e.pointerId !== dragState.pointerId
+          ) {
+            return;
+          }
+          if (dragState.moved > 4) {
+            suppressNextClick = true;
+          }
+          if (typeof canvas.releasePointerCapture === "function" && e.pointerId !== undefined) {
+            try {
+              canvas.releasePointerCapture(e.pointerId);
+            } catch {
+              // Ignore pointer capture release errors.
+            }
+          }
+          dragState = null;
+        };
         const canvas = el("canvas", {
           className: "campsite-canvas",
           width: "640",
           height: "300",
           role: "img",
           "aria-label": "2D Campsite Constellation Map",
+          onPointerDown,
+          onPointerMove,
+          onPointerUp,
+          onPointerCancel: onPointerUp,
           onClick: (e) => {
+            if (suppressNextClick) {
+              suppressNextClick = false;
+              return;
+            }
             const hit = hitTestNode(e);
             if (hit) {
               this.state.campsiteSelectedDomain = hit.domain;
@@ -6918,6 +7218,7 @@ export class CampfireApp {
             }
           },
           onMouseMove: (e) => {
+            if (dragState && dragState.moved > 4) return;
             const hit = hitTestNode(e);
             const nextHover = hit ? hit.domain : "";
             if (nextHover !== this.state.campsiteHoveredDomain) {
@@ -6993,11 +7294,6 @@ export class CampfireApp {
               type: "button",
               className: "compact-btn",
               onClick: () => {
-                this.state.campsiteViewport = panConstellationBy(
-                  this.state.campsiteViewport,
-                  0,
-                  0,
-                );
                 this.state.campsiteViewport = createConstellationViewport();
                 this._drawCampsiteCanvas();
               },
@@ -8179,6 +8475,7 @@ export class CampfireApp {
     this.state.bardListenMode = "room_aux";
     this.state.tablesByChannel = Object.create(null);
     this.state.portalsByChannel = Object.create(null);
+    this.state.selectedPortalByChannel = Object.create(null);
     this.state.partiesByChannel = Object.create(null);
     this.state.partyWhisperStatusByChannel = Object.create(null);
     this.state.visitKeysByChannel = Object.create(null);
@@ -8187,8 +8484,15 @@ export class CampfireApp {
     this.state.contactCardDraftLabel = "";
     this.state.contactCardDraftMaxUses = "10";
     this.state.contactCardLastUri = "";
+    this.state.contactCardLastId = "";
+    this.state.contactCardCopied = false;
+    this.state.contactCardConfirmRevokeId = "";
     this.state.contactCardError = "";
     this.state.contactCardBusy = false;
+    if (this._contactCardCopiedTimer) {
+      clearTimeout(this._contactCardCopiedTimer);
+      this._contactCardCopiedTimer = null;
+    }
     this._resetTabletopRuntime();
     this._pendingWsPosture = null;
     this.state.view = "auth";
@@ -11404,6 +11708,9 @@ export class CampfireApp {
                 ]),
               ],
             ),
+            el("div", { className: "muted reachability-help" }, [
+              "Friends only: accepted friends can DM you. Peered servers: members of peered communities can reach you. Message requests: others wait in your request inbox. PQ Contact Card only: requires a valid campfire://contact URI.",
+            ]),
           ]),
           el("div", { className: "field" }, [
             el("label", {}, ["Generate PQ Contact Card (campfire://contact/...)"]),
@@ -11445,11 +11752,27 @@ export class CampfireApp {
               ),
             ]),
           ]),
-          this.state.contactCardLastUri
+          this.state.contactCardLastUri && sanitizeContactCardUri(this.state.contactCardLastUri)
             ? el("div", { className: "contact-card-uri-box", role: "status" }, [
                 el("div", { className: "muted" }, ["Shareable PQ Contact Card URI (shown once):"]),
                 el("code", { className: "contact-card-uri" }, [
                   sanitizeContactCardUri(this.state.contactCardLastUri),
+                ]),
+                el("div", { className: "row-inline" }, [
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "compact-btn contact-card-copy-btn",
+                      onClick: () => {
+                        void this.copyContactCardUri(this.state.contactCardLastUri);
+                      },
+                    },
+                    ["Copy URI"],
+                  ),
+                  this.state.contactCardCopied
+                    ? el("span", { className: "contact-card-copied-label" }, ["Copied!"])
+                    : null,
                 ]),
               ])
             : null,
@@ -11460,25 +11783,60 @@ export class CampfireApp {
             ? el(
                 "div",
                 { className: "contact-card-list" },
-                this.state.contactCards.map((card) =>
-                  el("div", { className: "contact-card-row" }, [
+                this.state.contactCards.map((card) => {
+                  const isConfirming =
+                    String(this.state.contactCardConfirmRevokeId || "") === String(card.id);
+                  return el("div", { className: "contact-card-row" }, [
                     el("span", { className: "muted" }, [
                       `${sanitizeRemoteDisplay(card.label || "Contact Card", 64)} · ${Number(card.uses_count) || 0}/${Number(card.max_uses) || 1} uses`,
                     ]),
-                    el(
-                      "button",
-                      {
-                        type: "button",
-                        className: "compact-btn danger",
-                        disabled: this.state.contactCardBusy,
-                        onClick: () => {
-                          void this.deleteMyContactCard(card.id);
-                        },
-                      },
-                      ["Revoke"],
-                    ),
-                  ]),
-                ),
+                    isConfirming
+                      ? el("div", { className: "row-inline" }, [
+                          el(
+                            "button",
+                            {
+                              type: "button",
+                              className: "compact-btn danger contact-card-confirm-revoke-btn",
+                              disabled: this.state.contactCardBusy,
+                              onClick: () => {
+                                void this.deleteMyContactCard(card.id);
+                              },
+                            },
+                            ["Confirm Revoke"],
+                          ),
+                          el(
+                            "button",
+                            {
+                              type: "button",
+                              className: "compact-btn ghost contact-card-cancel-revoke-btn",
+                              disabled: this.state.contactCardBusy,
+                              onClick: () => {
+                                this.state.contactCardConfirmRevokeId = "";
+                                if (this.state.modal === "profile") {
+                                  this.render(RENDER_REGIONS.MODAL);
+                                }
+                              },
+                            },
+                            ["Cancel"],
+                          ),
+                        ])
+                      : el(
+                          "button",
+                          {
+                            type: "button",
+                            className: "compact-btn danger contact-card-revoke-btn",
+                            disabled: this.state.contactCardBusy,
+                            onClick: () => {
+                              this.state.contactCardConfirmRevokeId = String(card.id ?? "");
+                              if (this.state.modal === "profile") {
+                                this.render(RENDER_REGIONS.MODAL);
+                              }
+                            },
+                          },
+                          ["Revoke"],
+                        ),
+                  ]);
+                }),
               )
             : el("div", { className: "muted" }, ["No active PQ contact cards."]),
         ]),
@@ -12851,25 +13209,55 @@ export class CampfireApp {
       return null;
     }
 
+    const selectedPortalId = this._getSelectedPortalId(chId);
+    const selectedPortal =
+      (selectedPortalId ? portals.find((p) => p.portal_id === selectedPortalId) : null) ??
+      portals.find((p) => p.warmth_status === "warm") ??
+      portals[0] ??
+      null;
+
     const portalBadges = portals.map((portal) => {
-      const warmthClass =
+      const isSelected = Boolean(selectedPortal && selectedPortal.portal_id === portal.portal_id);
+      const baseWarmthClass =
         portal.warmth_status === "warm"
           ? "portal-badge portal-warm"
           : portal.warmth_status === "full"
             ? "portal-badge portal-full"
             : "portal-badge portal-offline";
+      const warmthClass = isSelected ? `${baseWarmthClass} selected` : baseWarmthClass;
+      const warmthLabel =
+        portal.warmth_status === "warm"
+          ? "Warm (open)"
+          : portal.warmth_status === "full"
+            ? "Full"
+            : "Offline";
+      const seatWord = portal.open_seats === 1 ? "seat" : "seats";
       const seatsText =
-        portal.max_occupants > 0 ? ` (${portal.occupant_count}/${portal.max_occupants})` : "";
+        portal.max_occupants > 0
+          ? ` · ${portal.open_seats} ${seatWord} open (${portal.occupant_count}/${portal.max_occupants})`
+          : portal.open_seats > 0
+            ? ` · ${portal.open_seats} ${seatWord} open`
+            : "";
       return el(
-        "span",
+        "button",
         {
+          type: "button",
           className: warmthClass,
-          title: `${portal.target_domain} · ${portal.warmth_status}`,
+          title: `${portal.target_domain} · ${warmthLabel} · Click to select for party travel`,
           "data-portal-id": portal.portal_id,
+          "aria-pressed": isSelected ? "true" : "false",
+          onClick: () => {
+            this._setSelectedPortalId(chId, portal.portal_id);
+            this.render(RENDER_REGIONS.HEADER);
+          },
         },
-        [`${portal.display_label} · ${portal.warmth_status}${seatsText}`],
+        [`${portal.display_label} · ${warmthLabel}${seatsText}`],
       );
     });
+
+    const myUid = String(this.state.user?.id ?? "").trim().toLowerCase();
+    const inParty = Boolean(party && myUid && party.member_ids.includes(myUid));
+    const isGathering = Boolean(party && party.status === "gathering");
 
     const controls = [];
     if (!party) {
@@ -12879,7 +13267,7 @@ export class CampfireApp {
           {
             type: "button",
             className: "compact-btn party-gather-btn",
-            onClick: () => void this.gatherChannelParty(chId, portals[0] ?? null),
+            onClick: () => void this.gatherChannelParty(chId, selectedPortal),
           },
           ["Gather Party"],
         ),
@@ -12890,6 +13278,32 @@ export class CampfireApp {
           `Party (${party.member_ids.length})`,
         ]),
       );
+      if (!inParty && isGathering) {
+        controls.push(
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary compact-btn party-join-btn",
+              onClick: () => void this.joinChannelParty(chId, party.party_id),
+            },
+            ["Join"],
+          ),
+        );
+      }
+      if (inParty && isGathering) {
+        controls.push(
+          el(
+            "button",
+            {
+              type: "button",
+              className: "compact-btn party-leave-btn",
+              onClick: () => void this.leaveChannelParty(chId, party.party_id),
+            },
+            ["Leave"],
+          ),
+        );
+      }
       if (portals.length > 0 && party.status !== "departed") {
         controls.push(
           el(
@@ -12897,7 +13311,7 @@ export class CampfireApp {
             {
               type: "button",
               className: "primary compact-btn party-depart-btn",
-              onClick: () => void this.departChannelParty(chId, portals.find((p) => p.warmth_status === "warm") ?? portals[0]),
+              onClick: () => void this.departChannelParty(chId, selectedPortal),
             },
             ["Depart Together"],
           ),
@@ -12918,16 +13332,28 @@ export class CampfireApp {
 
     if (whisper?.available) {
       controls.push(
-        el("span", { className: "badge party-whisper-badge" }, [
-          `Squad Whisper (MEK_party · e${whisper.party_epoch})`,
-        ]),
+        el(
+          "span",
+          {
+            className: "badge party-whisper-badge",
+            title:
+              "Private end-to-end encrypted audio/text channel shared only with your current travel party (rotates each party epoch).",
+          },
+          [`Squad Whisper (MEK_party · e${whisper.party_epoch})`],
+        ),
       );
     }
     if (visitKey?.available) {
       controls.push(
-        el("span", { className: "badge visit-key-badge" }, [
-          `CEK_visit ready · e${visitKey.visit_epoch}`,
-        ]),
+        el(
+          "span",
+          {
+            className: "badge visit-key-badge",
+            title:
+              "Temporary end-to-end encrypted room key for visiting guests; automatically rotates when a party leaves or returns home.",
+          },
+          [`CEK_visit ready · e${visitKey.visit_epoch}`],
+        ),
       );
     }
 

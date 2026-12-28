@@ -20,10 +20,13 @@ import {
   CONSTELLATION_HOVER_LABEL_THRESHOLD,
   createConstellationViewport,
   getNexusPaginationState,
+  HYBRID_SIG_LEN,
+  HYBRID_SIG_PUB_LEN,
   panConstellationBy,
   renderConstellationCanvas,
   screenToWorldConstellation,
   shouldShowConstellationLabel,
+  validateAndVerifyServerCardEnvelope,
   zoomConstellationAt,
 } from "../src/campsite.js";
 import { KNOWN_WS_EVENTS, PHASE14_WS_EVENTS } from "../src/ws.js";
@@ -61,9 +64,11 @@ function makeFakeCard(index, hopDistance = 2) {
 
 function makeMockCanvas(width = 640, height = 360) {
   const drawnTexts = [];
+  const fillRects = [];
   const transforms = [];
   const translates = [];
   const scales = [];
+  let saveDepth = 0;
   const ctx = {
     fillStyle: "",
     strokeStyle: "",
@@ -73,15 +78,21 @@ function makeMockCanvas(width = 640, height = 360) {
     textAlign: "",
     textBaseline: "",
     clearRect() {},
-    fillRect() {},
+    fillRect(x, y, w, h) {
+      fillRects.push({ x, y, w, h, saveDepth });
+    },
     beginPath() {},
     arc() {},
     moveTo() {},
     lineTo() {},
     fill() {},
     stroke() {},
-    save() {},
-    restore() {},
+    save() {
+      saveDepth += 1;
+    },
+    restore() {
+      saveDepth = Math.max(0, saveDepth - 1);
+    },
     setLineDash() {},
     setTransform(...args) {
       transforms.push(args);
@@ -96,7 +107,7 @@ function makeMockCanvas(width = 640, height = 360) {
       return { width: String(text).length * 6 };
     },
     fillText(text, x, y) {
-      drawnTexts.push({ text: String(text), x, y });
+      drawnTexts.push({ text: String(text), x, y, saveDepth });
     },
   };
   return {
@@ -107,6 +118,7 @@ function makeMockCanvas(width = 640, height = 360) {
       return kind === "2d" ? ctx : null;
     },
     _drawnTexts: drawnTexts,
+    _fillRects: fillRects,
     _transforms: transforms,
     _translates: translates,
     _scales: scales,
@@ -394,8 +406,22 @@ test("hover-only label LOD activates when nodes.length > 40 and supports DPR + p
   renderConstellationCanvas(canvasHovered, cards, [], selectedDomain, theme, {
     hoveredDomain: targetDomain,
     dpr: 1,
+    viewport: createConstellationViewport({ zoom: 3, panX: 310, panY: 160 }),
   });
   assert.equal(canvasHovered._drawnTexts.length, 2);
+  // Labels must be drawn in screen space (after world transform ctx.restore(), so saveDepth === 1).
+  for (const t of canvasHovered._drawnTexts) {
+    assert.equal(t.saveDepth, 1, `expected label '${t.text}' drawn in screen space after ctx.restore()`);
+    assert.ok(t.x >= 0 && t.x <= 640, `label x out of bounds: ${t.x}`);
+    assert.ok(t.y >= 0 && t.y <= 300, `label y out of bounds: ${t.y}`);
+  }
+  const pillRects = canvasHovered._fillRects.slice(1);
+  assert.equal(pillRects.length, 2);
+  for (const r of pillRects) {
+    assert.equal(r.saveDepth, 1, "expected pill rect drawn in screen space");
+    assert.ok(r.x >= 0 && r.x + r.w <= 640, `pill X out of bounds: ${r.x}..${r.x + r.w}`);
+    assert.ok(r.y >= 0 && r.y + r.h <= 300, `pill Y out of bounds: ${r.y}..${r.y + r.h}`);
+  }
 
   // Viewport math round-trips cleanly and clamps zoom.
   const vp0 = createConstellationViewport();
@@ -439,9 +465,131 @@ test("getNexusPaginationState handles limit/offset/total cleanly", () => {
   const clamped = getNexusPaginationState({ limit: 50, offset: 999, total: 125 });
   assert.equal(clamped.offset, 100);
   assert.equal(clamped.page, 3);
+
+  // Limit clamp raised from 200 -> 500.
+  assert.equal(getNexusPaginationState({ limit: 500, offset: 0, total: 1000 }).limit, 500);
+  assert.equal(getNexusPaginationState({ limit: 900, offset: 0, total: 1000 }).limit, 500);
 });
 
-test("Portal warmth, Party Travel state, WS events, room_snapshot hydration, and UI strip work", () => {
+async function makeSignedTestCardEnvelope(overrides = {}) {
+  const pubKey = new Uint8Array(HYBRID_SIG_PUB_LEN);
+  pubKey.fill(0x42);
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-384", pubKey));
+  const fp = Array.from(digest)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const sig = new Uint8Array(HYBRID_SIG_LEN);
+  sig.fill(0x77);
+  const now = new Date("2026-12-28T00:00:00Z");
+  const expires = new Date(now.getTime() + 3600 * 1000);
+  const card = {
+    schema_version: 1,
+    domain: "alpha.example",
+    api_base_url: "https://api.alpha.example",
+    community_name: "Alpha Camp",
+    description: "Delegated subdomain card",
+    tags: ["cozy"],
+    public_link: null,
+    require_invite: false,
+    listed_rooms: [
+      {
+        channel_id: "00000000-0000-4000-8000-000000000001",
+        name: "hearth",
+        type: "campfire",
+        scene_id: "retro_forest_camp_2d_v1",
+        theme_tag: "forest",
+        federation_access: "peered_only",
+        occupant_count: 1,
+        max_occupants: 8,
+      },
+      {
+        channel_id: "00000000-0000-4000-8000-000000000002",
+        name: "meadow",
+        type: "campfire",
+        scene_id: "retro_forest_camp_2d_v1",
+        theme_tag: "meadow",
+        federation_access: "open_guests",
+        occupant_count: 2,
+        max_occupants: 8,
+      },
+    ],
+    linked_portals: [],
+    server_sig_public_key: Buffer.from(pubKey).toString("base64"),
+    server_sig_fingerprint_sha384: fp,
+    issued_at: now.toISOString(),
+    expires_at: expires.toISOString(),
+    ...overrides,
+  };
+  return {
+    envelope: { card, signature: Buffer.from(sig).toString("base64") },
+    now,
+  };
+}
+
+test("Server Card validator allows peered_only/open_guests and delegated subdomain api_base_url", async () => {
+  const { envelope, now } = await makeSignedTestCardEnvelope();
+  const okRes = await validateAndVerifyServerCardEnvelope(envelope, { now });
+  assert.equal(okRes.ok, true, okRes.error);
+
+  const badSub = await makeSignedTestCardEnvelope({ api_base_url: "https://evilalpha.example" });
+  const badSubRes = await validateAndVerifyServerCardEnvelope(badSub.envelope, { now: badSub.now });
+  assert.equal(badSubRes.ok, false);
+  assert.equal(badSubRes.code, "api_base_host_mismatch");
+});
+
+test("refreshCampsiteDirectory syncs returned limit/offset and Constellation supports drag-to-pan", async () => {
+  const env = createMinimalDomEnv();
+  try {
+    const app = new CampfireApp(env.root);
+    const { envelope, now } = await makeSignedTestCardEnvelope();
+    app.state.campsiteSource = "nexus";
+    app.state.campsiteRelayUrl = "https://nexus.example";
+    app.state.campsiteLimit = 500;
+    app.state.campsiteOffset = 0;
+    app.api.fetchNexusDirectory = async () => ({
+      cards: [envelope],
+      total: 600,
+      limit: 350,
+      offset: 350,
+    });
+    await app.refreshCampsiteDirectory({ verifierFn: () => now.getTime() > 0 && true });
+    assert.equal(app.state.campsiteLimit, 350);
+    assert.equal(app.state.campsiteOffset, 350);
+    assert.equal(app.state.campsiteTotal, 600);
+
+    // Mount campsite map and exercise pointer drag-to-pan (> 4px suppresses click).
+    app.state.modal = "campsite";
+    app.state.campsiteView = "map";
+    app.state.campsiteCards = [
+      makeFakeCard(0, 0),
+      makeFakeCard(1, 1),
+    ];
+    app.state.campsiteSelectedDomain = "camp-0000.example";
+    app._mountCampsiteModal(() => {});
+    app._patchCampsiteBody();
+    const canvas = app._campsiteCanvas;
+    assert.ok(canvas, "expected constellation canvas to mount");
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 640, height: 300 });
+    const fire = (type, evt) => {
+      for (const fn of canvas.listeners.get(type) || []) fn(evt);
+    };
+    fire("pointerdown", { button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+    fire("pointermove", { pointerId: 1, clientX: 130, clientY: 120 });
+    fire("pointerup", { pointerId: 1, clientX: 130, clientY: 120 });
+    assert.equal(app.state.campsiteViewport.panX, 30);
+    assert.equal(app.state.campsiteViewport.panY, 20);
+    // Click immediately after drag > 4px must be suppressed (does not change selection).
+    const otherNode = app._lastCampsiteNodes.find((n) => n.domain !== "camp-0000.example");
+    if (otherNode) {
+      fire("click", { clientX: otherNode.x, clientY: otherNode.y });
+      assert.equal(app.state.campsiteSelectedDomain, "camp-0000.example");
+    }
+  } finally {
+    env.restore();
+  }
+});
+
+test("Portal warmth, Party Travel state, WS events, room_snapshot hydration, and UI strip work", async () => {
   const env = createMinimalDomEnv();
   try {
     const app = new CampfireApp(env.root);
@@ -463,10 +611,21 @@ test("Portal warmth, Party Travel state, WS events, room_snapshot hydration, and
     ]);
     assert.deepEqual(VALID_CHANNEL_FED_ACCESS, ["local_only", "peered_only", "open_guests"]);
 
-    // Hydrate portals & party from room_snapshot.
+    // Hydrate portals, parties (array), and visit_epoch from room_snapshot.
     app.applyRoomSnapshot("ch1", {
       channel_id: "ch1",
       occupants: [],
+      visit_epoch: 5,
+      parties: [
+        {
+          party_id: "snap-p1",
+          channel_id: "ch1",
+          leader_user_id: "u2",
+          member_ids: ["u2"],
+          status: "gathering",
+          party_epoch: 2,
+        },
+      ],
       portals: [
         {
           portal_id: "Portal_Warm_01",
@@ -490,6 +649,17 @@ test("Portal warmth, Party Travel state, WS events, room_snapshot hydration, and
     assert.equal(app._getChannelPortals("ch1").length, 2);
     assert.equal(app._getChannelPortals("ch1")[0].portal_id, "Portal_Full_02");
     assert.equal(app._getChannelPortals("ch1")[1].portal_id, "Portal_Warm_01");
+    assert.equal(app._getChannelParty("ch1")?.party_id, "snap-p1");
+    assert.equal(app.state.visitKeysByChannel.ch1?.visit_epoch, 5);
+
+    // Not in snap-p1 while gathering -> strip renders Join button.
+    const stripJoin = app._buildPortalPartyStrip();
+    assert.equal(findByClass(stripJoin, "party-join-btn").length, 1);
+    assert.equal(findByClass(stripJoin, "party-leave-btn").length, 0);
+
+    // Clear party to test pre-party strip with portal warmth labels & open_seats.
+    app.applyRoomSnapshot("ch1", { channel_id: "ch1", occupants: [], parties: [] });
+    assert.equal(app._getChannelParty("ch1"), null);
 
     // WS portal_updated upsert (adds offline doorway) & exact-case delete.
     app.handleWsEvent({
@@ -510,13 +680,21 @@ test("Portal warmth, Party Travel state, WS events, room_snapshot hydration, and
     });
     assert.equal(app._getChannelPortals("ch1").length, 3);
 
-    // Strip before party shows Gather Party + warm/full/offline badges.
+    // Strip before party shows Gather Party + humanized warmth labels + open_seats.
     const stripBefore = app._buildPortalPartyStrip();
     const textBefore = collectText(stripBefore);
-    assert.match(textBefore, /Oak Camp · warm \(3\/8\)/);
-    assert.match(textBefore, /Pine Lodge · full \(8\/8\)/);
-    assert.match(textBefore, /Mist Cabin · offline \(0\/6\)/);
+    assert.match(textBefore, /Oak Camp · Warm \(open\) · 5 seats open \(3\/8\)/);
+    assert.match(textBefore, /Pine Lodge · Full · 0 seats open \(8\/8\)/);
+    assert.match(textBefore, /Mist Cabin · Offline · 6 seats open \(0\/6\)/);
     assert.match(textBefore, /Gather Party/);
+
+    // Clicking a portal selects it for Gather/Depart.
+    const portalButtons = findByClass(stripBefore, "portal-badge");
+    assert.equal(portalButtons.length, 3);
+    const oakBtn = portalButtons.find((b) => b.getAttribute("data-portal-id") === "Portal_Warm_01");
+    assert.ok(oakBtn);
+    for (const fn of oakBtn.listeners.get("click") || []) fn({});
+    assert.equal(app._getSelectedPortalId("ch1"), "Portal_Warm_01");
 
     // WS party_updated, party_whisper_envelope, visit_key_available.
     app.handleWsEvent({
@@ -555,10 +733,16 @@ test("Portal warmth, Party Travel state, WS events, room_snapshot hydration, and
     const stripActive = app._buildPortalPartyStrip();
     const textActive = collectText(stripActive);
     assert.match(textActive, /Party \(2\)/);
+    assert.equal(findByClass(stripActive, "party-leave-btn").length, 1);
+    assert.equal(findByClass(stripActive, "party-join-btn").length, 0);
     assert.match(textActive, /Depart Together/);
     assert.match(textActive, /Return Home Together/);
     assert.match(textActive, /Squad Whisper \(MEK_party · e4\)/);
     assert.match(textActive, /CEK_visit ready · e7/);
+    const whisperBadge = findByClass(stripActive, "party-whisper-badge")[0];
+    const visitBadge = findByClass(stripActive, "visit-key-badge")[0];
+    assert.ok(whisperBadge.getAttribute("title"), "Squad Whisper badge must have plain-language title");
+    assert.ok(visitBadge.getAttribute("title"), "CEK_visit badge must have plain-language title");
 
     // Deleting exact case portal_id removes it; lowercase wrong case does not.
     app.handleWsEvent({
@@ -572,15 +756,56 @@ test("Portal warmth, Party Travel state, WS events, room_snapshot hydration, and
     });
     assert.equal(app._getChannelPortals("ch1").length, 2);
 
-    // Profile/Account modal renders Inbound Reachability selector & PQ Contact Card URI.
+    // Profile/Account modal renders Inbound Reachability selector, helper text, Copy URI, & revoke confirm.
+    const validFp = "a".repeat(96);
+    const validCardUri = `campfire://contact/alice@home.example?fp=${validFp}&intro=tok_abc12345`;
     app.state.modal = "profile";
     app.state.inboundReachability = "contact_card_only";
-    app.state.contactCardLastUri = "campfire://contact/home.example/tok_abc123";
+    app.state.contactCardLastUri = validCardUri;
+    app.state.contactCardLastId = "card-42";
+    app.state.contactCards = [
+      { id: "card-42", label: "Game Night", uses_count: 1, max_uses: 5 },
+    ];
     app._patchModal();
     const modalText = collectText(app._shell.modalHost);
     assert.match(modalText, /Inbound Reachability & PQ Contact Cards/);
-    assert.match(modalText, /campfire:\/\/contact\/home\.example\/tok_abc123/);
+    assert.match(modalText, /Friends only: accepted friends can DM you/);
+    assert.equal(modalText.includes(validCardUri), true);
     assert.equal(findByClass(app._shell.modalHost, "reachability-select").length, 1);
+    assert.equal(findByClass(app._shell.modalHost, "contact-card-copy-btn").length, 1);
+
+    // Copy URI button copies to clipboard and renders inline "Copied!" feedback.
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    let copiedValue = "";
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        clipboard: {
+          async writeText(val) {
+            copiedValue = val;
+          },
+        },
+      },
+    });
+    try {
+      await app.copyContactCardUri(validCardUri);
+      assert.equal(copiedValue, validCardUri);
+      assert.equal(app.state.contactCardCopied, true);
+      assert.match(collectText(app._shell.modalHost), /Copied!/);
+    } finally {
+      if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
+      else delete globalThis.navigator;
+    }
+
+    // Revoke requires inline confirmation and clears displayed URI when matching card is revoked.
+    const revokeBtn = findByClass(app._shell.modalHost, "contact-card-revoke-btn")[0];
+    assert.ok(revokeBtn);
+    for (const fn of revokeBtn.listeners.get("click") || []) fn({});
+    assert.equal(findByClass(app._shell.modalHost, "contact-card-confirm-revoke-btn").length, 1);
+    app.api.deleteContactCard = async () => ({ ok: true });
+    await app.deleteMyContactCard("card-42");
+    assert.equal(app.state.contactCardLastUri, "");
+    assert.equal(app.state.contactCards.length, 0);
 
     // Return home clears party state.
     app.handleWsEvent({
@@ -593,17 +818,31 @@ test("Portal warmth, Party Travel state, WS events, room_snapshot hydration, and
   }
 });
 
-test("sanitizeContactCardUri allows valid campfire://contact URIs and blocks injections", () => {
-  const valid = "campfire://contact/home.example/intro_AbC-123.xyz";
+test("sanitizeContactCardUri enforces strict SDK contact URI grammar and blocks injections", () => {
+  const fp = "0123456789abcdef".repeat(6);
+  const valid = `campfire://contact/alice@home.example?fp=${fp}&intro=intro_AbC-12345`;
   assert.equal(sanitizeContactCardUri(valid), valid);
   // Repeated calls must remain stable (no sticky /g regex bug).
   assert.equal(sanitizeContactCardUri(valid), valid);
+  // Uppercase handle normalizes to lowercase.
+  assert.equal(
+    sanitizeContactCardUri(`campfire://contact/Alice@Home.Example?fp=${fp}&intro=intro_AbC-12345`),
+    valid,
+  );
+  // Reject old path-only URIs, duplicate/extra params, '..', short intro, bad fp, injections.
+  assert.equal(sanitizeContactCardUri("campfire://contact/home.example/intro_AbC-123.xyz"), "");
+  assert.equal(sanitizeContactCardUri(`${valid}&extra=1`), "");
+  assert.equal(sanitizeContactCardUri(`${valid}&fp=${fp}`), "");
+  assert.equal(sanitizeContactCardUri(`campfire://contact/alice@home.example?fp=${fp}`), "");
+  assert.equal(sanitizeContactCardUri(`campfire://contact/al..ice@home.example?fp=${fp}&intro=intro_AbC-12345`), "");
+  assert.equal(sanitizeContactCardUri(`campfire://contact/alice@home.example?fp=${fp}&intro=short`), "");
+  assert.equal(sanitizeContactCardUri(`campfire://contact/alice@home.example?fp=${fp.toUpperCase()}&intro=intro_AbC-12345`), "");
   assert.equal(sanitizeContactCardUri("javascript:alert(1)"), "");
   assert.equal(sanitizeContactCardUri("https://home.example/contact/abc"), "");
   assert.equal(sanitizeContactCardUri("data:text/html,<script>alert(1)</script>"), "");
   assert.equal(sanitizeContactCardUri("campfire://contact/home.example/<script>"), "");
   assert.equal(sanitizeContactCardUri("campfire://contact/home.example/foo bar"), "");
-  assert.equal(sanitizeContactCardUri("campfire://contact/home.example/foo\nbar"), "");
+  assert.equal(sanitizeContactCardUri(` ${valid} `), "");
   assert.equal(sanitizeContactCardUri(`campfire://contact/${"a".repeat(600)}`), "");
 });
 

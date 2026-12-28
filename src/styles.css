@@ -2178,8 +2178,15 @@ button.badge.ai-agent:hover:not(:disabled) {
   border: 1px solid var(--cf-border);
   background: var(--cf-bg-base);
   color: var(--cf-text-muted);
+  font: inherit;
   font-size: 0.85em;
   font-weight: 500;
+  cursor: pointer;
+}
+
+.portal-badge.selected {
+  box-shadow: 0 0 0 1px var(--cf-accent);
+  font-weight: 600;
 }
 
 .portal-badge.portal-warm {
@@ -2210,6 +2217,18 @@ button.badge.ai-agent:hover:not(:disabled) {
 
 .reachability-select {
   width: 100%;
+}
+
+.reachability-help {
+  font-size: 0.8em;
+  line-height: 1.35;
+  margin-top: 0.2rem;
+}
+
+.contact-card-copied-label {
+  font-size: 0.8em;
+  color: var(--cf-success);
+  font-weight: 600;
 }
 
 .contact-card-label-input {
@@ -2246,6 +2265,7 @@ button.badge.ai-agent:hover:not(:disabled) {
 
 .contact-card-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
@@ -2257,6 +2277,7 @@ button.badge.ai-agent:hover:not(:disabled) {
 
 .campsite-map-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 0.35rem;
@@ -2265,6 +2286,7 @@ button.badge.ai-agent:hover:not(:disabled) {
 
 .campsite-pagination {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 0.6rem;

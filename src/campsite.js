@@ -35,7 +35,12 @@ const TAG_RE = /^[a-z0-9-]{1,24}$/;
 const HEX_SHA384_LOWER_RE = /^[0-9a-f]{96}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 const ALLOWED_ROOM_TYPES = new Set(["text", "video", "campfire"]);
-const ALLOWED_FED_ACCESS = new Set(["federated_public", "federated_allowlist"]);
+const ALLOWED_FED_ACCESS = new Set([
+  "federated_public",
+  "federated_allowlist",
+  "peered_only",
+  "open_guests",
+]);
 const REQUIRED_ROOM_KEYS = [
   "channel_id",
   "name",
@@ -311,7 +316,7 @@ function validateListedRooms(rawRooms) {
       return {
         ok: false,
         code: "invalid_listed_rooms",
-        error: "listed_rooms.federation_access must be federated_public or federated_allowlist.",
+        error: "listed_rooms.federation_access must be federated_public, federated_allowlist, peered_only, or open_guests.",
       };
     }
     if (!Number.isInteger(room.occupant_count) || room.occupant_count < 0) {
@@ -464,11 +469,11 @@ export async function validateAndVerifyServerCardEnvelope(
       error: "api_base_url must use https:// (http:// is only allowed for loopback hosts).",
     };
   }
-  if (baseHost !== domain) {
+  if (baseHost !== domain && !baseHost.endsWith(`.${domain}`)) {
     return {
       ok: false,
       code: "api_base_host_mismatch",
-      error: `api_base_url host '${baseHost}' does not match domain '${domain}'.`,
+      error: `api_base_url host '${baseHost}' does not match domain '${domain}' or a subdomain of it.`,
     };
   }
 
@@ -874,7 +879,7 @@ export function shouldShowConstellationLabel(
 
 export function getNexusPaginationState({ limit = 50, offset = 0, total = 0 } = {}) {
   const parsedLimit = Number.parseInt(String(limit ?? 50), 10);
-  const safeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(200, parsedLimit) : 50;
+  const safeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(500, parsedLimit) : 50;
   const parsedOffset = Number.parseInt(String(offset ?? 0), 10);
   const safeTotal = Math.max(0, Number.parseInt(String(total ?? 0), 10) || 0);
   const maxOffset = safeTotal > 0 ? Math.floor((safeTotal - 1) / safeLimit) * safeLimit : 0;
@@ -1273,28 +1278,47 @@ export function renderConstellationCanvas(
     }
   }
 
-  // Draw visible labels last so hovered/selected labels stay crisp above dense nodes.
+  ctx.restore();
+
+  // Draw visible labels in screen space so they stay crisp regardless of zoom
+  // and clamp pill coordinates inside the canvas bounds.
+  const labelMargin = 4;
   for (const { node, isSelected, isHovered } of deferredLabels) {
     const label = String(node.card?.community_name || node.domain).slice(0, 22);
+    const sx = cx + viewport.panX + (node.x - cx) * viewport.zoom;
+    const sy = cy + viewport.panY + (node.y - cy) * viewport.zoom;
+    const screenRadius = node.radius * viewport.zoom;
     ctx.save();
     ctx.font =
       isSelected || isHovered ? "600 12px system-ui, sans-serif" : "11px system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    const labelY = node.y + node.radius + (dense ? 5 : 6);
+    const measuredTw =
+      typeof ctx.measureText === "function" ? Number(ctx.measureText(label)?.width) : NaN;
+    const tw = Number.isFinite(measuredTw) && measuredTw > 0 ? measuredTw : label.length * 6.5;
+    const padX = 5;
+    const pillH = 16;
+    const pillW = tw + padX * 2;
+    const halfPillW = pillW / 2;
+    const clampedX = Math.min(
+      Math.max(labelMargin + halfPillW, sx),
+      Math.max(labelMargin + halfPillW, width - labelMargin - halfPillW),
+    );
+    const rawLabelY = sy + screenRadius + (dense ? 5 : 6);
+    const clampedLabelY = Math.min(
+      Math.max(labelMargin + 2, rawLabelY),
+      Math.max(labelMargin + 2, height - labelMargin - pillH + 2),
+    );
     if (dense && typeof ctx.measureText === "function") {
-      const tw = Number(ctx.measureText(label)?.width) || label.length * 6.5;
       ctx.fillStyle = colors.bgElevated;
       ctx.globalAlpha = 0.92;
-      ctx.fillRect(node.x - tw / 2 - 5, labelY - 2, tw + 10, 16);
+      ctx.fillRect(clampedX - halfPillW, clampedLabelY - 2, pillW, pillH);
       ctx.globalAlpha = 1;
     }
     ctx.fillStyle = isSelected || isHovered ? colors.textPrimary : colors.textMuted;
-    ctx.fillText(label, node.x, labelY);
+    ctx.fillText(label, clampedX, clampedLabelY);
     ctx.restore();
   }
-
-  ctx.restore();
 
   return { nodes, edges: resolvedEdges, dpr, viewport };
 }
