@@ -43,6 +43,15 @@ const SRC_ASSETS = [
   "campsite.js",
   "wasm_cartridge_host.js",
   "styles.css",
+  "app_dom.js",
+  "app_media_helpers.js",
+  "app_domain_models.js",
+  "app_auth_session.js",
+  "app_messaging.js",
+  "app_calls_media.js",
+  "app_federation_discovery.js",
+  "app_tabletop_toys.js",
+  "app_views.js",
   "app.js",
 ];
 

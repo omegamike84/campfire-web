@@ -38,6 +38,15 @@ test("dist/ contains built PWA app shell and all modules", () => {
     "src/toys.js",
     "src/campsite.js",
     "src/styles.css",
+    "src/app_dom.js",
+    "src/app_media_helpers.js",
+    "src/app_domain_models.js",
+    "src/app_auth_session.js",
+    "src/app_messaging.js",
+    "src/app_calls_media.js",
+    "src/app_federation_discovery.js",
+    "src/app_tabletop_toys.js",
+    "src/app_views.js",
     "src/app.js",
   ];
   for (const rel of expectedFiles) {
