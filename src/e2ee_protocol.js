@@ -1606,12 +1606,53 @@ export async function encryptChannelMessage({
   attachmentIds = null,
   deniable = false,
   pad = true,
+  dmRatchet = null,
 }) {
+  const rawPt = serializeMessagePayload(payloadObj);
+  const pt = pad ? padMessagePayload(rawPt) : rawPt;
+  if (dmRatchet && typeof dmRatchet.encryptNext === "function") {
+    try {
+      const rEnv = await dmRatchet.encryptNext(messageId, authorId, pt, {
+        epoch,
+        senderDeviceId,
+        replyToId,
+      });
+      let senderSigB64 = null;
+      if (!deniable) {
+        const sigInput = concatBytes(
+          utf8Encode(MSG_SIG_DOMAIN),
+          rEnv.aad,
+          PIPE_BYTE,
+          rEnv.nonce,
+          rEnv.ciphertext,
+        );
+        const senderSig = await pqSigSign(sigInput, ikSigPriv);
+        senderSigB64 = toBase64(senderSig);
+      }
+      const req = {
+        id: String(messageId),
+        sender_device_id: String(senderDeviceId),
+        epoch,
+        reply_to_id: replyToId ?? null,
+        message_type: messageType,
+        nonce: toBase64(rEnv.nonce),
+        ciphertext: toBase64(rEnv.ciphertext),
+        sender_sig: senderSigB64,
+        chain_index: rEnv.chainIndex,
+        ratchet_header: rEnv.ratchetHeader,
+      };
+      if (Array.isArray(attachmentIds)) {
+        req.attachment_ids = attachmentIds.map(String);
+      }
+      return req;
+    } finally {
+      zeroBytes(rawPt);
+      if (pt !== rawPt) zeroBytes(pt);
+    }
+  }
   const nonce = getRandomBytes(AES_IV_BYTES);
   const aad = buildMessageAad(channelId, messageId, authorId, epoch, replyToId);
   const kObj = await deriveObjectKey(cek, nonce, messageId);
-  const rawPt = serializeMessagePayload(payloadObj);
-  const pt = pad ? padMessagePayload(rawPt) : rawPt;
   try {
     const { ciphertext } = await aesGcmEncrypt(kObj, pt, aad, nonce);
     let senderSigB64 = null;
@@ -1698,6 +1739,7 @@ export async function decryptAndVerifyMessage({
   cek,
   senderIkSigPub,
   allowDeniable1to1 = false,
+  dmRatchet = null,
 }) {
   if (!rawMessage || typeof rawMessage !== "object") {
     return {
@@ -1725,6 +1767,191 @@ export async function decryptAndVerifyMessage({
     };
   }
 
+  const hasRatchetEnvelope =
+    (rawMessage.chain_index !== null && rawMessage.chain_index !== undefined) ||
+    (rawMessage.ratchet_header !== null && rawMessage.ratchet_header !== undefined);
+
+  if (hasRatchetEnvelope) {
+    if (!allowDeniable1to1 || !dmRatchet || typeof dmRatchet.decryptAt !== "function") {
+      return {
+        ok: false,
+        deleted: false,
+        edited,
+        verified: false,
+        payload: null,
+        text: "",
+        kind: "error",
+        error: "unsupported_ratchet_envelope",
+      };
+    }
+    const rawSig = rawMessage.sender_sig;
+    let hasSig = false;
+    if (rawSig === null || rawSig === undefined) {
+      hasSig = false;
+    } else if (typeof rawSig === "string" && rawSig.length > 0) {
+      hasSig = true;
+    } else {
+      return {
+        ok: false,
+        deleted: false,
+        edited,
+        verified: false,
+        payload: null,
+        text: "",
+        kind: "error",
+        error: "malformed_signature",
+      };
+    }
+    if (hasSig && !(senderIkSigPub instanceof Uint8Array)) {
+      return {
+        ok: false,
+        deleted: false,
+        edited,
+        verified: false,
+        payload: null,
+        text: "",
+        kind: "error",
+        error: "missing_sender_key",
+      };
+    }
+    const chainIdx = Number(rawMessage.chain_index);
+    const ratchetHeader = rawMessage.ratchet_header;
+    if (!Number.isInteger(chainIdx) || chainIdx < 0 || !ratchetHeader || typeof ratchetHeader !== "object") {
+      return {
+        ok: false,
+        deleted: false,
+        edited,
+        verified: false,
+        payload: null,
+        text: "",
+        kind: "error",
+        error: "malformed_ratchet_envelope",
+      };
+    }
+    let nonce;
+    let ciphertext;
+    let verified = false;
+    try {
+      nonce = fromBase64(rawMessage.nonce ?? "");
+      ciphertext = fromBase64(rawMessage.ciphertext ?? "");
+      if (nonce.byteLength !== AES_IV_BYTES || ciphertext.byteLength < AES_TAG_BYTES) {
+        return {
+          ok: false,
+          deleted: false,
+          edited,
+          verified: false,
+          payload: null,
+          text: "",
+          kind: "error",
+          error: "invalid_ciphertext",
+        };
+      }
+      if (hasSig) {
+        const senderSig = fromBase64(rawSig);
+        const dhPubB64 = typeof ratchetHeader.dh_pub_b64 === "string" ? ratchetHeader.dh_pub_b64.trim() : "";
+        const chNorm = String(channelId ?? rawMessage.channel_id ?? "").trim().toLowerCase();
+        const objNorm = String(rawMessage.id ?? "").trim().toLowerCase();
+        const authNorm = String(rawMessage.author_id ?? "").trim().toLowerCase();
+        const ep = Number(rawMessage.epoch ?? 1);
+        const devNorm = String(rawMessage.sender_device_id ?? "").trim().toLowerCase();
+        const repNorm = rawMessage.reply_to_id ? String(rawMessage.reply_to_id).trim().toLowerCase() : "";
+        const spqrAad = utf8Encode(
+          `campfire-dm-ratchet-aad-v1|${chNorm}|${objNorm}|${authNorm}|${ep}|${devNorm}|${chainIdx}|${dhPubB64}|${repNorm}`,
+        );
+        const sigDomain = edited ? MSG_EDIT_SIG_DOMAIN : MSG_SIG_DOMAIN;
+        const sigInput = concatBytes(utf8Encode(sigDomain), spqrAad, PIPE_BYTE, nonce, ciphertext);
+        try {
+          verified = await pqSigVerify(sigInput, senderSig, senderIkSigPub);
+        } catch {
+          verified = false;
+        }
+        if (!verified) {
+          return {
+            ok: false,
+            deleted: false,
+            edited,
+            verified: false,
+            payload: null,
+            text: "",
+            kind: "error",
+            error: "invalid_signature",
+          };
+        }
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        deleted: false,
+        edited,
+        verified: false,
+        payload: null,
+        text: "",
+        kind: "error",
+        error: err instanceof Error ? err.message : "malformed_envelope",
+      };
+    }
+
+    let ptBytes = null;
+    try {
+      ptBytes = await dmRatchet.decryptAt(
+        chainIdx,
+        rawMessage.id,
+        rawMessage.author_id,
+        Number(rawMessage.epoch ?? 1),
+        rawMessage.sender_device_id,
+        nonce,
+        ciphertext,
+        ratchetHeader,
+        { replyToId: rawMessage.reply_to_id ?? null },
+      );
+      const unpadded = unpadMessagePayload(ptBytes);
+      const rawText = utf8Decode(unpadded);
+      let payload = null;
+      try {
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          payload = parsed;
+        }
+      } catch {
+        payload = null;
+      }
+      if (payload) {
+        const kind = typeof payload.kind === "string" && payload.kind.length > 0 ? payload.kind : "text";
+        const text =
+          typeof payload.body === "string"
+            ? payload.body
+            : payload.body !== null && payload.body !== undefined
+              ? String(payload.body)
+              : rawText;
+        return { ok: true, deleted: false, edited, verified, ratcheted: true, payload, text, kind };
+      }
+      return {
+        ok: true,
+        deleted: false,
+        edited,
+        verified,
+        ratcheted: true,
+        payload: { v: 1, kind: "text", body: rawText },
+        text: rawText,
+        kind: "text",
+      };
+    } catch {
+      return {
+        ok: false,
+        deleted: false,
+        edited,
+        verified: false,
+        sigVerified: verified,
+        payload: null,
+        text: "",
+        kind: "error",
+        error: "decryption_failed",
+      };
+    } finally {
+      if (ptBytes) zeroBytes(ptBytes);
+    }
+  }
+
   if (!(cek instanceof Uint8Array) || cek.byteLength !== AES_KEY_BYTES) {
     return {
       ok: false,
@@ -1735,21 +1962,6 @@ export async function decryptAndVerifyMessage({
       text: "",
       kind: "error",
       error: "missing_cek",
-    };
-  }
-  if (
-    (rawMessage.chain_index !== null && rawMessage.chain_index !== undefined) ||
-    (rawMessage.ratchet_header !== null && rawMessage.ratchet_header !== undefined)
-  ) {
-    return {
-      ok: false,
-      deleted: false,
-      edited,
-      verified: false,
-      payload: null,
-      text: "",
-      kind: "error",
-      error: "unsupported_ratchet_envelope",
     };
   }
 
@@ -2496,6 +2708,7 @@ export async function verifyReplicationLogEntry(
 // ---------------------------------------------------------------------------
 
 export {
+  applyTreeKemCommit,
   buildCekEnvelopeSigPayload,
   buildMerkleBatchSigPayload,
   buildMerkleProofs,

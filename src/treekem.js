@@ -938,3 +938,71 @@ export async function deriveTreekemCekForMember({
     if (currSecret) zeroBytes(currSecret);
   }
 }
+
+/**
+ * Apply a verified TreeKEM v2 commit against a member's local leaf state.
+ * Fails closed on invalid signature, channel mismatch, non-monotonic epoch,
+ * or removed leaf before returning the derived epoch CEK and updated tree state.
+ */
+export async function applyTreeKemCommit({
+  commitPayload,
+  leafState,
+  senderIkSigPub,
+  channelId = null,
+  verifySigFn = pqSigVerify,
+  kemDecapFn = pqKemDecapsulate,
+  kemPubFromPrivFn = null,
+} = {}) {
+  if (!leafState || typeof leafState !== "object") {
+    throw new TypeError("leafState must be an object containing ownLeafIdx and nodePrivs.");
+  }
+  const ownLeafIdx = leafState.ownLeafIdx;
+  const currentEpoch =
+    Number.isSafeInteger(leafState.epoch) && leafState.epoch >= 0 ? leafState.epoch : null;
+  const prevPrivs = toNodeKeyMap(leafState.nodePrivs);
+  const prevPubs = toNodeKeyMap(leafState.nodePubs);
+
+  const derived = await deriveTreekemCekForMember({
+    commitPayload,
+    ownLeafIdx,
+    nodePrivs: prevPrivs,
+    nodePubs: prevPubs,
+    senderIkSigPub,
+    channelId,
+    currentEpoch,
+    verifySigFn,
+    kemDecapFn,
+    kemPubFromPrivFn,
+  });
+
+  const nextPrivs = new Map();
+  for (const [k, v] of prevPrivs.entries()) {
+    nextPrivs.set(k, new Uint8Array(v));
+  }
+  for (const [k, v] of derived.newNodePrivs.entries()) {
+    const old = nextPrivs.get(k);
+    if (old) zeroBytes(old);
+    nextPrivs.set(k, v);
+  }
+
+  const nextPubs = new Map();
+  for (const [k, v] of prevPubs.entries()) {
+    nextPubs.set(k, new Uint8Array(v));
+  }
+  for (const [k, v] of derived.newNodePubs.entries()) {
+    nextPubs.set(k, v);
+  }
+
+  return {
+    cek: derived.cek,
+    nextLeafState: {
+      ownLeafIdx,
+      leafCount: commitPayload.leaf_count,
+      epoch: commitPayload.epoch,
+      nodePrivs: nextPrivs,
+      nodePubs: nextPubs,
+    },
+    matchedNodeIdx: derived.matchedNodeIdx,
+    matchedTargetNodeIdx: derived.matchedTargetNodeIdx,
+  };
+}

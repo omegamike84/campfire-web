@@ -75,6 +75,10 @@ export const PHASE15_WS_EVENTS = Object.freeze([
   "community_migration_announced",
 ]);
 
+export const PHASE16_WS_EVENTS = Object.freeze([
+  "treekem_commit",
+]);
+
 export const PHASE165_WS_EVENTS = Object.freeze([
   "dm_server_purged",
 ]);
@@ -113,6 +117,7 @@ export const KNOWN_WS_EVENTS = Object.freeze(
     ...PHASE14_WS_EVENTS,
     ...PHASE145_WS_EVENTS,
     ...PHASE15_WS_EVENTS,
+    ...PHASE16_WS_EVENTS,
   ]),
 );
 

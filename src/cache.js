@@ -24,6 +24,9 @@ const DEFAULT_DB_NAME = "campfire_e2ee_cache_v1";
 const STORE_NAME = "blobs";
 const DEFAULT_MAX_ENTRIES = 256;
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
+export const TOFU_PINS_CACHE_KEY = "tofu_pins_v1";
+export const DM_RATCHETS_CACHE_KEY = "dm_ratchets_v1";
+const HEX_SHA384_LOWER_RE = /^[0-9a-f]{96}$/;
 
 function normalizeRecord(record) {
   return {
@@ -328,5 +331,37 @@ export class EncryptedCache {
     }
     this._cryptoKey = null;
     this._wiped = true;
+  }
+
+  async saveTofuPins(pinsMapOrObj) {
+    const clean = Object.create(null);
+    const entries =
+      pinsMapOrObj instanceof Map
+        ? pinsMapOrObj.entries()
+        : pinsMapOrObj && typeof pinsMapOrObj === "object"
+          ? Object.entries(pinsMapOrObj)
+          : [];
+    for (const [rawKey, rawFp] of entries) {
+      const key = String(rawKey ?? "").trim();
+      const fp = String(rawFp ?? "").trim().toLowerCase();
+      if (!key || !HEX_SHA384_LOWER_RE.test(fp)) continue;
+      clean[key] = fp;
+    }
+    await this.setJson(TOFU_PINS_CACHE_KEY, clean);
+  }
+
+  async loadTofuPins() {
+    const raw = await this.getJson(TOFU_PINS_CACHE_KEY);
+    const out = new Map();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return out;
+    }
+    for (const [rawKey, rawFp] of Object.entries(raw)) {
+      const key = String(rawKey ?? "").trim();
+      const fp = String(rawFp ?? "").trim().toLowerCase();
+      if (!key || !HEX_SHA384_LOWER_RE.test(fp)) continue;
+      out.set(key, fp);
+    }
+    return out;
   }
 }

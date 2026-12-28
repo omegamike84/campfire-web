@@ -10,7 +10,7 @@
 
 import { ApiError, CampfireApiClient, constantTimeEqual, enforceSecurePeerUrl } from "./api.js";
 import { cropAvatarToCircularData } from "./avatar_crop.js";
-import { EncryptedCache } from "./cache.js";
+import { DM_RATCHETS_CACHE_KEY, EncryptedCache, TOFU_PINS_CACHE_KEY } from "./cache.js";
 import {
   buildMutualEdges,
   createConstellationViewport,
@@ -93,7 +93,12 @@ import {
   DISAPPEARING_TTL_OPTIONS,
   formatDisappearingTtlLabel,
   normalizeDisappearingTtl,
+  SpqrDoubleRatchet,
 } from "./ratchet.js";
+import {
+  applyTreeKemCommit,
+  verifyTreekemCommitSig,
+} from "./treekem.js";
 import { clearMarkdownCache, renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
 import {
   applyThemeToDocument,
@@ -1745,6 +1750,10 @@ function createEmptyE2eeState() {
     vaultDkKemPriv: null,
     vaultKey: null,
     cekKeyring: new Map(),
+    get channelCeks() {
+      return this.cekKeyring;
+    },
+    treekemLeafStates: new Map(),
     peerKeysByDeviceId: new Map(),
     peerKeysByUserId: new Map(),
     tofuFingerprints: new Map(),
@@ -1821,6 +1830,7 @@ export class CampfireApp {
     this._homeSession = null;
     this._e2ee = createEmptyE2eeState();
     this._homeE2ee = null;
+    this._dmRatchets = new Map();
     this._pqWorkerProvider = null;
     this._pqInitPromise = null;
     this._sessionEpoch = 0;
@@ -2001,6 +2011,7 @@ export class CampfireApp {
       communityRootLoading: false,
       communityRootError: "",
       communityIdCopied: false,
+      pinMismatches: [],
     };
     this._tabletopHost = null;
     this._tabletopCanvas = null;
@@ -2101,6 +2112,27 @@ export class CampfireApp {
         }
       }
       target.cekKeyring.clear();
+    }
+    if (target.treekemLeafStates instanceof Map) {
+      for (const ls of target.treekemLeafStates.values()) {
+        if (ls?.nodePrivs instanceof Map) {
+          for (const priv of ls.nodePrivs.values()) {
+            zeroBytes(priv);
+          }
+          ls.nodePrivs.clear();
+        }
+      }
+      target.treekemLeafStates.clear();
+    }
+    if (target === this._e2ee && this._dmRatchets instanceof Map) {
+      for (const ratchet of this._dmRatchets.values()) {
+        try {
+          ratchet?.wipe?.();
+        } catch {
+          // Ignore already-wiped ratchets.
+        }
+      }
+      this._dmRatchets.clear();
     }
     target.peerKeysByDeviceId?.clear?.();
     target.peerKeysByUserId?.clear?.();
@@ -3158,6 +3190,255 @@ export class CampfireApp {
       ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
     });
     await this.cache.purgeUnreadable();
+    await this._restoreTofuPinsFromCache();
+    await this._restoreDmRatchetsFromCache();
+  }
+
+  _setTofuPin(pinKey, fingerprintHex) {
+    const key = String(pinKey ?? "").trim();
+    const fp = String(fingerprintHex ?? "").trim().toLowerCase();
+    if (!key || !HEX_SHA384_LOWER_RE.test(fp)) return false;
+    this._e2ee.tofuFingerprints.set(key, fp);
+    if (Array.isArray(this.state.pinMismatches) && this.state.pinMismatches.length > 0) {
+      this.state.pinMismatches = this.state.pinMismatches.filter((m) => m.pinKey !== key);
+    }
+    void this._persistTofuPins();
+    return true;
+  }
+
+  async _persistTofuPins() {
+    if (!this.cache || this.cache._wiped || this._destroyed) return false;
+    try {
+      await this.cache.saveTofuPins(this._e2ee.tofuFingerprints);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async _restoreTofuPinsFromCache() {
+    if (!this.cache || this.cache._wiped || this._destroyed) return 0;
+    try {
+      const pins = await this.cache.loadTofuPins();
+      let restored = 0;
+      for (const [key, fp] of pins.entries()) {
+        if (!this._e2ee.tofuFingerprints.has(key)) {
+          this._e2ee.tofuFingerprints.set(key, fp);
+          restored += 1;
+        }
+      }
+      return restored;
+    } catch {
+      return 0;
+    }
+  }
+
+  _hasActiveDmRatchet(channelId) {
+    const normChId = String(channelId ?? "").trim().toLowerCase();
+    if (!normChId || !(this._dmRatchets instanceof Map)) return false;
+    const ratchet = this._dmRatchets.get(normChId);
+    return Boolean(ratchet && !ratchet._wiped && ratchet.canEncrypt);
+  }
+
+  getDmRatchet(channelId) {
+    const normChId = String(channelId ?? "").trim().toLowerCase();
+    if (!normChId || !(this._dmRatchets instanceof Map)) return null;
+    const ratchet = this._dmRatchets.get(normChId);
+    return ratchet && !ratchet._wiped ? ratchet : null;
+  }
+
+  async setDmRatchet(channelId, ratchet) {
+    const normChId = String(channelId ?? "").trim().toLowerCase();
+    if (!normChId) return false;
+    if (!(this._dmRatchets instanceof Map)) {
+      this._dmRatchets = new Map();
+    }
+    const existing = this._dmRatchets.get(normChId);
+    if (existing && existing !== ratchet) {
+      try {
+        existing.wipe?.();
+      } catch {
+        // Ignore already-wiped ratchet.
+      }
+    }
+    if (!ratchet) {
+      this._dmRatchets.delete(normChId);
+    } else {
+      this._dmRatchets.set(normChId, ratchet);
+    }
+    await this._persistDmRatchets();
+    return true;
+  }
+
+  async _persistDmRatchets() {
+    if (!this.cache || this.cache._wiped || this._destroyed) return false;
+    if (!(this._dmRatchets instanceof Map)) return false;
+    try {
+      const serialized = Object.create(null);
+      for (const [chId, ratchet] of this._dmRatchets.entries()) {
+        if (!ratchet || ratchet._wiped || typeof ratchet.exportState !== "function") continue;
+        serialized[chId] = ratchet.exportState();
+      }
+      if (Object.keys(serialized).length === 0) {
+        await this.cache.delete(DM_RATCHETS_CACHE_KEY);
+      } else {
+        await this.cache.setJson(DM_RATCHETS_CACHE_KEY, serialized);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async _restoreDmRatchetsFromCache() {
+    if (!this.cache || this.cache._wiped || this._destroyed) return 0;
+    try {
+      const raw = await this.cache.getJson(DM_RATCHETS_CACHE_KEY);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return 0;
+      let restored = 0;
+      for (const [chId, stateObj] of Object.entries(raw)) {
+        const normChId = String(chId ?? "").trim().toLowerCase();
+        if (!normChId || this._dmRatchets.has(normChId)) continue;
+        try {
+          const session = SpqrDoubleRatchet.importState(stateObj);
+          this._dmRatchets.set(normChId, session);
+          restored += 1;
+        } catch {
+          // Ignore malformed persisted ratchet entry (fail closed).
+        }
+      }
+      return restored;
+    } catch {
+      return 0;
+    }
+  }
+
+  _recordPinMismatch({ pinKey, kind = "peer", label = "", oldFingerprint, newFingerprint }) {
+    const key = String(pinKey ?? "").trim();
+    const oldFp = String(oldFingerprint ?? "").trim().toLowerCase();
+    const newFp = String(newFingerprint ?? "").trim().toLowerCase();
+    if (!key || !HEX_SHA384_LOWER_RE.test(oldFp) || !HEX_SHA384_LOWER_RE.test(newFp)) return null;
+    if (oldFp === newFp) return null;
+
+    const list = Array.isArray(this.state.pinMismatches) ? [...this.state.pinMismatches] : [];
+    const existingIdx = list.findIndex((m) => m.pinKey === key);
+    const prev = existingIdx >= 0 ? list[existingIdx] : null;
+    const preserveStep =
+      prev && prev.oldFingerprint === oldFp && prev.newFingerprint === newFp ? prev.step : 0;
+    const cleanLabel = sanitizeRemoteDisplay(
+      label || (kind === "server" ? key.replace(/^server:/, "") : key.slice(0, 12)),
+      64,
+    );
+    const entry = {
+      pinKey: key,
+      kind: kind === "server" ? "server" : "peer",
+      label: cleanLabel,
+      oldFingerprint: oldFp,
+      newFingerprint: newFp,
+      oldSafetyCode: formatFingerprint(oldFp, 4, 24),
+      newSafetyCode: formatFingerprint(newFp, 4, 24),
+      step: preserveStep,
+    };
+    if (existingIdx >= 0) {
+      list[existingIdx] = entry;
+    } else {
+      list.push(entry);
+    }
+    this.state.pinMismatches = list;
+    this.render(
+      RENDER_REGIONS.BANNERS | (this.state.modal === "pin_recovery" ? RENDER_REGIONS.MODAL : 0),
+    );
+    return entry;
+  }
+
+  verifyOrPinServerKey(domain, fingerprintHex) {
+    const cleanDomain = sanitizePeerDomain(domain || "");
+    const fp = String(fingerprintHex ?? "").trim().toLowerCase();
+    if (!cleanDomain || !HEX_SHA384_LOWER_RE.test(fp)) {
+      return { ok: false, mismatch: false, reason: "invalid_server_key" };
+    }
+    const pinKey = `server:${cleanDomain}`;
+    const pinned = this._e2ee.tofuFingerprints.get(pinKey);
+    if (pinned && pinned !== fp) {
+      this._recordPinMismatch({
+        pinKey,
+        kind: "server",
+        label: cleanDomain,
+        oldFingerprint: pinned,
+        newFingerprint: fp,
+      });
+      this.setNotice(
+        "danger",
+        `Safety key changed for server ${cleanDomain}. Connections are paused until you review and confirm it.`,
+      );
+      return { ok: false, mismatch: true, pinKey };
+    }
+    if (!pinned) {
+      this._setTofuPin(pinKey, fp);
+    }
+    return { ok: true, mismatch: false, pinKey };
+  }
+
+  beginPinRecovery(pinKey) {
+    const key = String(pinKey ?? "").trim();
+    if (!key || !Array.isArray(this.state.pinMismatches)) return false;
+    let found = false;
+    this.state.pinMismatches = this.state.pinMismatches.map((m) => {
+      if (m.pinKey === key) {
+        found = true;
+        return { ...m, step: 1 };
+      }
+      return m;
+    });
+    if (found) {
+      this.render(
+        RENDER_REGIONS.BANNERS | (this.state.modal === "pin_recovery" ? RENDER_REGIONS.MODAL : 0),
+      );
+    }
+    return found;
+  }
+
+  cancelPinRecovery(pinKey = null) {
+    if (!Array.isArray(this.state.pinMismatches)) return false;
+    const key = pinKey !== null && pinKey !== undefined ? String(pinKey).trim() : null;
+    this.state.pinMismatches = this.state.pinMismatches.map((m) =>
+      !key || m.pinKey === key ? { ...m, step: 0 } : m,
+    );
+    this.render(
+      RENDER_REGIONS.BANNERS | (this.state.modal === "pin_recovery" ? RENDER_REGIONS.MODAL : 0),
+    );
+    return true;
+  }
+
+  async confirmPinRecovery(pinKey) {
+    const key = String(pinKey ?? "").trim();
+    const list = Array.isArray(this.state.pinMismatches) ? this.state.pinMismatches : [];
+    const entry = list.find((m) => m.pinKey === key);
+    if (!entry) {
+      return { ok: false, error: "not_found" };
+    }
+    if (entry.step !== 1) {
+      return { ok: false, error: "confirmation_required" };
+    }
+    this._e2ee.tofuFingerprints.set(entry.pinKey, entry.newFingerprint);
+    this.state.pinMismatches = list.filter((m) => m.pinKey !== key);
+    await this._persistTofuPins();
+    if (this.state.pinMismatches.length === 0 && this.state.modal === "pin_recovery") {
+      this.state.modal = null;
+    }
+    this.setNotice(
+      "success",
+      entry.kind === "server"
+        ? `Saved safety key updated for server ${entry.label}.`
+        : `Saved safety key updated for ${entry.label}. New messages can now be checked.`,
+    );
+    this.render(RENDER_REGIONS.BANNERS | RENDER_REGIONS.MODAL);
+    return { ok: true, pinKey: entry.pinKey, fingerprint: entry.newFingerprint };
+  }
+
+  openPinRecoveryModal() {
+    this.state.modal = "pin_recovery";
+    this.render(RENDER_REGIONS.MODAL);
   }
 
   _stopToyTimerTick() {
@@ -3944,6 +4225,8 @@ export class CampfireApp {
       }
     } else if (frame.type === "community_migration_announced") {
       void this.handleCommunityMigrationAnnounced(payload);
+    } else if (frame.type === "treekem_commit") {
+      void this.handleTreekemCommit(payload);
     } else if (frame.type === "error") {
       const pending = this._pendingWsPosture;
       if (pending) {
@@ -4270,6 +4553,179 @@ export class CampfireApp {
       newApiBaseUrl: result.newApiBaseUrl,
       monotonicSeq: result.monotonicSeq,
       cachePurgeRequested,
+    };
+  }
+
+  async handleTreekemCommit(payload) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return { ok: false, reason: "invalid_payload" };
+    }
+    const commitPayload =
+      payload.commit && typeof payload.commit === "object" && !Array.isArray(payload.commit)
+        ? payload.commit
+        : payload;
+    const chId = String(commitPayload.channel_id ?? payload.channel_id ?? "").trim();
+    const senderDevId = String(commitPayload.sender_device_id ?? "").trim();
+    const epoch = Number(commitPayload.epoch);
+    if (
+      !chId ||
+      !senderDevId ||
+      !Number.isSafeInteger(epoch) ||
+      epoch < 1 ||
+      typeof commitPayload.sender_sig_b64 !== "string" ||
+      !commitPayload.sender_sig_b64
+    ) {
+      return { ok: false, reason: "invalid_commit_fields" };
+    }
+
+    const sessionEpoch = this._sessionEpoch;
+    const senderEntry = this._e2ee.peerKeysByDeviceId.get(senderDevId);
+    const pinnedFp = this._e2ee.tofuFingerprints.get(senderDevId);
+
+    // Fail closed if the sender key is pinned to a different fingerprint.
+    if (senderEntry?.ikSigPub && pinnedFp) {
+      const actualFp = await sha384Hex(senderEntry.ikSigPub);
+      if (sessionEpoch !== this._sessionEpoch) return { ok: false, reason: "session_changed" };
+      if (actualFp !== pinnedFp) {
+        this._recordPinMismatch({
+          pinKey: senderDevId,
+          kind: "peer",
+          label: senderEntry.username || senderDevId.slice(0, 12),
+          oldFingerprint: pinnedFp,
+          newFingerprint: actualFp,
+        });
+        return { ok: false, reason: "pinned_key_mismatch" };
+      }
+      const sigOk = await verifyTreekemCommitSig(commitPayload, senderEntry.ikSigPub, {
+        verifySigFn: pqSigVerify,
+      });
+      if (sessionEpoch !== this._sessionEpoch) return { ok: false, reason: "session_changed" };
+      if (!sigOk) {
+        return { ok: false, reason: "invalid_signature" };
+      }
+    } else {
+      // Unknown or unpinned sender key: do NOT apply live commit; fall back cleanly.
+      return this._fallbackSyncTreekemChannel(chId, commitPayload);
+    }
+
+    const leafState = this._e2ee.treekemLeafStates?.get(chId) ?? null;
+    if (leafState && typeof leafState === "object") {
+      let applied = null;
+      try {
+        applied = await applyTreeKemCommit({
+          commitPayload,
+          leafState,
+          senderIkSigPub: senderEntry.ikSigPub,
+          channelId: chId,
+          verifySigFn: pqSigVerify,
+          kemDecapFn: pqKemDecapsulate,
+        });
+        if (sessionEpoch !== this._sessionEpoch) {
+          zeroBytes(applied.cek);
+          return { ok: false, reason: "session_changed" };
+        }
+        this._setCek(chId, epoch, applied.cek);
+        this._e2ee.treekemLeafStates.set(chId, applied.nextLeafState);
+        this.state.channels = this.state.channels.map((c) =>
+          c.id === chId && epoch > (c.epoch ?? 0) ? { ...c, epoch } : c,
+        );
+        this.state.dms = this.state.dms.map((d) =>
+          d.channelId === chId && epoch > (d.epoch ?? 0) ? { ...d, epoch } : d,
+        );
+        return { ok: true, mode: "treekem_applied", channelId: chId, epoch };
+      } catch {
+        // Local leaf state may be behind or missing copath material; fall back cleanly.
+        return this._fallbackSyncTreekemChannel(chId, commitPayload);
+      } finally {
+        if (applied?.cek) zeroBytes(applied.cek);
+      }
+    }
+
+    return this._fallbackSyncTreekemChannel(chId, commitPayload);
+  }
+
+  async _fallbackSyncTreekemChannel(channelId, commitPayload = null) {
+    const chId = String(channelId ?? "").trim();
+    const sessionEpoch = this._sessionEpoch;
+    let syncedCommits = 0;
+
+    if (typeof this.api?.listChannelTreekemCommits === "function") {
+      try {
+        const currentLeaf = this._e2ee.treekemLeafStates?.get(chId) ?? null;
+        const sinceEpoch =
+          currentLeaf && Number.isSafeInteger(currentLeaf.epoch) && currentLeaf.epoch >= 1
+            ? currentLeaf.epoch + 1
+            : 1;
+        const res = await this.api.listChannelTreekemCommits(chId, { sinceEpoch });
+        if (sessionEpoch !== this._sessionEpoch) {
+          return { ok: false, reason: "session_changed" };
+        }
+        const commits = Array.isArray(res)
+          ? res
+          : Array.isArray(res?.commits)
+            ? res.commits
+            : Array.isArray(res?.items)
+              ? res.items
+              : [];
+        syncedCommits = commits.length;
+        if (currentLeaf && commits.length > 0) {
+          let activeLeaf = currentLeaf;
+          for (const c of commits) {
+            if (!c || typeof c !== "object") continue;
+            const sDev = String(c.sender_device_id ?? "").trim();
+            const sEntry = this._e2ee.peerKeysByDeviceId.get(sDev);
+            const sPin = this._e2ee.tofuFingerprints.get(sDev);
+            if (!sEntry?.ikSigPub || !sPin) continue;
+            const sFp = await sha384Hex(sEntry.ikSigPub);
+            if (sessionEpoch !== this._sessionEpoch) {
+              return { ok: false, reason: "session_changed" };
+            }
+            if (sFp !== sPin) continue;
+            let applied = null;
+            try {
+              applied = await applyTreeKemCommit({
+                commitPayload: c,
+                leafState: activeLeaf,
+                senderIkSigPub: sEntry.ikSigPub,
+                channelId: chId,
+                verifySigFn: pqSigVerify,
+                kemDecapFn: pqKemDecapsulate,
+              });
+              if (sessionEpoch !== this._sessionEpoch) {
+                zeroBytes(applied.cek);
+                return { ok: false, reason: "session_changed" };
+              }
+              this._setCek(chId, Number(c.epoch), applied.cek);
+              activeLeaf = applied.nextLeafState;
+              this._e2ee.treekemLeafStates.set(chId, activeLeaf);
+            } catch {
+              // Stop sequential replay and rely on pairwise envelope fallback below.
+              break;
+            } finally {
+              if (applied?.cek) zeroBytes(applied.cek);
+            }
+          }
+        }
+      } catch {
+        // Fall through to pairwise envelope sync.
+      }
+    }
+
+    const targetEpoch = Number(commitPayload?.epoch ?? 0);
+    const hasTargetCek = targetEpoch >= 1 ? Boolean(this._getCek(chId, targetEpoch)) : false;
+    if (!hasTargetCek) {
+      if (typeof this._refreshChannelEnvelopesAndMessages === "function") {
+        await this._refreshChannelEnvelopesAndMessages(chId).catch(() => {});
+      } else if (typeof this._hydrateChannelKeysAndCek === "function") {
+        await this._hydrateChannelKeysAndCek(chId, { force: true }).catch(() => {});
+      }
+    }
+    return {
+      ok: true,
+      mode: "fallback_sync",
+      channelId: chId,
+      epoch: targetEpoch >= 1 ? targetEpoch : null,
+      syncedCommits,
     };
   }
 
@@ -6602,10 +7058,17 @@ export class CampfireApp {
         const pinned = this._e2ee.tofuFingerprints.get(devId);
         if (pinned && pinned !== fp) {
           tofuMismatchDetected = true;
+          this._recordPinMismatch({
+            pinKey: devId,
+            kind: "peer",
+            label: item.username || devId.slice(0, 12),
+            oldFingerprint: pinned,
+            newFingerprint: fp,
+          });
           continue;
         }
         if (!pinned) {
-          this._e2ee.tofuFingerprints.set(devId, fp);
+          this._setTofuPin(devId, fp);
         }
 
         const entry = {
@@ -6656,7 +7119,7 @@ export class CampfireApp {
       if (tofuMismatchDetected) {
         this.setNotice(
           "warning",
-          "Warning: One or more peer device identity keys changed (TOFU fingerprint mismatch) and were rejected.",
+          "Warning: A contact's device safety key changed and was blocked until you review and confirm it.",
         );
       }
 
@@ -6770,10 +7233,17 @@ export class CampfireApp {
       const pinned = this._e2ee.tofuFingerprints.get(devId);
       if (pinned && pinned !== fp) {
         tofuMismatchDetected = true;
+        this._recordPinMismatch({
+          pinKey: devId,
+          kind: "peer",
+          label: item.username || devId.slice(0, 12),
+          oldFingerprint: pinned,
+          newFingerprint: fp,
+        });
         continue;
       }
       if (!pinned) {
-        this._e2ee.tofuFingerprints.set(devId, fp);
+        this._setTofuPin(devId, fp);
       }
 
       const env = await wrapCekEnvelope({
@@ -6791,7 +7261,7 @@ export class CampfireApp {
     if (tofuMismatchDetected) {
       this.setNotice(
         "warning",
-        "Warning: One or more recipient device identity keys changed (TOFU fingerprint mismatch) and were excluded from CEK wrapping.",
+        "Warning: A contact's device safety key changed and was skipped when sharing new keys until you review and confirm it.",
       );
     }
 
@@ -6861,10 +7331,19 @@ export class CampfireApp {
     const hasSig =
       rawSig !== null && rawSig !== undefined && typeof rawSig === "string" && rawSig.length > 0;
     const cek = this._getCek(channelId, Number(rawMessage.epoch));
+    const dmRatchet = isDirect1to1Dm ? this.getDmRatchet(normChId) : null;
+    const hasRatchetEnvelope =
+      (rawMessage.chain_index !== null && rawMessage.chain_index !== undefined) ||
+      (rawMessage.ratchet_header !== null && rawMessage.ratchet_header !== undefined);
+    const canTryRatchet = Boolean(isDirect1to1Dm && dmRatchet && hasRatchetEnvelope);
     const senderEntry = baseMsg.sender_device_id
       ? this._e2ee.peerKeysByDeviceId.get(baseMsg.sender_device_id)
       : null;
-    if ((!cek || (hasSig && !senderEntry?.ikSigPub)) || (!hasSig && isDirect1to1Dm && !senderEntry?.ikSigPub)) {
+    if (
+      (!canTryRatchet && !cek) ||
+      (hasSig && !senderEntry?.ikSigPub) ||
+      (!canTryRatchet && !hasSig && isDirect1to1Dm && !senderEntry?.ikSigPub)
+    ) {
       return {
         ...baseMsg,
         ok: false,
@@ -6891,6 +7370,7 @@ export class CampfireApp {
         cek,
         senderIkSigPub: senderEntry?.ikSigPub ?? null,
         allowDeniable1to1: isDirect1to1Dm,
+        dmRatchet: canTryRatchet ? dmRatchet : null,
       });
     } catch {
       return {
@@ -6900,6 +7380,9 @@ export class CampfireApp {
         decryptError: "decrypt_failed",
         text: "[Encrypted message — decryption failed]",
       };
+    }
+    if (res?.ok && res.ratcheted) {
+      void this._persistDmRatchets();
     }
     if (
       res?.ok &&
@@ -8781,6 +9264,7 @@ export class CampfireApp {
 
       if (cacheCryptoKey) {
         await this.initEncryptedCache({ cryptoKey: cacheCryptoKey });
+        await this._persistTofuPins();
       }
       await this.enterWorkspace({
         user: session.user,
@@ -9172,6 +9656,7 @@ export class CampfireApp {
     }
     this.state.communityRootError = "";
     this.state.communityIdCopied = false;
+    this.state.pinMismatches = [];
     if (this._communityIdCopiedTimer) {
       clearTimeout(this._communityIdCopiedTimer);
       this._communityIdCopiedTimer = null;
@@ -9382,8 +9867,11 @@ export class CampfireApp {
 
     if (!this.state.demoMode && this._e2ee.ikSigPriv && this._e2ee.deviceId) {
       const chId = this.state.activeChannelId;
+      const isDirect1to1 = this._isDirect1to1Dm(chId);
+      const hasActiveRatchet = isDirect1to1 && this._hasActiveDmRatchet(chId);
+      const dmRatchet = hasActiveRatchet ? this.getDmRatchet(chId) : null;
       const latest = this._getLatestCek(chId);
-      if (!latest) {
+      if (!latest && !hasActiveRatchet) {
         this.setNotice(
           "warning",
           "No channel encryption key (CEK) available yet — waiting for PQ key envelope.",
@@ -9392,22 +9880,29 @@ export class CampfireApp {
       }
       try {
         const messageId = generateClientUuid();
-        const isDeniable = Boolean(this.state.deniableDmV1Enabled && this._isDirect1to1Dm(chId));
+        const epochToUse = latest?.epoch ?? 1;
+        const isDeniable = Boolean(
+          this.state.deniableDmV1Enabled && isDirect1to1 && hasActiveRatchet,
+        );
         const envelope = await encryptChannelMessage({
           channelId: chId,
           messageId,
           authorId: this.state.user?.id,
           senderDeviceId: this._e2ee.deviceId,
-          epoch: latest.epoch,
+          epoch: epochToUse,
           replyToId: null,
           payloadObj: { v: 1, kind: "text", body: displayText },
-          cek: latest.cek,
+          cek: latest?.cek ?? null,
           ikSigPriv: this._e2ee.ikSigPriv,
           messageType: "default",
           attachmentIds: [],
           deniable: isDeniable,
           pad: true,
+          dmRatchet,
         });
+        if (hasActiveRatchet) {
+          await this._persistDmRatchets();
+        }
         const sent = await this.api.sendMessage(chId, envelope);
         const list = this.state.messagesByChannel[chId] ?? [];
         const sentId = String(sent?.id || messageId);
@@ -9424,7 +9919,7 @@ export class CampfireApp {
                 channel_id: chId,
                 author_id: String(this.state.user?.id || ""),
                 sender_device_id: this._e2ee.deviceId,
-                epoch: latest.epoch,
+                epoch: epochToUse,
                 author: this.state.user?.username || "you",
                 isBot: false,
                 time: formatMessageTime(sent?.created_at) || `${hh}:${mm}`,
@@ -9484,7 +9979,11 @@ export class CampfireApp {
       return null;
     }
     try {
-      const isDeniable = Boolean(this.state.deniableDmV1Enabled && this._isDirect1to1Dm(chId));
+      const isDeniable = Boolean(
+        this.state.deniableDmV1Enabled &&
+          this._isDirect1to1Dm(chId) &&
+          this._hasActiveDmRatchet(chId),
+      );
       const payload = await encryptMessageEdit({
         channelId: chId,
         messageId: msgId,
@@ -10718,6 +11217,80 @@ export class CampfireApp {
           },
           ["Decline"],
         ),
+      ]),
+    ]);
+  }
+
+  _buildPinRecoveryCard(entry) {
+    const who =
+      entry.kind === "server"
+        ? `server ${entry.label}`
+        : `${entry.label}'s device`;
+    const actionRow =
+      entry.step === 1
+        ? el("div", { className: "row-inline" }, [
+            el(
+              "button",
+              {
+                type: "button",
+                className: "primary danger",
+                onClick: () => {
+                  void this.confirmPinRecovery(entry.pinKey);
+                },
+              },
+              ["Confirm: Replace Saved Key"],
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                onClick: () => this.cancelPinRecovery(entry.pinKey),
+              },
+              ["Cancel"],
+            ),
+          ])
+        : el("div", { className: "row-inline" }, [
+            el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                onClick: () => this.beginPinRecovery(entry.pinKey),
+              },
+              ["Forget Old Pin & Trust New Key"],
+            ),
+          ]);
+    return el("div", { className: "field pin-recovery-card" }, [
+      el("div", { className: "muted" }, [
+        `The safety key for ${who} changed. New messages and shared keys stay paused until you compare both Safety Codes and confirm twice.`,
+      ]),
+      el("div", { className: "field" }, [
+        el("span", { className: "muted" }, ["Previous Safety Code"]),
+        el("div", { className: "fingerprint-box" }, [entry.oldSafetyCode]),
+      ]),
+      el("div", { className: "field" }, [
+        el("span", { className: "muted" }, ["New Safety Code"]),
+        el("div", { className: "fingerprint-box" }, [entry.newSafetyCode]),
+      ]),
+      actionRow,
+    ]);
+  }
+
+  renderPinMismatchBanner() {
+    const list = Array.isArray(this.state.pinMismatches) ? this.state.pinMismatches : [];
+    if (list.length === 0) return null;
+    const entry = list[0];
+    const who =
+      entry.kind === "server"
+        ? `server ${entry.label}`
+        : `${entry.label}'s device`;
+    return el("div", { className: "banner danger pin-mismatch-banner", role: "alert" }, [
+      el("div", { className: "field" }, [
+        el("strong", {}, [
+          `Safety key changed for ${who}. Everything stays blocked until you confirm.`,
+        ]),
+        this._buildPinRecoveryCard(entry),
       ]),
     ]);
   }
@@ -12675,6 +13248,22 @@ export class CampfireApp {
           ]),
         ];
       }
+    } else if (this.state.modal === "pin_recovery") {
+      title = "Safety Key Changed";
+      const list = Array.isArray(this.state.pinMismatches) ? this.state.pinMismatches : [];
+      body = list.length > 0
+        ? [
+            ...list.map((entry) => this._buildPinRecoveryCard(entry)),
+            el("div", { className: "row-inline" }, [
+              el("button", { className: "ghost", onClick: close }, ["Close"]),
+            ]),
+          ]
+        : [
+            el("div", { className: "muted" }, ["All saved safety keys are up to date."]),
+            el("div", { className: "row-inline" }, [
+              el("button", { className: "primary", onClick: close }, ["Done"]),
+            ]),
+          ];
     } else if (this.state.modal === "profile") {
       title = "Profile & Avatar";
       const fileInput = el("input", {
@@ -14239,8 +14828,9 @@ export class CampfireApp {
     const pqBanner = this.renderPqBanner();
     const guestBanner = this.renderGuestBanner();
     const dmCallBanner = this.renderIncomingDmCallBanner();
+    const pinBanner = this.renderPinMismatchBanner();
     const noticeBanner = this.renderNoticeBanner();
-    replaceChildrenSafe(this._shell.bannersHost, [pqBanner, guestBanner, dmCallBanner, noticeBanner]);
+    replaceChildrenSafe(this._shell.bannersHost, [pqBanner, guestBanner, dmCallBanner, pinBanner, noticeBanner]);
   }
 
   _patchSidebar() {

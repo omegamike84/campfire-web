@@ -17,6 +17,13 @@
  * Zero Node-only imports, zero DOM sinks, zero hardcoded hex literals.
  */
 
+import {
+  isPqAvailable,
+  pqKemDecapsulate,
+  pqKemEncapsulate,
+  pqKemKeypair,
+} from "./crypto.js";
+
 export const PQC_RATCHET_PROTOCOL = "campfire-pqc-ratchet-v1";
 export const SENDER_CHAIN_INIT_PREFIX = "campfire-sender-chain-v1|";
 export const MSG_RATCHET_STEP_INFO = "campfire-msg-ratchet-v1";
@@ -804,4 +811,763 @@ export class SenderChainRatchet {
 
 export function decodeRatchetPlaintext(bytes) {
   return textDecoder.decode(bytes);
+}
+
+// ---------------------------------------------------------------------------
+// SpqrDoubleRatchet (1:1 DM Hybrid X25519 + ML-KEM-768 Double Ratchet)
+// ---------------------------------------------------------------------------
+
+function bytesToHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function decodeBase64Any(b64, name) {
+  if (typeof b64 !== "string" || !b64) {
+    throw new RatchetError(`${name} must be a non-empty base64 string`);
+  }
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function isKemProviderAvailable() {
+  return Boolean(activeRatchetPqProvider) || isPqAvailable();
+}
+
+async function spqrKemKeygen() {
+  if (activeRatchetPqProvider) {
+    const kp = await activeRatchetPqProvider.mlkemKeygen();
+    return {
+      publicKey: new Uint8Array(kp.publicKey ?? kp.pub),
+      secretKey: new Uint8Array(kp.secretKey ?? kp.priv),
+    };
+  }
+  if (isPqAvailable()) {
+    const kp = await pqKemKeypair();
+    return {
+      publicKey: new Uint8Array(kp.publicKey),
+      secretKey: new Uint8Array(kp.secretKey),
+    };
+  }
+  throw new RatchetPqUnavailableError();
+}
+
+async function spqrKemEncapsulate(peerKemPub) {
+  if (activeRatchetPqProvider) {
+    const res = await activeRatchetPqProvider.mlkemEncapsulate(peerKemPub);
+    return {
+      ciphertext: new Uint8Array(res.ciphertext ?? res.ct),
+      sharedSecret: new Uint8Array(res.sharedSecret ?? res.ss),
+    };
+  }
+  if (isPqAvailable()) {
+    const res = await pqKemEncapsulate(peerKemPub);
+    return {
+      ciphertext: new Uint8Array(res.ciphertext),
+      sharedSecret: new Uint8Array(res.sharedSecret),
+    };
+  }
+  throw new RatchetPqUnavailableError();
+}
+
+async function spqrKemDecapsulate(ciphertext, secretKey, publicKey = null) {
+  if (activeRatchetPqProvider) {
+    const ss = await activeRatchetPqProvider.mlkemDecapsulate(ciphertext, secretKey);
+    return new Uint8Array(ss);
+  }
+  if (isPqAvailable()) {
+    const ss = await pqKemDecapsulate(ciphertext, secretKey, publicKey);
+    return new Uint8Array(ss);
+  }
+  throw new RatchetPqUnavailableError();
+}
+
+export function buildSpqrAad(
+  channelId,
+  objUuid,
+  authorId,
+  epoch,
+  senderDeviceId,
+  chainIndex,
+  dhPubB64,
+  replyToId = null,
+) {
+  const ch = normId(channelId, "channel_id");
+  const obj = normId(objUuid, "obj_uuid");
+  const auth = normId(authorId, "author_id");
+  const ep = strictInt(epoch, "epoch", 1);
+  const dev = normId(senderDeviceId, "sender_device_id");
+  const idx = strictInt(chainIndex, "chain_index", 0);
+  const dh = typeof dhPubB64 === "string" ? dhPubB64.trim() : "";
+  if (!dh || dh.includes("|")) {
+    throw new RatchetError("dh_pub_b64 must be a non-empty base64 string without '|'");
+  }
+  const rep = replyToId ? normId(replyToId, "reply_to_id", true) : "";
+  return concatBytes(
+    utf8Encode(SPQR_AAD_PREFIX),
+    utf8Encode(`${ch}|${obj}|${auth}|${ep}|${dev}|${idx}|${dh}|${rep}`),
+  );
+}
+
+export class SpqrDoubleRatchet {
+  constructor({
+    channelId,
+    role = "initiator",
+    rootKey,
+    dhSendPriv,
+    dhSendPub,
+    dhRecvPub = null,
+    sendChainKey = null,
+    recvChainKey = null,
+    kemSendPriv = null,
+    kemSendPub = null,
+    kemRecvPub = null,
+    sendCount = 0,
+    recvCount = 0,
+    prevSendCount = 0,
+    messagesSinceKem = 0,
+    activeSendKemCtB64 = null,
+    activeSendPqAt = null,
+    recvPqAppliedAt = null,
+    seenDhPubs = null,
+    skippedKeys = null,
+  } = {}) {
+    this.channelId = normId(channelId, "channel_id");
+    this.role = role === "responder" ? "responder" : "initiator";
+    this._rootKey = cloneBytes(requireBytes(rootKey, KEY_LEN, "root_key"));
+    this._dhSendPriv = cloneBytes(requireBytes(dhSendPriv, X25519_KEY_LEN, "dh_send_priv"));
+    this._dhSendPub = cloneBytes(requireBytes(dhSendPub, X25519_KEY_LEN, "dh_send_pub"));
+    this._dhRecvPub = dhRecvPub ? cloneBytes(requireBytes(dhRecvPub, X25519_KEY_LEN, "dh_recv_pub")) : null;
+    this._sendChainKey = sendChainKey ? cloneBytes(requireBytes(sendChainKey, KEY_LEN, "send_chain_key")) : null;
+    this._recvChainKey = recvChainKey ? cloneBytes(requireBytes(recvChainKey, KEY_LEN, "recv_chain_key")) : null;
+    this._kemSendPriv = kemSendPriv instanceof Uint8Array ? cloneBytes(kemSendPriv) : null;
+    this._kemSendPub = kemSendPub instanceof Uint8Array ? cloneBytes(kemSendPub) : null;
+    this._kemRecvPub = kemRecvPub instanceof Uint8Array ? cloneBytes(kemRecvPub) : null;
+    this.sendCount = strictInt(sendCount, "send_count", 0);
+    this.recvCount = strictInt(recvCount, "recv_count", 0);
+    this.prevSendCount = strictInt(prevSendCount, "prev_send_count", 0);
+    this.messagesSinceKem = strictInt(messagesSinceKem, "messages_since_kem", 0);
+    this._activeSendKemCtB64 = typeof activeSendKemCtB64 === "string" && activeSendKemCtB64 ? activeSendKemCtB64 : null;
+    this._activeSendPqAt =
+      Number.isInteger(activeSendPqAt) && activeSendPqAt >= 0 ? activeSendPqAt : null;
+    this._recvPqAppliedAt =
+      Number.isInteger(recvPqAppliedAt) && recvPqAppliedAt >= 0 ? recvPqAppliedAt : null;
+    this._seenDhPubs = new Set(Array.isArray(seenDhPubs) ? seenDhPubs.map(String) : []);
+    this._skippedKeys = new Map();
+    this._wiped = false;
+
+    if (skippedKeys) {
+      const entries =
+        skippedKeys instanceof Map
+          ? [...skippedKeys.entries()]
+          : Object.entries(skippedKeys);
+      if (entries.length > MAX_SKIPPED_CHAIN_KEYS) {
+        this.wipe();
+        throw new SkippedKeyLimitError(
+          `skippedKeys count ${entries.length} exceeds MAX_SKIPPED_CHAIN_KEYS (${MAX_SKIPPED_CHAIN_KEYS})`,
+        );
+      }
+      for (const [k, v] of entries) {
+        this._skippedKeys.set(String(k), cloneBytes(requireBytes(v, KEY_LEN, "skipped_message_key")));
+      }
+    }
+  }
+
+  static async initInitiator({
+    channelId,
+    sharedSecret,
+    remoteDhPub,
+    remoteKemPub = null,
+    localDhKeypair = null,
+    localKemKeypair = null,
+  } = {}) {
+    requireBytes(sharedSecret, KEY_LEN, "shared_secret");
+    requireBytes(remoteDhPub, X25519_KEY_LEN, "remote_dh_pub");
+    const dhKp = localDhKeypair ?? (await x25519Keygen());
+    let kemKp = localKemKeypair ?? null;
+    if (!kemKp && isKemProviderAvailable()) {
+      kemKp = await spqrKemKeygen();
+    }
+    const dhOut = await x25519Dh(dhKp.privateKey, remoteDhPub);
+    let step = null;
+    try {
+      step = await spqrDhRatchetStep(sharedSecret, dhOut);
+      return new SpqrDoubleRatchet({
+        channelId,
+        role: "initiator",
+        rootKey: step.nextRootKey,
+        dhSendPriv: dhKp.privateKey,
+        dhSendPub: dhKp.publicKey,
+        dhRecvPub: remoteDhPub,
+        sendChainKey: step.newChainKey,
+        recvChainKey: null,
+        kemSendPriv: kemKp?.secretKey ?? null,
+        kemSendPub: kemKp?.publicKey ?? null,
+        kemRecvPub: remoteKemPub ?? null,
+      });
+    } finally {
+      zeroize(dhOut);
+      if (step) {
+        zeroize(step.nextRootKey);
+        zeroize(step.newChainKey);
+      }
+      if (!localDhKeypair) zeroize(dhKp.privateKey);
+      if (!localKemKeypair && kemKp?.secretKey) zeroize(kemKp.secretKey);
+    }
+  }
+
+  static initResponder({
+    channelId,
+    sharedSecret,
+    localDhPriv,
+    localDhPub,
+    localKemPriv = null,
+    localKemPub = null,
+  } = {}) {
+    return new SpqrDoubleRatchet({
+      channelId,
+      role: "responder",
+      rootKey: sharedSecret,
+      dhSendPriv: localDhPriv,
+      dhSendPub: localDhPub,
+      dhRecvPub: null,
+      sendChainKey: null,
+      recvChainKey: null,
+      kemSendPriv: localKemPriv,
+      kemSendPub: localKemPub,
+      kemRecvPub: null,
+    });
+  }
+
+  _ensureAlive() {
+    if (this._wiped) {
+      throw new RatchetError("SpqrDoubleRatchet has been wiped");
+    }
+  }
+
+  get canEncrypt() {
+    return Boolean(!this._wiped && this._sendChainKey && this._dhRecvPub);
+  }
+
+  get skippedKeyCount() {
+    return this._skippedKeys.size;
+  }
+
+  get localDhPub() {
+    this._ensureAlive();
+    return cloneBytes(this._dhSendPub);
+  }
+
+  get localKemPub() {
+    this._ensureAlive();
+    return this._kemSendPub ? cloneBytes(this._kemSendPub) : null;
+  }
+
+  _evictSkippedOverflow() {
+    while (this._skippedKeys.size > MAX_SKIPPED_CHAIN_KEYS) {
+      const oldestKey = this._skippedKeys.keys().next().value;
+      if (oldestKey === undefined) break;
+      const evicted = this._skippedKeys.get(oldestKey);
+      this._skippedKeys.delete(oldestKey);
+      if (evicted) zeroize(evicted);
+    }
+  }
+
+  async encryptNext(
+    objUuid,
+    authorId,
+    plaintext,
+    {
+      epoch = 1,
+      senderDeviceId = "device",
+      replyToId = null,
+      nonce = null,
+      forceKemStep = false,
+    } = {},
+  ) {
+    this._ensureAlive();
+    if (!this._sendChainKey || !this._dhRecvPub) {
+      throw new RatchetError("SpqrDoubleRatchet sending chain is not initialized yet");
+    }
+
+    const idx = this.sendCount;
+    const shouldKemStep = Boolean(
+      (forceKemStep || this.messagesSinceKem >= SPQR_KEM_INTERVAL) &&
+        this._kemRecvPub &&
+        isKemProviderAvailable(),
+    );
+
+    let workingChainKey = cloneBytes(this._sendChainKey);
+    let nextKemCtB64 = this._activeSendKemCtB64;
+    let nextPqAt = this._activeSendPqAt;
+    let nextMessagesSinceKem = this.messagesSinceKem;
+    let pqResult = null;
+    let kemSs = null;
+    let chainStep = null;
+
+    try {
+      if (shouldKemStep) {
+        const enc = await spqrKemEncapsulate(this._kemRecvPub);
+        kemSs = enc.sharedSecret;
+        pqResult = await spqrPqRatchetStep(workingChainKey, kemSs);
+        zeroize(workingChainKey);
+        workingChainKey = pqResult.newChainKey;
+        zeroize(pqResult.nextRootKey);
+        nextKemCtB64 = encodeBase64(enc.ciphertext);
+        nextPqAt = idx;
+        nextMessagesSinceKem = 0;
+      }
+
+      const dhPubB64 = encodeBase64(this._dhSendPub);
+      const aad = buildSpqrAad(
+        this.channelId,
+        objUuid,
+        authorId,
+        epoch,
+        senderDeviceId,
+        idx,
+        dhPubB64,
+        replyToId,
+      );
+      const iv = nonce
+        ? cloneBytes(requireBytes(nonce, NONCE_LEN, "nonce"))
+        : globalThis.crypto.getRandomValues(new Uint8Array(NONCE_LEN));
+
+      chainStep = await spqrChainStep(workingChainKey);
+      const ciphertext = await aeadEncrypt(chainStep.messageKey, iv, plaintext, aad);
+
+      zeroize(this._sendChainKey);
+      this._sendChainKey = chainStep.nextChainKey;
+      chainStep.nextChainKey = null;
+      this.sendCount = idx + 1;
+      this.messagesSinceKem = shouldKemStep ? 1 : nextMessagesSinceKem + 1;
+      this._activeSendKemCtB64 = nextKemCtB64;
+      this._activeSendPqAt = nextPqAt;
+
+      const ratchetHeader = {
+        v: 1,
+        dh_pub_b64: dhPubB64,
+        pn: this.prevSendCount,
+        kem_pub_b64: this._kemSendPub ? encodeBase64(this._kemSendPub) : null,
+        kem_ciphertext_b64: nextKemCtB64,
+        pq_at: nextPqAt,
+      };
+      return {
+        channelId: this.channelId,
+        chainIndex: idx,
+        nonce: iv,
+        ciphertext,
+        aad,
+        ratchetHeader,
+      };
+    } finally {
+      zeroize(workingChainKey);
+      if (kemSs) zeroize(kemSs);
+      if (chainStep?.messageKey) zeroize(chainStep.messageKey);
+      if (chainStep?.nextChainKey) zeroize(chainStep.nextChainKey);
+    }
+  }
+
+  async decryptAt(
+    chainIndex,
+    objUuid,
+    authorId,
+    epoch,
+    senderDeviceId,
+    nonce,
+    ciphertext,
+    ratchetHeader,
+    { replyToId = null } = {},
+  ) {
+    this._ensureAlive();
+    const idx = strictInt(chainIndex, "chain_index", 0);
+    requireBytes(nonce, NONCE_LEN, "nonce");
+    if (!ratchetHeader || typeof ratchetHeader !== "object" || Array.isArray(ratchetHeader)) {
+      throw new RatchetError("Invalid SPQR ratchet_header");
+    }
+    const dhPubB64 = typeof ratchetHeader.dh_pub_b64 === "string" ? ratchetHeader.dh_pub_b64.trim() : "";
+    const remoteDhPub = decodeBase64(dhPubB64, X25519_KEY_LEN, "ratchet_header.dh_pub_b64");
+    const remoteDhHex = bytesToHex(remoteDhPub);
+    const pn = strictInt(ratchetHeader.pn ?? 0, "ratchet_header.pn", 0);
+    const headerKemCtB64 =
+      typeof ratchetHeader.kem_ciphertext_b64 === "string" && ratchetHeader.kem_ciphertext_b64.length > 0
+        ? ratchetHeader.kem_ciphertext_b64.trim()
+        : null;
+    const headerKemPubB64 =
+      typeof ratchetHeader.kem_pub_b64 === "string" && ratchetHeader.kem_pub_b64.length > 0
+        ? ratchetHeader.kem_pub_b64.trim()
+        : null;
+    const headerPqAt =
+      ratchetHeader.pq_at !== null && ratchetHeader.pq_at !== undefined
+        ? strictInt(ratchetHeader.pq_at, "ratchet_header.pq_at", 0)
+        : null;
+
+    const aad = buildSpqrAad(
+      this.channelId,
+      objUuid,
+      authorId,
+      epoch,
+      senderDeviceId,
+      idx,
+      dhPubB64,
+      replyToId,
+    );
+
+    // 1. Check skipped-key cache first (out-of-order delivery across current or previous chains).
+    const skipMapKey = `${remoteDhHex}:${idx}`;
+    const cachedMk = this._skippedKeys.get(skipMapKey);
+    if (cachedMk) {
+      const plaintext = await aeadDecrypt(cachedMk, nonce, ciphertext, aad);
+      this._skippedKeys.delete(skipMapKey);
+      zeroize(cachedMk);
+      return plaintext;
+    }
+
+    const currentRecvHex = this._dhRecvPub ? bytesToHex(this._dhRecvPub) : null;
+    const isNewDh = remoteDhHex !== currentRecvHex;
+
+    if (isNewDh) {
+      if (this._seenDhPubs.has(remoteDhHex)) {
+        throw new ReplayOrExpiredKeyError(
+          "Received message for an already-rotated SPQR ratchet key with no cached skipped key",
+        );
+      }
+
+      // Stage old-chain skipped keys up to pn (do not mutate state until AEAD succeeds).
+      const stagedOldSkipped = new Map();
+      let oldTempCk = this._recvChainKey ? cloneBytes(this._recvChainKey) : null;
+      let dhIn = null;
+      let dhOut = null;
+      let dhStep = null;
+      let pqStep = null;
+      let kemSs = null;
+      let tempRecvCk = null;
+      let newSendDh = null;
+      let sendDhSecret = null;
+      let sendDhStep = null;
+      const stagedNewSkipped = new Map();
+      let targetMk = null;
+      let appliedPqAt = null;
+
+      try {
+        if (oldTempCk && currentRecvHex && pn > this.recvCount) {
+          const oldSkip = pn - this.recvCount;
+          if (oldSkip > MAX_SKIPPED_CHAIN_KEYS) {
+            throw new SkippedKeyLimitError(
+              `Cannot skip ${oldSkip} keys from previous chain (max ${MAX_SKIPPED_CHAIN_KEYS})`,
+            );
+          }
+          for (let cursor = this.recvCount; cursor < pn; cursor += 1) {
+            const st = await spqrChainStep(oldTempCk);
+            zeroize(oldTempCk);
+            oldTempCk = st.nextChainKey;
+            stagedOldSkipped.set(`${currentRecvHex}:${cursor}`, st.messageKey);
+          }
+        }
+
+        if (idx > MAX_SKIPPED_CHAIN_KEYS) {
+          throw new SkippedKeyLimitError(
+            `Cannot skip ${idx} keys in new chain (max ${MAX_SKIPPED_CHAIN_KEYS})`,
+          );
+        }
+
+        dhIn = await x25519Dh(this._dhSendPriv, remoteDhPub);
+        dhStep = await spqrDhRatchetStep(this._rootKey, dhIn);
+        let nextRootKey = dhStep.nextRootKey;
+        tempRecvCk = dhStep.newChainKey;
+
+        // If header carries a DH-turn PQ ciphertext (pq_at === null), mix into rootKey immediately.
+        if (headerKemCtB64 && headerPqAt === null) {
+          if (!this._kemSendPriv) {
+            throw new RatchetError("Missing local KEM private key for SPQR PQ ratchet step");
+          }
+          const ctBytes = decodeBase64Any(headerKemCtB64, "ratchet_header.kem_ciphertext_b64");
+          kemSs = await spqrKemDecapsulate(ctBytes, this._kemSendPriv, this._kemSendPub);
+          pqStep = await spqrPqRatchetStep(nextRootKey, kemSs);
+          zeroize(nextRootKey);
+          zeroize(tempRecvCk);
+          nextRootKey = pqStep.nextRootKey;
+          tempRecvCk = pqStep.newChainKey;
+          zeroize(kemSs);
+          kemSs = null;
+        }
+
+        for (let cursor = 0; cursor <= idx; cursor += 1) {
+          if (headerKemCtB64 && headerPqAt !== null && cursor === headerPqAt) {
+            if (!this._kemSendPriv) {
+              throw new RatchetError("Missing local KEM private key for SPQR mid-chain PQ step");
+            }
+            const ctBytes = decodeBase64Any(headerKemCtB64, "ratchet_header.kem_ciphertext_b64");
+            kemSs = await spqrKemDecapsulate(ctBytes, this._kemSendPriv, this._kemSendPub);
+            const midPq = await spqrPqRatchetStep(tempRecvCk, kemSs);
+            zeroize(kemSs);
+            kemSs = null;
+            zeroize(tempRecvCk);
+            zeroize(midPq.nextRootKey);
+            tempRecvCk = midPq.newChainKey;
+            appliedPqAt = cursor;
+          }
+          const st = await spqrChainStep(tempRecvCk);
+          zeroize(tempRecvCk);
+          tempRecvCk = st.nextChainKey;
+          if (cursor < idx) {
+            stagedNewSkipped.set(`${remoteDhHex}:${cursor}`, st.messageKey);
+          } else {
+            targetMk = st.messageKey;
+          }
+        }
+
+        // Authenticate & decrypt BEFORE mutating ratchet state.
+        const plaintext = await aeadDecrypt(targetMk, nonce, ciphertext, aad);
+
+        // Rotate our sending DH pair for our next reply.
+        newSendDh = await x25519Keygen();
+        sendDhSecret = await x25519Dh(newSendDh.privateKey, remoteDhPub);
+        sendDhStep = await spqrDhRatchetStep(nextRootKey, sendDhSecret);
+        zeroize(nextRootKey);
+
+        // Commit new state atomically.
+        if (currentRecvHex) {
+          this._seenDhPubs.add(currentRecvHex);
+        }
+        zeroize(this._rootKey);
+        this._rootKey = sendDhStep.nextRootKey;
+        sendDhStep.nextRootKey = null;
+
+        if (this._recvChainKey) zeroize(this._recvChainKey);
+        this._recvChainKey = tempRecvCk;
+        tempRecvCk = null;
+
+        if (this._sendChainKey) zeroize(this._sendChainKey);
+        this._sendChainKey = sendDhStep.newChainKey;
+        sendDhStep.newChainKey = null;
+
+        zeroize(this._dhSendPriv);
+        this._dhSendPriv = newSendDh.privateKey;
+        newSendDh.privateKey = null;
+        this._dhSendPub = newSendDh.publicKey;
+        this._dhRecvPub = cloneBytes(remoteDhPub);
+
+        if (headerKemPubB64) {
+          const peerKemPub = decodeBase64Any(headerKemPubB64, "ratchet_header.kem_pub_b64");
+          if (this._kemRecvPub) zeroize(this._kemRecvPub);
+          this._kemRecvPub = peerKemPub;
+        }
+
+        this.prevSendCount = this.sendCount;
+        this.sendCount = 0;
+        this.recvCount = idx + 1;
+        this._activeSendKemCtB64 = null;
+        this._activeSendPqAt = null;
+        this._recvPqAppliedAt = appliedPqAt;
+
+        for (const [k, v] of stagedOldSkipped.entries()) {
+          this._skippedKeys.set(k, v);
+        }
+        stagedOldSkipped.clear();
+        for (const [k, v] of stagedNewSkipped.entries()) {
+          this._skippedKeys.set(k, v);
+        }
+        stagedNewSkipped.clear();
+        this._evictSkippedOverflow();
+
+        return plaintext;
+      } finally {
+        if (oldTempCk) zeroize(oldTempCk);
+        if (dhIn) zeroize(dhIn);
+        if (dhOut) zeroize(dhOut);
+        if (kemSs) zeroize(kemSs);
+        if (tempRecvCk) zeroize(tempRecvCk);
+        if (targetMk) zeroize(targetMk);
+        if (sendDhSecret) zeroize(sendDhSecret);
+        if (newSendDh?.privateKey) zeroize(newSendDh.privateKey);
+        if (sendDhStep?.nextRootKey) zeroize(sendDhStep.nextRootKey);
+        if (sendDhStep?.newChainKey) zeroize(sendDhStep.newChainKey);
+        for (const v of stagedOldSkipped.values()) zeroize(v);
+        for (const v of stagedNewSkipped.values()) zeroize(v);
+        stagedOldSkipped.clear();
+        stagedNewSkipped.clear();
+      }
+    }
+
+    // 2. Same receiving DH key: step receiving chain forward.
+    if (!this._recvChainKey) {
+      throw new RatchetError("SpqrDoubleRatchet receiving chain is not initialized");
+    }
+    if (idx < this.recvCount) {
+      throw new ReplayOrExpiredKeyError(
+        `SPQR chain index ${idx} is behind recvCount ${this.recvCount} and not cached`,
+      );
+    }
+    const skipCount = idx - this.recvCount;
+    if (skipCount > MAX_SKIPPED_CHAIN_KEYS) {
+      throw new SkippedKeyLimitError(
+        `Cannot skip ${skipCount} keys (max ${MAX_SKIPPED_CHAIN_KEYS})`,
+      );
+    }
+
+    let tempCk = cloneBytes(this._recvChainKey);
+    const stagedSkipped = new Map();
+    let targetMk = null;
+    let kemSs = null;
+    let appliedPqAt = this._recvPqAppliedAt;
+    try {
+      for (let cursor = this.recvCount; cursor <= idx; cursor += 1) {
+        if (
+          headerKemCtB64 &&
+          headerPqAt !== null &&
+          cursor === headerPqAt &&
+          appliedPqAt !== cursor
+        ) {
+          if (!this._kemSendPriv) {
+            throw new RatchetError("Missing local KEM private key for SPQR mid-chain PQ step");
+          }
+          const ctBytes = decodeBase64Any(headerKemCtB64, "ratchet_header.kem_ciphertext_b64");
+          kemSs = await spqrKemDecapsulate(ctBytes, this._kemSendPriv, this._kemSendPub);
+          const midPq = await spqrPqRatchetStep(tempCk, kemSs);
+          zeroize(kemSs);
+          kemSs = null;
+          zeroize(tempCk);
+          zeroize(midPq.nextRootKey);
+          tempCk = midPq.newChainKey;
+          appliedPqAt = cursor;
+        }
+        const st = await spqrChainStep(tempCk);
+        zeroize(tempCk);
+        tempCk = st.nextChainKey;
+        if (cursor < idx) {
+          stagedSkipped.set(`${remoteDhHex}:${cursor}`, st.messageKey);
+        } else {
+          targetMk = st.messageKey;
+        }
+      }
+
+      const plaintext = await aeadDecrypt(targetMk, nonce, ciphertext, aad);
+
+      zeroize(this._recvChainKey);
+      this._recvChainKey = tempCk;
+      tempCk = null;
+      this.recvCount = idx + 1;
+      this._recvPqAppliedAt = appliedPqAt;
+      if (headerKemPubB64) {
+        const peerKemPub = decodeBase64Any(headerKemPubB64, "ratchet_header.kem_pub_b64");
+        if (this._kemRecvPub) zeroize(this._kemRecvPub);
+        this._kemRecvPub = peerKemPub;
+      }
+      for (const [k, v] of stagedSkipped.entries()) {
+        this._skippedKeys.set(k, v);
+      }
+      stagedSkipped.clear();
+      this._evictSkippedOverflow();
+      return plaintext;
+    } finally {
+      if (kemSs) zeroize(kemSs);
+      if (targetMk) zeroize(targetMk);
+      if (tempCk) zeroize(tempCk);
+      for (const v of stagedSkipped.values()) zeroize(v);
+      stagedSkipped.clear();
+    }
+  }
+
+  exportState() {
+    this._ensureAlive();
+    const skipped = Object.create(null);
+    for (const [k, v] of this._skippedKeys.entries()) {
+      skipped[k] = encodeBase64(v);
+    }
+    return {
+      v: 1,
+      channel_id: this.channelId,
+      role: this.role,
+      root_key: encodeBase64(this._rootKey),
+      dh_send_priv: encodeBase64(this._dhSendPriv),
+      dh_send_pub: encodeBase64(this._dhSendPub),
+      dh_recv_pub: this._dhRecvPub ? encodeBase64(this._dhRecvPub) : null,
+      send_chain_key: this._sendChainKey ? encodeBase64(this._sendChainKey) : null,
+      recv_chain_key: this._recvChainKey ? encodeBase64(this._recvChainKey) : null,
+      kem_send_priv: this._kemSendPriv ? encodeBase64(this._kemSendPriv) : null,
+      kem_send_pub: this._kemSendPub ? encodeBase64(this._kemSendPub) : null,
+      kem_recv_pub: this._kemRecvPub ? encodeBase64(this._kemRecvPub) : null,
+      send_count: this.sendCount,
+      recv_count: this.recvCount,
+      prev_send_count: this.prevSendCount,
+      messages_since_kem: this.messagesSinceKem,
+      active_send_kem_ct_b64: this._activeSendKemCtB64,
+      active_send_pq_at: this._activeSendPqAt,
+      recv_pq_applied_at: this._recvPqAppliedAt,
+      seen_dh_pubs: [...this._seenDhPubs],
+      skipped_keys: skipped,
+    };
+  }
+
+  static importState(state) {
+    if (!state || typeof state !== "object") {
+      throw new RatchetError("Invalid SpqrDoubleRatchet state object");
+    }
+    const skipped = new Map();
+    if (state.skipped_keys && typeof state.skipped_keys === "object") {
+      for (const [k, v] of Object.entries(state.skipped_keys)) {
+        skipped.set(k, decodeBase64(v, KEY_LEN, `skipped_keys[${k}]`));
+      }
+    }
+    return new SpqrDoubleRatchet({
+      channelId: String(state.channel_id),
+      role: state.role === "responder" ? "responder" : "initiator",
+      rootKey: decodeBase64(state.root_key, KEY_LEN, "root_key"),
+      dhSendPriv: decodeBase64(state.dh_send_priv, X25519_KEY_LEN, "dh_send_priv"),
+      dhSendPub: decodeBase64(state.dh_send_pub, X25519_KEY_LEN, "dh_send_pub"),
+      dhRecvPub: state.dh_recv_pub
+        ? decodeBase64(state.dh_recv_pub, X25519_KEY_LEN, "dh_recv_pub")
+        : null,
+      sendChainKey: state.send_chain_key
+        ? decodeBase64(state.send_chain_key, KEY_LEN, "send_chain_key")
+        : null,
+      recvChainKey: state.recv_chain_key
+        ? decodeBase64(state.recv_chain_key, KEY_LEN, "recv_chain_key")
+        : null,
+      kemSendPriv: state.kem_send_priv
+        ? decodeBase64Any(state.kem_send_priv, "kem_send_priv")
+        : null,
+      kemSendPub: state.kem_send_pub
+        ? decodeBase64Any(state.kem_send_pub, "kem_send_pub")
+        : null,
+      kemRecvPub: state.kem_recv_pub
+        ? decodeBase64Any(state.kem_recv_pub, "kem_recv_pub")
+        : null,
+      sendCount: Number(state.send_count ?? 0),
+      recvCount: Number(state.recv_count ?? 0),
+      prevSendCount: Number(state.prev_send_count ?? 0),
+      messagesSinceKem: Number(state.messages_since_kem ?? 0),
+      activeSendKemCtB64: state.active_send_kem_ct_b64 ?? null,
+      activeSendPqAt:
+        Number.isInteger(state.active_send_pq_at) ? state.active_send_pq_at : null,
+      recvPqAppliedAt:
+        Number.isInteger(state.recv_pq_applied_at) ? state.recv_pq_applied_at : null,
+      seenDhPubs: Array.isArray(state.seen_dh_pubs) ? state.seen_dh_pubs : [],
+      skippedKeys: skipped,
+    });
+  }
+
+  wipe() {
+    zeroize(this._rootKey);
+    zeroize(this._dhSendPriv);
+    if (this._sendChainKey) zeroize(this._sendChainKey);
+    if (this._recvChainKey) zeroize(this._recvChainKey);
+    if (this._kemSendPriv) zeroize(this._kemSendPriv);
+    this._sendChainKey = null;
+    this._recvChainKey = null;
+    this._kemSendPriv = null;
+    for (const v of this._skippedKeys.values()) {
+      zeroize(v);
+    }
+    this._skippedKeys.clear();
+    this._wiped = true;
+  }
 }
