@@ -75,7 +75,159 @@ const ARCHIVED_ORIGIN_SOURCES = new Set(["discord", "matrix"]);
 const ARCHIVED_ORIGIN_CONTROL_RE = /[\u0000-\u001f\u007f]/g;
 const TRACE_ALLOWED_KINDS = new Set(["pin_note", "pin_image", "audio_postcard"]);
 const TRACE_ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/webp"]);
-const TRACE_SHA384_HEX_RE = /^[0-9a-f]{96}$/;
+export const TRACE_SHA384_HEX_RE = /^[0-9a-f]{96}$/;
+
+// Phase 16.5 — Bucketed Ciphertext Padding (cf_pad_v1) & Deniable 1:1 DMs
+export const CF_PAD_MAGIC = new Uint8Array([0x43, 0x46, 0x50, 0x31]); // ASCII "CFP1"
+export const CF_PAD_HEADER_LEN = 8;
+export const CF_PAD_VERSION = 1;
+export const MESSAGE_PAD_BUCKETS = Object.freeze([
+  256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65520,
+]);
+export const MAX_MESSAGE_PAD_PLAINTEXT = 65520 - CF_PAD_HEADER_LEN; // 65512 B
+export const ATTACHMENT_SMALL_BUCKETS = Object.freeze([4096, 16384, 65536]);
+export const ATTACHMENT_BLOCK_SIZE = 65536;
+export const PHASE165_CAPABILITY_DENIABLE_DM = "deniable_dm_v1";
+export const PHASE165_CAPABILITY_CF_PAD = "cf_pad_v1";
+export const PHASE165_CAPABILITY_DM_DELETE_ON_DELIVERY = "dm_delete_on_delivery";
+
+export function detectPhase165Capabilities(info) {
+  const caps = Array.isArray(info?.capabilities) ? info.capabilities : [];
+  return {
+    deniableDmV1: caps.includes(PHASE165_CAPABILITY_DENIABLE_DM),
+    cfPadV1: caps.includes(PHASE165_CAPABILITY_CF_PAD),
+    dmDeleteOnDelivery: caps.includes(PHASE165_CAPABILITY_DM_DELETE_ON_DELIVERY),
+  };
+}
+
+export function hasCfPadMagic(data) {
+  if (!(data instanceof Uint8Array) || data.byteLength < 4) return false;
+  return (
+    data[0] === CF_PAD_MAGIC[0] &&
+    data[1] === CF_PAD_MAGIC[1] &&
+    data[2] === CF_PAD_MAGIC[2] &&
+    data[3] === CF_PAD_MAGIC[3]
+  );
+}
+
+export function selectMessagePadBucket(payloadLen) {
+  if (!Number.isInteger(payloadLen) || payloadLen < 0) {
+    throw new RangeError(`payloadLen must be a non-negative integer, got ${payloadLen}`);
+  }
+  const needed = CF_PAD_HEADER_LEN + payloadLen;
+  for (const bucket of MESSAGE_PAD_BUCKETS) {
+    if (needed <= bucket) return bucket;
+  }
+  throw new RangeError(
+    `Message payload (${payloadLen} B) exceeds cf_pad_v1 max plaintext (${MAX_MESSAGE_PAD_PLAINTEXT} B).`,
+  );
+}
+
+export function padMessagePayload(raw) {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const bucket = selectMessagePadBucket(bytes.byteLength);
+  const out = new Uint8Array(bucket);
+  out.set(CF_PAD_MAGIC, 0);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint32(4, bytes.byteLength, false);
+  out.set(bytes, CF_PAD_HEADER_LEN);
+  return out;
+}
+
+export function unpadMessagePayload(data) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (!hasCfPadMagic(bytes)) return bytes;
+  if (bytes.byteLength < CF_PAD_HEADER_LEN) {
+    throw new Error("Truncated cf_pad_v1 message header.");
+  }
+  if (!MESSAGE_PAD_BUCKETS.includes(bytes.byteLength)) {
+    throw new Error(`Invalid cf_pad_v1 message bucket size: ${bytes.byteLength}`);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const payloadLen = view.getUint32(4, false);
+  if (CF_PAD_HEADER_LEN + payloadLen > bytes.byteLength) {
+    throw new Error(`cf_pad_v1 message payload_len (${payloadLen}) exceeds bucket (${bytes.byteLength}).`);
+  }
+  const expectedBucket = selectMessagePadBucket(payloadLen);
+  if (bytes.byteLength !== expectedBucket) {
+    throw new Error(`Non-minimal cf_pad_v1 message bucket: got ${bytes.byteLength}, expected ${expectedBucket}.`);
+  }
+  let padOr = 0;
+  for (let i = CF_PAD_HEADER_LEN + payloadLen; i < bytes.byteLength; i += 1) {
+    padOr |= bytes[i];
+  }
+  if (padOr !== 0) {
+    throw new Error("Non-zero padding byte detected in cf_pad_v1 message.");
+  }
+  return bytes.subarray(CF_PAD_HEADER_LEN, CF_PAD_HEADER_LEN + payloadLen);
+}
+
+export function selectAttachmentPadBucket(payloadLen, maxPlaintextBytes = null) {
+  if (!Number.isInteger(payloadLen) || payloadLen < 0) {
+    throw new RangeError(`payloadLen must be a non-negative integer, got ${payloadLen}`);
+  }
+  const needed = CF_PAD_HEADER_LEN + payloadLen;
+  if (maxPlaintextBytes !== null && maxPlaintextBytes !== undefined) {
+    if (!Number.isInteger(maxPlaintextBytes) || maxPlaintextBytes < CF_PAD_HEADER_LEN) {
+      throw new RangeError(`Invalid maxPlaintextBytes: ${maxPlaintextBytes}`);
+    }
+    if (needed > maxPlaintextBytes) {
+      throw new RangeError(`Attachment payload (${payloadLen} B + 8 B header) exceeds maxPlaintextBytes (${maxPlaintextBytes}).`);
+    }
+  }
+  let bucket = null;
+  for (const small of ATTACHMENT_SMALL_BUCKETS) {
+    if (needed <= small) {
+      bucket = small;
+      break;
+    }
+  }
+  if (bucket === null) {
+    bucket = Math.ceil(needed / ATTACHMENT_BLOCK_SIZE) * ATTACHMENT_BLOCK_SIZE;
+  }
+  if (maxPlaintextBytes !== null && maxPlaintextBytes !== undefined && bucket > maxPlaintextBytes) {
+    bucket = maxPlaintextBytes;
+  }
+  return bucket;
+}
+
+export function padAttachmentPayload(raw, maxPlaintextBytes = null) {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const bucket = selectAttachmentPadBucket(bytes.byteLength, maxPlaintextBytes);
+  const out = new Uint8Array(bucket);
+  out.set(CF_PAD_MAGIC, 0);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint32(4, bytes.byteLength, false);
+  out.set(bytes, CF_PAD_HEADER_LEN);
+  return out;
+}
+
+export function unpadAttachmentPayload(data, maxPlaintextBytes = null) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (bytes.byteLength < CF_PAD_HEADER_LEN) {
+    throw new Error("Truncated cf_pad_v1 attachment header.");
+  }
+  if (!hasCfPadMagic(bytes)) {
+    throw new Error("Invalid cf_pad_v1 attachment magic.");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const payloadLen = view.getUint32(4, false);
+  if (CF_PAD_HEADER_LEN + payloadLen > bytes.byteLength) {
+    throw new Error(`cf_pad_v1 attachment payload_len (${payloadLen}) exceeds frame (${bytes.byteLength}).`);
+  }
+  const expectedBucket = selectAttachmentPadBucket(payloadLen, maxPlaintextBytes);
+  if (bytes.byteLength !== expectedBucket) {
+    throw new Error(`Non-minimal cf_pad_v1 attachment bucket: got ${bytes.byteLength}, expected ${expectedBucket}.`);
+  }
+  let padOr = 0;
+  for (let i = CF_PAD_HEADER_LEN + payloadLen; i < bytes.byteLength; i += 1) {
+    padOr |= bytes[i];
+  }
+  if (padOr !== 0) {
+    throw new Error("Non-zero padding byte detected in cf_pad_v1 attachment.");
+  }
+  return bytes.subarray(CF_PAD_HEADER_LEN, CF_PAD_HEADER_LEN + payloadLen);
+}
 
 const AES_TAG_BYTES = 16;
 const MAX_VAULT_BLOB_BYTES = 256 * 1024;
@@ -1401,21 +1553,28 @@ export async function encryptChannelMessage({
   ikSigPriv,
   messageType = "default",
   attachmentIds = null,
+  deniable = false,
+  pad = true,
 }) {
   const nonce = getRandomBytes(AES_IV_BYTES);
   const aad = buildMessageAad(channelId, messageId, authorId, epoch, replyToId);
   const kObj = await deriveObjectKey(cek, nonce, messageId);
-  const pt = serializeMessagePayload(payloadObj);
+  const rawPt = serializeMessagePayload(payloadObj);
+  const pt = pad ? padMessagePayload(rawPt) : rawPt;
   try {
     const { ciphertext } = await aesGcmEncrypt(kObj, pt, aad, nonce);
-    const sigInput = concatBytes(
-      utf8Encode(MSG_SIG_DOMAIN),
-      aad,
-      PIPE_BYTE,
-      nonce,
-      ciphertext,
-    );
-    const senderSig = await pqSigSign(sigInput, ikSigPriv);
+    let senderSigB64 = null;
+    if (!deniable) {
+      const sigInput = concatBytes(
+        utf8Encode(MSG_SIG_DOMAIN),
+        aad,
+        PIPE_BYTE,
+        nonce,
+        ciphertext,
+      );
+      const senderSig = await pqSigSign(sigInput, ikSigPriv);
+      senderSigB64 = toBase64(senderSig);
+    }
     const req = {
       id: String(messageId),
       sender_device_id: String(senderDeviceId),
@@ -1424,7 +1583,7 @@ export async function encryptChannelMessage({
       message_type: messageType,
       nonce: toBase64(nonce),
       ciphertext: toBase64(ciphertext),
-      sender_sig: toBase64(senderSig),
+      sender_sig: senderSigB64,
     };
     if (Array.isArray(attachmentIds)) {
       req.attachment_ids = attachmentIds.map(String);
@@ -1432,7 +1591,8 @@ export async function encryptChannelMessage({
     return req;
   } finally {
     zeroBytes(kObj);
-    zeroBytes(pt);
+    zeroBytes(rawPt);
+    if (pt !== rawPt) zeroBytes(pt);
   }
 }
 
@@ -1445,35 +1605,49 @@ export async function encryptMessageEdit({
   payloadObj,
   cek,
   ikSigPriv,
+  deniable = false,
+  pad = true,
 }) {
   const nonce = getRandomBytes(AES_IV_BYTES);
   const aad = buildMessageEditAad(channelId, messageId, authorId, epoch);
   const kObj = await deriveObjectKey(cek, nonce, messageId);
-  const pt = serializeMessagePayload(payloadObj);
+  const rawPt = serializeMessagePayload(payloadObj);
+  const pt = pad ? padMessagePayload(rawPt) : rawPt;
   try {
     const { ciphertext } = await aesGcmEncrypt(kObj, pt, aad, nonce);
-    const sigInput = concatBytes(
-      utf8Encode(MSG_EDIT_SIG_DOMAIN),
-      aad,
-      PIPE_BYTE,
-      nonce,
-      ciphertext,
-    );
-    const senderSig = await pqSigSign(sigInput, ikSigPriv);
+    let senderSigB64 = null;
+    if (!deniable) {
+      const sigInput = concatBytes(
+        utf8Encode(MSG_EDIT_SIG_DOMAIN),
+        aad,
+        PIPE_BYTE,
+        nonce,
+        ciphertext,
+      );
+      const senderSig = await pqSigSign(sigInput, ikSigPriv);
+      senderSigB64 = toBase64(senderSig);
+    }
     return {
       sender_device_id: String(senderDeviceId),
       epoch,
       nonce: toBase64(nonce),
       ciphertext: toBase64(ciphertext),
-      sender_sig: toBase64(senderSig),
+      sender_sig: senderSigB64,
     };
   } finally {
     zeroBytes(kObj);
-    zeroBytes(pt);
+    zeroBytes(rawPt);
+    if (pt !== rawPt) zeroBytes(pt);
   }
 }
 
-export async function decryptAndVerifyMessage({ rawMessage, channelId, cek, senderIkSigPub }) {
+export async function decryptAndVerifyMessage({
+  rawMessage,
+  channelId,
+  cek,
+  senderIkSigPub,
+  allowDeniable1to1 = false,
+}) {
   if (!rawMessage || typeof rawMessage !== "object") {
     return {
       ok: false,
@@ -1513,7 +1687,28 @@ export async function decryptAndVerifyMessage({ rawMessage, channelId, cek, send
     };
   }
 
-  if (!(senderIkSigPub instanceof Uint8Array)) {
+  const rawSig = rawMessage.sender_sig;
+  let hasSig = false;
+  if (rawSig === null || rawSig === undefined) {
+    hasSig = false;
+  } else if (typeof rawSig === "string" && rawSig.length > 0) {
+    hasSig = true;
+  } else {
+    return {
+      ok: false,
+      deleted: false,
+      edited,
+      verified: false,
+      payload: null,
+      text: "",
+      kind: "error",
+      error: "malformed_signature",
+    };
+  }
+  const msgType = String(rawMessage.message_type ?? "default");
+  const deniableAccepted = allowDeniable1to1 && !hasSig && msgType === "default";
+
+  if (hasSig && !(senderIkSigPub instanceof Uint8Array)) {
     return {
       ok: false,
       deleted: false,
@@ -1525,15 +1720,29 @@ export async function decryptAndVerifyMessage({ rawMessage, channelId, cek, send
       error: "missing_sender_key",
     };
   }
+  if (!hasSig && !deniableAccepted) {
+    return {
+      ok: false,
+      deleted: false,
+      edited,
+      verified: false,
+      payload: null,
+      text: "",
+      kind: "error",
+      error: "missing_signature",
+    };
+  }
 
   let nonce;
   let ciphertext;
-  let senderSig;
+  let senderSig = new Uint8Array(0);
   let aad;
   try {
     nonce = fromBase64(rawMessage.nonce ?? "");
     ciphertext = fromBase64(rawMessage.ciphertext ?? "");
-    senderSig = fromBase64(rawMessage.sender_sig ?? "");
+    if (hasSig) {
+      senderSig = fromBase64(rawSig);
+    }
     if (nonce.byteLength !== AES_IV_BYTES || ciphertext.byteLength < AES_TAG_BYTES) {
       return {
         ok: false,
@@ -1564,33 +1773,36 @@ export async function decryptAndVerifyMessage({ rawMessage, channelId, cek, send
     };
   }
 
-  // Fail-closed: verify hybrid signature BEFORE AES-GCM decryption.
-  const sigDomain = edited ? MSG_EDIT_SIG_DOMAIN : MSG_SIG_DOMAIN;
-  const sigInput = concatBytes(utf8Encode(sigDomain), aad, PIPE_BYTE, nonce, ciphertext);
+  // Fail-closed: whenever a signature is present, ALWAYS verify BEFORE AES-GCM decryption.
   let verified = false;
-  try {
-    verified = await pqSigVerify(sigInput, senderSig, senderIkSigPub);
-  } catch {
-    verified = false;
-  }
-  if (!verified) {
-    return {
-      ok: false,
-      deleted: false,
-      edited,
-      verified: false,
-      payload: null,
-      text: "",
-      kind: "error",
-      error: "invalid_signature",
-    };
+  if (hasSig) {
+    const sigDomain = edited ? MSG_EDIT_SIG_DOMAIN : MSG_SIG_DOMAIN;
+    const sigInput = concatBytes(utf8Encode(sigDomain), aad, PIPE_BYTE, nonce, ciphertext);
+    try {
+      verified = await pqSigVerify(sigInput, senderSig, senderIkSigPub);
+    } catch {
+      verified = false;
+    }
+    if (!verified) {
+      return {
+        ok: false,
+        deleted: false,
+        edited,
+        verified: false,
+        payload: null,
+        text: "",
+        kind: "error",
+        error: "invalid_signature",
+      };
+    }
   }
 
   const kObj = await deriveObjectKey(cek, nonce, rawMessage.id);
   let ptBytes = null;
   try {
     ptBytes = await aesGcmDecrypt(kObj, nonce, ciphertext, aad);
-    const rawText = utf8Decode(ptBytes);
+    const unpadded = unpadMessagePayload(ptBytes);
+    const rawText = utf8Decode(unpadded);
     let payload = null;
     try {
       const parsed = JSON.parse(rawText);
@@ -1637,7 +1849,7 @@ export async function decryptAndVerifyMessage({ rawMessage, channelId, cek, send
         ok: true,
         deleted: false,
         edited,
-        verified: true,
+        verified,
         payload: outPayload,
         text,
         kind,
@@ -1655,7 +1867,7 @@ export async function decryptAndVerifyMessage({ rawMessage, channelId, cek, send
       ok: true,
       deleted: false,
       edited,
-      verified: true,
+      verified,
       payload: { v: 1, kind: "text", body: rawText },
       text: rawText,
       kind: "text",
@@ -1666,7 +1878,7 @@ export async function decryptAndVerifyMessage({ rawMessage, channelId, cek, send
       deleted: false,
       edited,
       verified: false,
-      sigVerified: true,
+      sigVerified: verified,
       payload: null,
       text: "",
       kind: "error",

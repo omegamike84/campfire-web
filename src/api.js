@@ -1593,7 +1593,7 @@ export class CampfireApiClient {
     });
   }
 
-  setDmRetention(dmId, disappearingTtlSeconds) {
+  setDmRetention(dmId, disappearingTtlSeconds, retentionMode = null) {
     const ttl = disappearingTtlSeconds === null || disappearingTtlSeconds === undefined
       ? null
       : Number(disappearingTtlSeconds);
@@ -1603,9 +1603,40 @@ export class CampfireApiClient {
         { code: "invalid_retention_ttl" },
       );
     }
+    if (
+      retentionMode !== null &&
+      retentionMode !== undefined &&
+      retentionMode !== "archive" &&
+      retentionMode !== "disappearing" &&
+      retentionMode !== "delete_on_delivery"
+    ) {
+      throw new ApiError(`Invalid retention_mode: ${String(retentionMode)}`, {
+        code: "invalid_retention_mode",
+      });
+    }
+    const body = { disappearing_ttl_seconds: ttl };
+    if (retentionMode !== null && retentionMode !== undefined) {
+      body.retention_mode = retentionMode;
+    }
     return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/retention`, {
       method: "PUT",
-      body: { disappearing_ttl_seconds: ttl },
+      body,
+    });
+  }
+
+  ackDmMessages(dmId, messageIds, deviceId) {
+    const ids = Array.isArray(messageIds)
+      ? messageIds.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
+      : [];
+    const dev = String(deviceId ?? "").trim().toLowerCase();
+    if (!dev || ids.length === 0 || ids.length > 100) {
+      throw new ApiError("ackDmMessages requires a deviceId and 1..100 messageIds.", {
+        code: "invalid_ack_request",
+      });
+    }
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/acks`, {
+      method: "POST",
+      body: { device_id: dev, message_ids: ids },
     });
   }
 

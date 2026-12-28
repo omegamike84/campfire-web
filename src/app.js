@@ -71,6 +71,7 @@ import {
   verifyDomainMigrationCert,
   computeCommunityId,
   detectPhase16Capabilities,
+  detectPhase165Capabilities,
   wrapCekEnvelope,
 } from "./e2ee_protocol.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
@@ -1559,6 +1560,13 @@ function normalizeDmThread(raw, selfUserId = null) {
     presence: peerObj?.presence || raw.presence || "offline",
     unread: Number(raw.unread_count ?? raw.unread ?? 0),
     epoch: Number(raw.current_key_epoch ?? raw.epoch ?? 1),
+    disappearing_ttl_seconds: raw.disappearing_ttl_seconds ?? null,
+    retention_mode:
+      typeof raw.retention_mode === "string" && raw.retention_mode
+        ? raw.retention_mode
+        : raw.disappearing_ttl_seconds
+          ? "disappearing"
+          : "archive",
   };
 }
 
@@ -1924,6 +1932,9 @@ export class CampfireApp {
       partyWhisperStatusByChannel: Object.create(null),
       visitKeysByChannel: Object.create(null),
       retentionTtlByChannel: Object.create(null),
+      retentionModeByChannel: Object.create(null),
+      deniableDmV1Enabled: false,
+      dmDeleteOnDeliveryEnabled: false,
       rekeyInFlight: false,
       rekeyChannelId: null,
       replyToId: null,
@@ -3809,6 +3820,15 @@ export class CampfireApp {
         const nextRetention = toNullProtoMap(this.state.retentionTtlByChannel);
         nextRetention[normChId] = ttl;
         this.state.retentionTtlByChannel = nextRetention;
+        const nextModes = toNullProtoMap(this.state.retentionModeByChannel);
+        const resolvedMode =
+          typeof payload.retention_mode === "string" && payload.retention_mode
+            ? payload.retention_mode
+            : ttl !== null
+              ? "disappearing"
+              : "archive";
+        nextModes[normChId] = resolvedMode;
+        this.state.retentionModeByChannel = nextModes;
         this.state.channels = this.state.channels.map((c) =>
           String(c.id ?? "").toLowerCase() === normChId
             ? { ...c, disappearing_ttl_seconds: ttl }
@@ -3816,11 +3836,15 @@ export class CampfireApp {
         );
         this.state.dms = this.state.dms.map((d) =>
           String(d.channelId ?? d.id ?? "").toLowerCase() === normChId
-            ? { ...d, disappearing_ttl_seconds: ttl }
+            ? { ...d, disappearing_ttl_seconds: ttl, retention_mode: resolvedMode }
             : d,
         );
         this.render(RENDER_REGIONS.HEADER);
       }
+    } else if (frame.type === "dm_server_purged") {
+      // Phase 16.5: Delete-on-Delivery cleared the queued server copy.
+      // NEVER wipe local EncryptedCache or DOM — local device keeps its decrypted copy.
+      return;
     } else if (frame.type === "messages_expired") {
       const rawChId = String(payload.channel_id ?? "").trim();
       const normChId = rawChId.toLowerCase();
@@ -6781,11 +6805,16 @@ export class CampfireApp {
         text: "[Message deleted]",
       };
     }
+    const normChId = String(channelId ?? "").trim().toLowerCase();
+    const isDirect1to1Dm = this._isDirect1to1Dm(normChId);
+    const rawSig = rawMessage.sender_sig;
+    const hasSig =
+      rawSig !== null && rawSig !== undefined && typeof rawSig === "string" && rawSig.length > 0;
     const cek = this._getCek(channelId, Number(rawMessage.epoch));
     const senderEntry = baseMsg.sender_device_id
       ? this._e2ee.peerKeysByDeviceId.get(baseMsg.sender_device_id)
       : null;
-    if (!cek || !senderEntry?.ikSigPub) {
+    if (!cek || (hasSig && !senderEntry?.ikSigPub)) {
       return {
         ...baseMsg,
         ok: false,
@@ -6794,7 +6823,7 @@ export class CampfireApp {
         text: "[Encrypted message — PQ key envelope pending]",
       };
     }
-    if (!senderEntry.userId || !info.authorId || senderEntry.userId !== info.authorId) {
+    if (senderEntry && (!senderEntry.userId || !info.authorId || senderEntry.userId !== info.authorId)) {
       return {
         ...baseMsg,
         ok: false,
@@ -6810,7 +6839,8 @@ export class CampfireApp {
         rawMessage,
         channelId,
         cek,
-        senderIkSigPub: senderEntry.ikSigPub,
+        senderIkSigPub: senderEntry?.ikSigPub ?? null,
+        allowDeniable1to1: isDirect1to1Dm,
       });
     } catch {
       return {
@@ -6820,6 +6850,17 @@ export class CampfireApp {
         decryptError: "decrypt_failed",
         text: "[Encrypted message — decryption failed]",
       };
+    }
+    if (
+      res?.ok &&
+      !res.deleted &&
+      isDirect1to1Dm &&
+      (Boolean(rawMessage.requires_delivery_ack) ||
+        this.getChannelRetentionMode(normChId) === "delete_on_delivery") &&
+      this._e2ee.deviceId &&
+      typeof this.api?.ackDmMessages === "function"
+    ) {
+      this._queueDmDeliveryAck(channelId, String(rawMessage.id));
     }
 
     if (res?.deleted) {
@@ -8171,6 +8212,7 @@ export class CampfireApp {
         partyWhisperStatusByChannel: this.state.partyWhisperStatusByChannel,
         visitKeysByChannel: this.state.visitKeysByChannel,
         retentionTtlByChannel: this.state.retentionTtlByChannel,
+        retentionModeByChannel: this.state.retentionModeByChannel,
         aiAgentsEnabled: this.state.aiAgentsEnabled,
         federationEnabled: this.state.federationEnabled,
         dmFederationPolicy: this.state.dmFederationPolicy,
@@ -8248,6 +8290,8 @@ export class CampfireApp {
       this.state.partyWhisperStatusByChannel = Object.create(null);
       this.state.visitKeysByChannel = Object.create(null);
       this.state.retentionTtlByChannel = Object.create(null);
+      this.state.retentionModeByChannel = Object.create(null);
+      this._clearPendingDmAcks();
     this.state.rekeyInFlight = false;
     this.state.rekeyChannelId = null;
     this.state.replyToId = null;
@@ -8344,6 +8388,7 @@ export class CampfireApp {
       this.state.partyWhisperStatusByChannel = toNullProtoMap(saved.partyWhisperStatusByChannel);
       this.state.visitKeysByChannel = toNullProtoMap(saved.visitKeysByChannel);
       this.state.retentionTtlByChannel = toNullProtoMap(saved.retentionTtlByChannel);
+      this.state.retentionModeByChannel = toNullProtoMap(saved.retentionModeByChannel);
       this._resetTabletopRuntime();
       this.state.aiAgentsEnabled = saved.aiAgentsEnabled;
       this.state.federationEnabled = saved.federationEnabled;
@@ -8743,6 +8788,9 @@ export class CampfireApp {
         const phase16Caps = detectPhase16Capabilities(info);
         this.state.merkleBatchV1Enabled = phase16Caps.merkleBatchV1;
         this.state.treekemV2Enabled = phase16Caps.treekemV2;
+        const phase165Caps = detectPhase165Capabilities(info);
+        this.state.deniableDmV1Enabled = phase165Caps.deniableDmV1;
+        this.state.dmDeleteOnDeliveryEnabled = phase165Caps.dmDeleteOnDelivery;
         this.state.dmFederationPolicy =
           typeof info?.dm_federation_policy === "string" ? info.dm_federation_policy : "peered_only";
       } catch {
@@ -8751,6 +8799,8 @@ export class CampfireApp {
         this.state.federationEnabled = false;
         this.state.merkleBatchV1Enabled = false;
         this.state.treekemV2Enabled = false;
+        this.state.deniableDmV1Enabled = false;
+        this.state.dmDeleteOnDeliveryEnabled = false;
       }
       void this.loadCommunityRoot();
       if (typeof this.api.listUsers === "function") {
@@ -8868,6 +8918,7 @@ export class CampfireApp {
             .map((d) => normalizeDmThread(d, user?.id))
             .filter(Boolean);
           const nextRetention = toNullProtoMap(this.state.retentionTtlByChannel);
+          const nextModes = toNullProtoMap(this.state.retentionModeByChannel);
           for (let i = 0; i < dms.length; i += 1) {
             const raw = dms[i];
             const normId = String(raw?.channel_id ?? raw?.id ?? "").trim().toLowerCase();
@@ -8879,8 +8930,12 @@ export class CampfireApp {
                 nextRetention[normId] = null;
               }
             }
+            if (typeof raw?.retention_mode === "string" && raw.retention_mode) {
+              nextModes[normId] = raw.retention_mode;
+            }
           }
           this.state.retentionTtlByChannel = nextRetention;
+          this.state.retentionModeByChannel = nextModes;
         }
       } catch {
         // Non-fatal if DMs list is unavailable.
@@ -9038,6 +9093,8 @@ export class CampfireApp {
     this.state.partyWhisperStatusByChannel = Object.create(null);
     this.state.visitKeysByChannel = Object.create(null);
     this.state.retentionTtlByChannel = Object.create(null);
+    this.state.retentionModeByChannel = Object.create(null);
+    this._clearPendingDmAcks();
     this.state.rekeyInFlight = false;
     this.state.rekeyChannelId = null;
     this.state.replyToId = null;
@@ -9258,6 +9315,7 @@ export class CampfireApp {
       }
       try {
         const messageId = generateClientUuid();
+        const isDeniable = Boolean(this.state.deniableDmV1Enabled && this._isDirect1to1Dm(chId));
         const envelope = await encryptChannelMessage({
           channelId: chId,
           messageId,
@@ -9270,6 +9328,8 @@ export class CampfireApp {
           ikSigPriv: this._e2ee.ikSigPriv,
           messageType: "default",
           attachmentIds: [],
+          deniable: isDeniable,
+          pad: true,
         });
         const sent = await this.api.sendMessage(chId, envelope);
         const list = this.state.messagesByChannel[chId] ?? [];
@@ -9292,7 +9352,7 @@ export class CampfireApp {
                 isBot: false,
                 time: formatMessageTime(sent?.created_at) || `${hh}:${mm}`,
                 text: displayText,
-                verified: true,
+                verified: !isDeniable,
                 reactions: [],
               },
             ],
@@ -9347,6 +9407,7 @@ export class CampfireApp {
       return null;
     }
     try {
+      const isDeniable = Boolean(this.state.deniableDmV1Enabled && this._isDirect1to1Dm(chId));
       const payload = await encryptMessageEdit({
         channelId: chId,
         messageId: msgId,
@@ -9356,6 +9417,8 @@ export class CampfireApp {
         payloadObj: { v: 1, kind: "text", body },
         cek,
         ikSigPriv: this._e2ee.ikSigPriv,
+        deniable: isDeniable,
+        pad: true,
       });
       const updated = await this.api.editMessage(chId, msgId, payload);
       const editedAt = updated?.edited_at || new Date().toISOString();
@@ -9363,7 +9426,7 @@ export class CampfireApp {
         this.state.messagesByChannel = {
           ...this.state.messagesByChannel,
           [chId]: existingList.map((m) =>
-            m && String(m.id) === msgId ? { ...m, text: body, edited_at: editedAt, verified: true } : m,
+            m && String(m.id) === msgId ? { ...m, text: body, edited_at: editedAt, verified: !isDeniable } : m,
           ),
         };
         if (chId === this.state.activeChannelId) {
@@ -11872,6 +11935,82 @@ export class CampfireApp {
     );
   }
 
+  _clearPendingDmAcks() {
+    if (this._dmAckFlushTimer) {
+      clearTimeout(this._dmAckFlushTimer);
+      this._dmAckFlushTimer = null;
+    }
+    if (this._pendingDmAcks instanceof Map) {
+      this._pendingDmAcks.clear();
+    }
+  }
+
+  _queueDmDeliveryAck(channelId, messageId) {
+    const chId = String(channelId ?? "").trim();
+    const msgId = String(messageId ?? "").trim().toLowerCase();
+    if (!chId || !msgId) return;
+    if (!(this._pendingDmAcks instanceof Map)) {
+      this._pendingDmAcks = new Map();
+    }
+    let idSet = this._pendingDmAcks.get(chId);
+    if (!idSet) {
+      idSet = new Set();
+      this._pendingDmAcks.set(chId, idSet);
+    }
+    idSet.add(msgId);
+    if (!this._dmAckFlushTimer) {
+      this._dmAckFlushTimer = setTimeout(() => {
+        void this._flushDmDeliveryAcks();
+      }, 50);
+    }
+  }
+
+  async _flushDmDeliveryAcks() {
+    if (this._dmAckFlushTimer) {
+      clearTimeout(this._dmAckFlushTimer);
+      this._dmAckFlushTimer = null;
+    }
+    if (!(this._pendingDmAcks instanceof Map) || this._pendingDmAcks.size === 0) {
+      return;
+    }
+    const deviceId = this._e2ee?.deviceId;
+    if (!deviceId || typeof this.api?.ackDmMessages !== "function") {
+      this._pendingDmAcks.clear();
+      return;
+    }
+    const entries = [...this._pendingDmAcks.entries()];
+    this._pendingDmAcks.clear();
+    for (const [chId, idSet] of entries) {
+      const ids = [...idSet];
+      for (let i = 0; i < ids.length; i += 100) {
+        const chunk = ids.slice(i, i + 100);
+        await this.api.ackDmMessages(chId, chunk, deviceId).catch(() => {});
+      }
+    }
+  }
+
+  _isDirect1to1Dm(channelId) {
+    const norm = String(channelId ?? "").trim().toLowerCase();
+    if (!norm) return false;
+    const dm = (this.state.dms ?? []).find(
+      (d) =>
+        String(d.channelId ?? d.id ?? "").trim().toLowerCase() === norm ||
+        String(d.id ?? "").trim().toLowerCase() === norm,
+    );
+    return Boolean(dm && !dm.is_group);
+  }
+
+  getChannelRetentionMode(channelId) {
+    const normChId = String(channelId ?? "").trim().toLowerCase();
+    if (!normChId) return "archive";
+    const map = this.state.retentionModeByChannel;
+    if (map && Object.hasOwn(map, normChId) && typeof map[normChId] === "string") {
+      return map[normChId];
+    }
+    const ttl = this.getChannelRetentionTtl(normChId);
+    return ttl !== null ? "disappearing" : "archive";
+  }
+
   getChannelRetentionTtl(channelId) {
     const normChId = String(channelId ?? "").trim().toLowerCase();
     if (!normChId) return null;
@@ -11883,49 +12022,78 @@ export class CampfireApp {
     return null;
   }
 
-  async setRetentionTtl(channelId, rawTtlValue, { isDm = false } = {}) {
+  async setRetentionTtl(channelId, rawTtlValue, { isDm = false, retentionMode = null } = {}) {
     const chId = String(channelId ?? "").trim();
     const normChId = chId.toLowerCase();
     if (!normChId || this.state.guestMode) return null;
+    const targetMode =
+      retentionMode === "delete_on_delivery"
+        ? "delete_on_delivery"
+        : rawTtlValue === null || rawTtlValue === ""
+          ? "archive"
+          : "disappearing";
     let ttl = null;
-    try {
-      ttl = normalizeDisappearingTtl(rawTtlValue);
-    } catch (err) {
-      this.setNotice("warning", err?.message || "Invalid disappearing message TTL.");
-      return null;
+    if (targetMode === "disappearing") {
+      try {
+        ttl = normalizeDisappearingTtl(rawTtlValue);
+      } catch (err) {
+        this.setNotice("warning", err?.message || "Invalid disappearing message TTL.");
+        return null;
+      }
     }
     if (this.state.demoMode) {
       const nextRetention = toNullProtoMap(this.state.retentionTtlByChannel);
       nextRetention[normChId] = ttl;
       this.state.retentionTtlByChannel = nextRetention;
+      const nextModes = toNullProtoMap(this.state.retentionModeByChannel);
+      nextModes[normChId] = targetMode;
+      this.state.retentionModeByChannel = nextModes;
       this.setNotice(
         "success",
-        ttl === null
-          ? "Disappearing mode turned off (demo mode)."
-          : `Disappearing mode set to ${formatDisappearingTtlLabel(ttl)} (demo mode).`,
+        targetMode === "delete_on_delivery"
+          ? "Messages will clear from the server after delivery (demo mode)."
+          : ttl === null
+            ? "History timer turned off (demo mode)."
+            : `Messages expire after ${formatDisappearingTtlLabel(ttl)} (demo mode).`,
       );
       this.render(RENDER_REGIONS.HEADER);
-      return { channel_id: chId, disappearing_ttl_seconds: ttl };
+      return { channel_id: chId, disappearing_ttl_seconds: ttl, retention_mode: targetMode };
     }
     try {
       const res = isDm
-        ? await this.api.setDmRetention(chId, ttl)
+        ? await this.api.setDmRetention(chId, ttl, targetMode)
         : await this.api.setChannelRetention(chId, ttl);
+      const resolvedMode =
+        typeof res?.retention_mode === "string" && res.retention_mode
+          ? res.retention_mode
+          : targetMode;
       const resolvedTtl =
-        res && Object.hasOwn(res, "disappearing_ttl_seconds")
-          ? normalizeDisappearingTtl(res.disappearing_ttl_seconds)
-          : ttl;
+        resolvedMode === "disappearing"
+          ? (res && Object.hasOwn(res, "disappearing_ttl_seconds")
+              ? normalizeDisappearingTtl(res.disappearing_ttl_seconds)
+              : ttl)
+          : null;
       const nextRetention = toNullProtoMap(this.state.retentionTtlByChannel);
       nextRetention[normChId] = resolvedTtl;
       this.state.retentionTtlByChannel = nextRetention;
+      const nextModes = toNullProtoMap(this.state.retentionModeByChannel);
+      nextModes[normChId] = resolvedMode;
+      this.state.retentionModeByChannel = nextModes;
+      this.state.dms = this.state.dms.map((d) =>
+        String(d.channelId ?? d.id ?? "").toLowerCase() === normChId
+          ? { ...d, disappearing_ttl_seconds: resolvedTtl, retention_mode: resolvedMode }
+          : d,
+      );
       this.setNotice(
         "success",
-        resolvedTtl === null
-          ? "Disappearing mode turned off."
-          : `Disappearing mode set to ${formatDisappearingTtlLabel(resolvedTtl)}.`,
+        resolvedMode === "delete_on_delivery"
+          ? "Messages are now cleared from the server as soon as your devices receive them."
+          : resolvedTtl === null
+            ? "History timer turned off."
+            : `Messages expire after ${formatDisappearingTtlLabel(resolvedTtl)}.`,
       );
       this.render(RENDER_REGIONS.HEADER);
-      return res ?? { channel_id: chId, disappearing_ttl_seconds: resolvedTtl };
+      return res ?? { channel_id: chId, disappearing_ttl_seconds: resolvedTtl, retention_mode: resolvedMode };
     } catch (err) {
       if (err?.status === 403) {
         this.setNotice(
@@ -11935,7 +12103,7 @@ export class CampfireApp {
             : "Only server staff can change disappearing message settings.",
         );
       } else {
-        this.setNotice("warning", err?.message || "Failed to update disappearing message retention.");
+        this.setNotice("warning", err?.message || "Failed to update message history settings.");
       }
       this.render(RENDER_REGIONS.HEADER);
       return null;
@@ -12113,41 +12281,78 @@ export class CampfireApp {
   }
 
   _buildRetentionControl(channelId, isDm) {
+    const isDirect1to1Dm = isDm && this._isDirect1to1Dm(channelId);
     const currentTtl = this.getChannelRetentionTtl(channelId);
-    const selectValue = currentTtl === null ? "" : String(currentTtl);
-    const tooltip =
-      "New messages expire after the timer. Existing history stays. Recipients can still screenshot or save before expiry.";
+    const currentMode = this.getChannelRetentionMode(channelId);
+    const canDeleteOnDelivery =
+      isDirect1to1Dm &&
+      (Boolean(this.state.dmDeleteOnDeliveryEnabled) || currentMode === "delete_on_delivery");
+    const selectValue =
+      isDirect1to1Dm && currentMode === "delete_on_delivery"
+        ? "delete_on_delivery"
+        : currentTtl === null
+          ? ""
+          : String(currentTtl);
+    const tooltip = isDirect1to1Dm
+      ? canDeleteOnDelivery
+        ? "Choose how long new messages stay on the server. After delivery removes server copies once delivered to your devices and theirs; your device keeps its local copy."
+        : "Choose how long new messages stay on the server."
+      : "New messages expire after the timer. Existing history stays. Recipients can still screenshot or save before expiry.";
+    const options = isDirect1to1Dm
+      ? [
+          { value: "", label: "Keep" },
+          ...(canDeleteOnDelivery ? [{ value: "delete_on_delivery", label: "After delivery" }] : []),
+          ...DISAPPEARING_TTL_OPTIONS.filter((opt) => opt.value !== null).map((opt) => ({
+            value: String(opt.value),
+            label: opt.label,
+          })),
+        ]
+      : DISAPPEARING_TTL_OPTIONS.map((opt) => ({
+          value: opt.value === null ? "" : String(opt.value),
+          label: opt.label,
+        }));
     const selectEl = el(
       "select",
       {
         className: "retention-select",
         title: tooltip,
-        "aria-label": "Disappearing message timer",
+        "aria-label": isDirect1to1Dm ? "Message history" : "Disappearing message timer",
         value: selectValue,
         onChange: (e) => {
           const raw = e?.target?.value ?? "";
-          void this.setRetentionTtl(channelId, raw === "" ? null : Number(raw), { isDm });
+          if (raw === "delete_on_delivery") {
+            void this.setRetentionTtl(channelId, null, {
+              isDm,
+              retentionMode: "delete_on_delivery",
+            });
+          } else {
+            void this.setRetentionTtl(channelId, raw === "" ? null : Number(raw), {
+              isDm,
+              retentionMode: raw === "" ? "archive" : "disappearing",
+            });
+          }
         },
       },
-      DISAPPEARING_TTL_OPTIONS.map((opt) =>
+      options.map((opt) =>
         el(
           "option",
           {
-            value: opt.value === null ? "" : String(opt.value),
-            selected: opt.value === currentTtl,
+            value: opt.value,
+            selected: opt.value === selectValue,
           },
           [opt.label],
         ),
       ),
     );
     selectEl.value = selectValue;
+    const isActive = currentTtl !== null || (isDirect1to1Dm && currentMode === "delete_on_delivery");
     return el("label", { className: "retention-control", title: tooltip }, [
       el(
         "span",
         {
-          className: currentTtl !== null ? "retention-label active" : "retention-label",
+          className: isActive ? "retention-label active" : "retention-label",
         },
-        ["Timer"],
+        [isDirect1to1Dm ? "History" : "Timer"],
       ),
       selectEl,
     ]);
