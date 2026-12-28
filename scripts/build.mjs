@@ -29,6 +29,7 @@ const SRC_ASSETS = [
   "pq_worker.js",
   "e2ee_protocol.js",
   "ratchet.js",
+  "treekem.js",
   "cache.js",
   "sanitize.js",
   "virtual_list.js",

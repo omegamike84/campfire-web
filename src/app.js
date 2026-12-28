@@ -70,6 +70,7 @@ import {
   verifyDeviceSelfSig,
   verifyDomainMigrationCert,
   computeCommunityId,
+  detectPhase16Capabilities,
   wrapCekEnvelope,
 } from "./e2ee_protocol.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
@@ -1842,6 +1843,8 @@ export class CampfireApp {
       aiMemoryEvents: [],
       homeDomain: "",
       federationEnabled: false,
+      merkleBatchV1Enabled: false,
+      treekemV2Enabled: false,
       dmFederationPolicy: "peered_only",
       federationPeers: [],
       guestMode: false,
@@ -8737,12 +8740,17 @@ export class CampfireApp {
         this.state.aiAgentsEnabled = Boolean(info?.ai_agents_enabled);
         this.state.homeDomain = sanitizePeerDomain(info?.home_domain || user?.home_domain);
         this.state.federationEnabled = Boolean(info?.federation_enabled);
+        const phase16Caps = detectPhase16Capabilities(info);
+        this.state.merkleBatchV1Enabled = phase16Caps.merkleBatchV1;
+        this.state.treekemV2Enabled = phase16Caps.treekemV2;
         this.state.dmFederationPolicy =
           typeof info?.dm_federation_policy === "string" ? info.dm_federation_policy : "peered_only";
       } catch {
         // Fail closed when server info cannot be loaded.
         this.state.aiAgentsEnabled = false;
         this.state.federationEnabled = false;
+        this.state.merkleBatchV1Enabled = false;
+        this.state.treekemV2Enabled = false;
       }
       void this.loadCommunityRoot();
       if (typeof this.api.listUsers === "function") {
@@ -8962,6 +8970,8 @@ export class CampfireApp {
     this.state.aiMemoryEvents = [];
     this.state.homeDomain = "";
     this.state.federationEnabled = false;
+    this.state.merkleBatchV1Enabled = false;
+    this.state.treekemV2Enabled = false;
     this.state.dmFederationPolicy = "peered_only";
     this.state.federationPeers = [];
     this.state.guestMode = false;

@@ -2212,3 +2212,49 @@ export async function verifyReplicationLogEntry(
   }
   return { ok: true, reason: "ok", entryHash: computedHash };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 16: Post-Quantum Scaling (Merkle-Batch CEK & Hybrid PQ-TreeKEM v2)
+// ---------------------------------------------------------------------------
+
+export {
+  buildCekEnvelopeSigPayload,
+  buildMerkleBatchSigPayload,
+  buildMerkleProofs,
+  buildTreekemCommitSigPayload,
+  CEK_MERKLE_BATCH_SIG_DOMAIN,
+  CEK_MERKLE_LEAF_DOMAIN,
+  CEK_MERKLE_NODE_DOMAIN,
+  computeMerkleLeafHash,
+  computeMerkleNodeHash,
+  computeMerkleRoot,
+  deriveTreekemCekForMember,
+  detectPhase16Capabilities,
+  MAX_MERKLE_PROOF_DEPTH,
+  maxMerkleProofDepth,
+  PHASE16_CAPABILITY_MERKLE_BATCH,
+  PHASE16_CAPABILITY_TREEKEM_V2,
+  PQC_MERKLE_BATCH_PROFILE,
+  PQC_SUITE_TREEKEM_V2,
+  resolveCopathNode,
+  SHA384_DIGEST_BYTES,
+  SHA384_HEX_LEN,
+  TREEKEM_CEK_INFO,
+  TREEKEM_COMMIT_SIG_DOMAIN,
+  TREEKEM_NODE_PRIV_AAD_PREFIX,
+  TREEKEM_NODE_PRIV_INFO,
+  TREEKEM_PATH_INFO,
+  TREEKEM_WRAP_AAD_PREFIX,
+  TREEKEM_WRAP_INFO,
+  treekemCapacity,
+  treekemDirectPath,
+  treekemLeafNodeIndex,
+  treekemLeft,
+  treekemMaxNodeIndex,
+  treekemParent,
+  treekemRight,
+  treekemSibling,
+  verifyMerkleBatchSig,
+  verifyMerkleProof,
+  verifyTreekemCommitSig,
+} from "./treekem.js";

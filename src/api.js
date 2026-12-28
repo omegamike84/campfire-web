@@ -544,6 +544,45 @@ export class CampfireApiClient {
     });
   }
 
+  uploadEnvelopesMerkle(channelId, payload = {}) {
+    const body = {
+      epoch: payload.epoch,
+      sender_device_id: payload.sender_device_id ?? payload.senderDeviceId,
+      envelopes: payload.envelopes,
+      mode: "merkle_batch",
+      merkle_root: payload.merkle_root ?? payload.merkleRoot,
+      batch_sig: payload.batch_sig ?? payload.batchSig,
+      leaf_count: payload.leaf_count ?? payload.leafCount,
+    };
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/envelopes`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  getChannelTreekemState(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/keys/tree`);
+  }
+
+  commitChannelTreekem(channelId, payload) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/keys/tree/commit`, {
+      method: "POST",
+      body: payload,
+    });
+  }
+
+  listChannelTreekemCommits(channelId, { sinceEpoch = 1, since_epoch = undefined, limit = 200 } = {}) {
+    const params = new URLSearchParams();
+    const resolvedSince = since_epoch !== undefined ? since_epoch : sinceEpoch;
+    const cleanSince = Math.max(1, Number.parseInt(String(resolvedSince ?? 1), 10) || 1);
+    const cleanLimit = Math.min(500, Math.max(1, Number.parseInt(String(limit ?? 200), 10) || 200));
+    params.set("since_epoch", String(cleanSince));
+    params.set("limit", String(cleanLimit));
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/keys/tree/commits?${params.toString()}`,
+    );
+  }
+
   // --- Users & Avatars ---
   listUsers({ paginated = true, limit = 200, afterId = null } = {}) {
     const params = new URLSearchParams();
