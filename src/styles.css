@@ -2143,3 +2143,139 @@ button.badge.ai-agent:hover:not(:disabled) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* --- Phase 14: Portal Warmth, Party Travel, Reachability, Contact Cards & Constellation Controls --- */
+.portal-party-strip-host {
+  flex-shrink: 0;
+}
+
+.portal-party-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.75rem;
+  padding: 0.4rem 0.85rem;
+  border-bottom: 1px solid var(--cf-border);
+  background: var(--cf-bg-surface);
+  font-size: 0.82em;
+}
+
+.portal-warmth-badges,
+.party-travel-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.portal-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--cf-border);
+  background: var(--cf-bg-base);
+  color: var(--cf-text-muted);
+  font-size: 0.85em;
+  font-weight: 500;
+}
+
+.portal-badge.portal-warm {
+  border-color: var(--cf-success);
+  color: var(--cf-success);
+}
+
+.portal-badge.portal-full {
+  border-color: var(--cf-warning);
+  color: var(--cf-warning);
+}
+
+.portal-badge.portal-offline {
+  border-color: var(--cf-border);
+  color: var(--cf-text-muted);
+  opacity: 0.8;
+}
+
+.party-whisper-badge {
+  border-color: var(--cf-accent);
+  color: var(--cf-accent);
+}
+
+.visit-key-badge {
+  border-color: var(--cf-success);
+  color: var(--cf-success);
+}
+
+.reachability-select {
+  width: 100%;
+}
+
+.contact-card-label-input {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.contact-card-uses-input {
+  width: 5.5rem;
+}
+
+.contact-card-uri-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--cf-success);
+  border-radius: var(--cf-radius-sm);
+  background: var(--cf-bg-base);
+}
+
+.contact-card-uri {
+  font-family: var(--cf-font-mono);
+  font-size: 0.8em;
+  color: var(--cf-text-primary);
+  word-break: break-all;
+}
+
+.contact-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.contact-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  background: var(--cf-bg-base);
+}
+
+.campsite-map-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.35rem;
+  margin-top: 0.35rem;
+}
+
+.campsite-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  margin-top: 0.4rem;
+}
+
+.campsite-pagination.hidden {
+  display: none;
+}
+
+.campsite-page-info {
+  font-size: 0.82em;
+}
+

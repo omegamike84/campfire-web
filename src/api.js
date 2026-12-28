@@ -1041,6 +1041,209 @@ export class CampfireApiClient {
     return this.request(qs ? `${base}?${qs}` : base);
   }
 
+  // --- Phase 14: Diegetic Portals, Party Travel, Squad Whisper, Reachability & Contact Cards ---
+  // Note: `portalId` MUST preserve exact case (e.g. "Portal_hearth_01").
+  getChannelPortals(channelId) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/portals`);
+  }
+
+  upsertChannelPortal(channelId, portalId, payload = {}) {
+    const body = {
+      target_domain: String(payload?.target_domain ?? payload?.targetDomain ?? "").trim(),
+      target_channel_id: payload?.target_channel_id ?? payload?.targetChannelId ?? null,
+      display_label: String(payload?.display_label ?? payload?.displayLabel ?? "").slice(0, 80),
+    };
+    return this.request(
+      `/api/v1/admin/channels/${encodeURIComponent(channelId)}/portals/${encodeURIComponent(portalId)}`,
+      {
+        method: "PUT",
+        body,
+      },
+    );
+  }
+
+  deleteChannelPortal(channelId, portalId) {
+    return this.request(
+      `/api/v1/admin/channels/${encodeURIComponent(channelId)}/portals/${encodeURIComponent(portalId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  gatherParty(channelId, payload = {}) {
+    const body = {
+      target_domain: String(payload?.target_domain ?? payload?.targetDomain ?? "").trim(),
+      target_channel_id: payload?.target_channel_id ?? payload?.targetChannelId ?? null,
+    };
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/party/gather`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  joinParty(channelId, payload = {}) {
+    const partyId = payload?.party_id ?? payload?.partyId ?? "";
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/party/join`, {
+      method: "POST",
+      body: { party_id: String(partyId) },
+    });
+  }
+
+  leaveParty(channelId, payload = {}) {
+    const partyId = payload?.party_id ?? payload?.partyId ?? "";
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/party/leave`, {
+      method: "POST",
+      body: { party_id: String(partyId) },
+    });
+  }
+
+  departParty(channelId, payload = {}) {
+    const body = {
+      party_id: String(payload?.party_id ?? payload?.partyId ?? ""),
+      target_domain: String(payload?.target_domain ?? payload?.targetDomain ?? "").trim(),
+      target_channel_id: String(payload?.target_channel_id ?? payload?.targetChannelId ?? ""),
+      ttl_seconds: Math.min(
+        300,
+        Math.max(30, Number(payload?.ttl_seconds ?? payload?.ttlSeconds) || 300),
+      ),
+    };
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/party/depart`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  returnHomeParty(channelId, payload = {}) {
+    const partyId = payload?.party_id ?? payload?.partyId ?? null;
+    const body = partyId ? { party_id: String(partyId) } : { party_id: null };
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/party/return-home`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  postPartyWhisperEnvelopes(channelId, payload = {}) {
+    return this.request(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/party/whisper-envelopes`,
+      {
+        method: "POST",
+        body: payload ?? {},
+      },
+    );
+  }
+
+  getPartyWhisperEnvelopes(
+    channelId,
+    { partyId = null, party_id = null, epoch = null, deviceId = null, device_id = null } = {},
+  ) {
+    const params = new URLSearchParams();
+    const resolvedPartyId = party_id ?? partyId;
+    if (resolvedPartyId !== null && resolvedPartyId !== undefined && String(resolvedPartyId).trim() !== "") {
+      params.set("party_id", String(resolvedPartyId));
+    }
+    if (epoch !== null && epoch !== undefined && String(epoch).trim() !== "") {
+      params.set("epoch", String(epoch));
+    }
+    const resolvedDeviceId = device_id ?? deviceId;
+    if (resolvedDeviceId !== null && resolvedDeviceId !== undefined && String(resolvedDeviceId).trim() !== "") {
+      params.set("device_id", String(resolvedDeviceId));
+    }
+    const qs = params.toString();
+    const base = `/api/v1/channels/${encodeURIComponent(channelId)}/party/whisper-envelopes`;
+    return this.request(qs ? `${base}?${qs}` : base);
+  }
+
+  updateMyReachability(inboundReachability) {
+    const mode = String(inboundReachability ?? "").trim().toLowerCase();
+    const allowed = new Set([
+      "friends_only",
+      "peered_servers",
+      "message_requests",
+      "contact_card_only",
+    ]);
+    if (!allowed.has(mode)) {
+      throw new ApiError(
+        "Invalid reachability mode (must be friends_only, peered_servers, message_requests, or contact_card_only).",
+        { code: "invalid_reachability" },
+      );
+    }
+    return this.request("/api/v1/users/me/reachability", {
+      method: "PUT",
+      body: { inbound_reachability: mode },
+    });
+  }
+
+  listMyContactCards() {
+    return this.request("/api/v1/users/me/contact-cards");
+  }
+
+  createContactCard(payload = {}) {
+    const body = {
+      label: String(payload?.label ?? "").trim().slice(0, 64),
+      max_uses: Math.min(
+        1000,
+        Math.max(1, Number.parseInt(String(payload?.max_uses ?? payload?.maxUses ?? 10), 10) || 10),
+      ),
+    };
+    const expires = payload?.expires_in_hours ?? payload?.expiresInHours ?? null;
+    if (expires !== null && expires !== undefined && String(expires).trim() !== "") {
+      const h = Number.parseInt(String(expires), 10);
+      if (Number.isFinite(h) && h >= 1 && h <= 8760) {
+        body.expires_in_hours = h;
+      }
+    }
+    return this.request("/api/v1/users/me/contact-cards", {
+      method: "POST",
+      body,
+    });
+  }
+
+  deleteContactCard(cardId) {
+    return this.request(`/api/v1/users/me/contact-cards/${encodeURIComponent(cardId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  updateChannelFederationAccess(channelId, federationAccess) {
+    const mode = String(federationAccess ?? "").trim().toLowerCase();
+    const allowed = new Set(["local_only", "peered_only", "open_guests"]);
+    if (!allowed.has(mode)) {
+      throw new ApiError(
+        "Invalid channel federation access (must be local_only, peered_only, or open_guests).",
+        { code: "invalid_federation_access" },
+      );
+    }
+    return this.request(
+      `/api/v1/admin/channels/${encodeURIComponent(channelId)}/federation-access`,
+      {
+        method: "PUT",
+        body: { federation_access: mode },
+      },
+    );
+  }
+
+  postVisitKeys(channelId, payload = {}) {
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/visit-keys`, {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
+
+  getVisitKeys(channelId, { epoch = null, deviceId = null, device_id = null } = {}) {
+    const params = new URLSearchParams();
+    if (epoch !== null && epoch !== undefined && String(epoch).trim() !== "") {
+      params.set("epoch", String(epoch));
+    }
+    const resolvedDeviceId = device_id ?? deviceId;
+    if (resolvedDeviceId !== null && resolvedDeviceId !== undefined && String(resolvedDeviceId).trim() !== "") {
+      params.set("device_id", String(resolvedDeviceId));
+    }
+    const qs = params.toString();
+    const base = `/api/v1/channels/${encodeURIComponent(channelId)}/visit-keys`;
+    return this.request(qs ? `${base}?${qs}` : base);
+  }
+
   // --- Phase 10 Wave 2: "Campfire Lit" Gathering Rituals & Zero-Metadata WebPush ---
   getHearthStatus() {
     return this.request("/api/v1/hearth/status");

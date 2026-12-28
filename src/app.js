@@ -13,11 +13,16 @@ import { cropAvatarToCircularData } from "./avatar_crop.js";
 import { EncryptedCache } from "./cache.js";
 import {
   buildMutualEdges,
+  createConstellationViewport,
   filterDirectoryCards,
+  getNexusPaginationState,
   HYBRID_SIG_PUB_LEN,
+  panConstellationBy,
   renderConstellationCanvas,
+  screenToWorldConstellation,
   summarizeCardRooms,
   validateAndVerifyServerCardEnvelope,
+  zoomConstellationAt,
 } from "./campsite.js";
 import {
   aesGcmDecrypt,
@@ -1185,6 +1190,107 @@ function formatRngStatusLabel(status) {
   return "RNG: Idle";
 }
 
+// --- Phase 14: Diegetic Portals, Party Travel, Squad Whisper, Reachability & Contact Cards ---
+export const VALID_PORTAL_WARMTH = Object.freeze(["warm", "full", "offline"]);
+export const VALID_REACHABILITY_MODES = Object.freeze([
+  "friends_only",
+  "peered_servers",
+  "message_requests",
+  "contact_card_only",
+]);
+export const VALID_CHANNEL_FED_ACCESS = Object.freeze([
+  "local_only",
+  "peered_only",
+  "open_guests",
+]);
+
+const UNSAFE_MAP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const CONTACT_CARD_URI_RE = /^campfire:\/\/contact\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=-]{4,512}$/;
+const CONTACT_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\s]/;
+
+export function sanitizeContactCardUri(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 540) return "";
+  if (CONTACT_CONTROL_CHARS_RE.test(trimmed)) return "";
+  // Guard against script/html injection or alternate schemes.
+  if (!trimmed.startsWith("campfire://contact/")) return "";
+  if (!CONTACT_CARD_URI_RE.test(trimmed)) return "";
+  if (trimmed.includes("<") || trimmed.includes(">") || trimmed.includes('"') || trimmed.includes("'")) {
+    return "";
+  }
+  return trimmed;
+}
+
+export function normalizePortalSummary(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const portalId = String(raw.portal_id ?? raw.portalId ?? "").trim();
+  if (!portalId || UNSAFE_MAP_KEYS.has(portalId)) return null;
+  const rawWarmth = String(raw.warmth_status ?? raw.warmthStatus ?? "offline")
+    .trim()
+    .toLowerCase();
+  const warmth = VALID_PORTAL_WARMTH.includes(rawWarmth) ? rawWarmth : "offline";
+  const occ = Math.max(0, Number.parseInt(String(raw.occupant_count ?? 0), 10) || 0);
+  const maxOcc = Math.max(0, Number.parseInt(String(raw.max_occupants ?? 0), 10) || 0);
+  const openSeats =
+    raw.open_seats !== undefined && raw.open_seats !== null
+      ? Math.max(0, Number.parseInt(String(raw.open_seats), 10) || 0)
+      : Math.max(0, maxOcc - occ);
+  return {
+    id: String(raw.id ?? portalId),
+    channel_id: String(raw.channel_id ?? "").trim().toLowerCase(),
+    portal_id: portalId,
+    target_domain: sanitizePeerDomain(raw.target_domain ?? "") || String(raw.target_domain ?? "").trim().toLowerCase(),
+    target_channel_id: raw.target_channel_id ? String(raw.target_channel_id).trim() : null,
+    display_label: sanitizeRemoteDisplay(raw.display_label ?? portalId, 80) || portalId,
+    warmth_status: warmth,
+    occupant_count: occ,
+    max_occupants: maxOcc,
+    open_seats: openSeats,
+  };
+}
+
+export function normalizePartySummary(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const partyId = String(raw.party_id ?? raw.id ?? "").trim();
+  if (!partyId || UNSAFE_MAP_KEYS.has(partyId)) return null;
+  const membersRaw = Array.isArray(raw.member_ids)
+    ? raw.member_ids
+    : Array.isArray(raw.members)
+      ? raw.members
+      : [];
+  const memberIds = [];
+  const seen = new Set();
+  for (const m of membersRaw) {
+    const uid =
+      typeof m === "string"
+        ? m.trim().toLowerCase()
+        : String(m?.user_id ?? m?.id ?? "").trim().toLowerCase();
+    if (uid && !seen.has(uid)) {
+      seen.add(uid);
+      memberIds.push(uid);
+    }
+  }
+  const epochNum = Number.parseInt(String(raw.party_epoch ?? 0), 10);
+  return {
+    party_id: partyId,
+    channel_id: String(raw.channel_id ?? "").trim().toLowerCase(),
+    leader_user_id: raw.leader_user_id
+      ? String(raw.leader_user_id).trim().toLowerCase()
+      : (memberIds[0] ?? null),
+    member_ids: memberIds,
+    target_domain: sanitizePeerDomain(raw.target_domain ?? "") || "",
+    target_channel_id: raw.target_channel_id ? String(raw.target_channel_id).trim() : null,
+    status: String(raw.status ?? "gathering").trim().toLowerCase(),
+    party_epoch: Number.isFinite(epochNum) && epochNum >= 0 ? epochNum : 0,
+  };
+}
+
+export function normalizeReachabilityMode(raw) {
+  const mode = String(raw ?? "").trim().toLowerCase();
+  return VALID_REACHABILITY_MODES.includes(mode) ? mode : "friends_only";
+}
+
 function concatUint8Arrays(...parts) {
   let total = 0;
   for (const part of parts) total += part.byteLength;
@@ -1612,6 +1718,10 @@ export class CampfireApp {
       campsiteLoading: false,
       campsiteError: "",
       campsiteTotal: 0,
+      campsiteLimit: 50,
+      campsiteOffset: 0,
+      campsiteHoveredDomain: "",
+      campsiteViewport: createConstellationViewport(),
       hearthStatus: createEmptyHearthState(),
       sparkDraftNote: "",
       sparkDraftTtlMinutes: "20",
@@ -1655,6 +1765,17 @@ export class CampfireApp {
       tabletopSfxCount: 0,
       tabletopLastExportUrl: "",
       tabletopLastEmittedState: null,
+      portalsByChannel: Object.create(null),
+      partiesByChannel: Object.create(null),
+      partyWhisperStatusByChannel: Object.create(null),
+      visitKeysByChannel: Object.create(null),
+      inboundReachability: "friends_only",
+      contactCards: [],
+      contactCardDraftLabel: "",
+      contactCardDraftMaxUses: "10",
+      contactCardLastUri: "",
+      contactCardError: "",
+      contactCardBusy: false,
     };
     this._tabletopHost = null;
     this._tabletopCanvas = null;
@@ -3445,6 +3566,67 @@ export class CampfireApp {
           this.render(RENDER_REGIONS.MODAL);
         }
       }
+    } else if (frame.type === "portal_updated") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      if (chId) {
+        const action = String(payload.action ?? "upsert").trim().toLowerCase();
+        const portalId = String(payload.portal_id ?? payload.portal?.portal_id ?? "").trim();
+        if (action === "delete" && portalId) {
+          this._deleteChannelPortal(chId, portalId);
+        } else if (payload.portal) {
+          this._upsertChannelPortal(chId, payload.portal);
+        }
+        this.render(RENDER_REGIONS.HEADER);
+      }
+    } else if (frame.type === "party_updated") {
+      const chId = String(payload.channel_id ?? payload.party?.channel_id ?? "").trim().toLowerCase();
+      if (chId) {
+        const action = String(payload.action ?? "").trim().toLowerCase();
+        if (action === "return_home" || !payload.party) {
+          this._setChannelParty(chId, null);
+        } else {
+          this._setChannelParty(chId, payload.party);
+        }
+        if (payload.visit_epoch !== undefined && payload.visit_epoch !== null) {
+          const visitEpochNum = Number.parseInt(String(payload.visit_epoch), 10);
+          if (Number.isFinite(visitEpochNum) && visitEpochNum >= 0) {
+            const nextVisit = toNullProtoMap(this.state.visitKeysByChannel);
+            nextVisit[chId] = {
+              ...(Object.hasOwn(nextVisit, chId) ? nextVisit[chId] : {}),
+              visit_epoch: visitEpochNum,
+            };
+            this.state.visitKeysByChannel = nextVisit;
+          }
+        }
+        this.render(RENDER_REGIONS.HEADER);
+      }
+    } else if (frame.type === "party_whisper_envelope") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      if (chId) {
+        const epochNum = Number.parseInt(String(payload.party_epoch ?? 0), 10);
+        const nextWhisper = toNullProtoMap(this.state.partyWhisperStatusByChannel);
+        nextWhisper[chId] = {
+          available: true,
+          party_id: String(payload.party_id ?? "").trim(),
+          party_epoch: Number.isFinite(epochNum) && epochNum >= 0 ? epochNum : 0,
+          recipient_device_id: String(payload.recipient_device_id ?? "").trim().toLowerCase(),
+        };
+        this.state.partyWhisperStatusByChannel = nextWhisper;
+        this.render(RENDER_REGIONS.HEADER);
+      }
+    } else if (frame.type === "visit_key_available") {
+      const chId = String(payload.channel_id ?? "").trim().toLowerCase();
+      if (chId) {
+        const epochNum = Number.parseInt(String(payload.visit_epoch ?? 0), 10);
+        const nextVisit = toNullProtoMap(this.state.visitKeysByChannel);
+        nextVisit[chId] = {
+          available: true,
+          visit_epoch: Number.isFinite(epochNum) && epochNum >= 0 ? epochNum : 0,
+          recipient_device_id: String(payload.recipient_device_id ?? "").trim().toLowerCase(),
+        };
+        this.state.visitKeysByChannel = nextVisit;
+        this.render(RENDER_REGIONS.HEADER);
+      }
     } else if (frame.type === "error") {
       const pending = this._pendingWsPosture;
       if (pending) {
@@ -3565,6 +3747,294 @@ export class CampfireApp {
       delete next[chId];
     }
     this.state.cowatchStateByChannel = next;
+  }
+
+  // --- Phase 14: Diegetic Portals, Party Travel, Squad Whisper, Reachability & Contact Cards ---
+  _getChannelPortals(channelId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return [];
+    const container = this.state.portalsByChannel;
+    if (!container || typeof container !== "object" || !Object.hasOwn(container, chId)) {
+      return [];
+    }
+    const portalMap = container[chId];
+    if (!portalMap || typeof portalMap !== "object") return [];
+    const list = [];
+    for (const key of Object.keys(portalMap)) {
+      if (portalMap[key]) list.push(portalMap[key]);
+    }
+    return list.sort((a, b) =>
+      a.portal_id < b.portal_id ? -1 : a.portal_id > b.portal_id ? 1 : 0,
+    );
+  }
+
+  _setChannelPortals(channelId, rawPortals) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return;
+    const portalMap = Object.create(null);
+    if (Array.isArray(rawPortals)) {
+      for (const raw of rawPortals) {
+        const normalized = normalizePortalSummary(raw);
+        if (normalized) {
+          portalMap[normalized.portal_id] = normalized;
+        }
+      }
+    }
+    const next = toNullProtoMap(this.state.portalsByChannel);
+    next[chId] = portalMap;
+    this.state.portalsByChannel = next;
+  }
+
+  _upsertChannelPortal(channelId, rawPortal) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const normalized = normalizePortalSummary(rawPortal);
+    if (!chId || !normalized) return null;
+    const prevContainer = this.state.portalsByChannel;
+    const existingMap =
+      prevContainer && typeof prevContainer === "object" && Object.hasOwn(prevContainer, chId)
+        ? prevContainer[chId]
+        : null;
+    const portalMap = toNullProtoMap(existingMap);
+    portalMap[normalized.portal_id] = normalized;
+    const next = toNullProtoMap(prevContainer);
+    next[chId] = portalMap;
+    this.state.portalsByChannel = next;
+    return normalized;
+  }
+
+  _deleteChannelPortal(channelId, portalId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const pid = String(portalId ?? "").trim();
+    if (!chId || !pid || UNSAFE_MAP_KEYS.has(pid)) return;
+    const prevContainer = this.state.portalsByChannel;
+    if (!prevContainer || typeof prevContainer !== "object" || !Object.hasOwn(prevContainer, chId)) {
+      return;
+    }
+    const portalMap = toNullProtoMap(prevContainer[chId]);
+    if (Object.hasOwn(portalMap, pid)) {
+      delete portalMap[pid];
+      const next = toNullProtoMap(prevContainer);
+      next[chId] = portalMap;
+      this.state.portalsByChannel = next;
+    }
+  }
+
+  _getChannelParty(channelId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return null;
+    const container = this.state.partiesByChannel;
+    if (!container || typeof container !== "object" || !Object.hasOwn(container, chId)) {
+      return null;
+    }
+    return container[chId] ?? null;
+  }
+
+  _setChannelParty(channelId, rawParty) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return null;
+    const next = toNullProtoMap(this.state.partiesByChannel);
+    if (!rawParty) {
+      if (Object.hasOwn(next, chId)) delete next[chId];
+      this.state.partiesByChannel = next;
+      return null;
+    }
+    const normalized = normalizePartySummary(rawParty);
+    if (!normalized || normalized.member_ids.length === 0) {
+      if (Object.hasOwn(next, chId)) delete next[chId];
+      this.state.partiesByChannel = next;
+      return null;
+    }
+    next[chId] = normalized;
+    this.state.partiesByChannel = next;
+    return normalized;
+  }
+
+  async loadChannelPortals(channelId = this.state.activeChannelId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId || this.state.demoMode || typeof this.api.getChannelPortals !== "function") return [];
+    try {
+      const portals = await this.api.getChannelPortals(chId);
+      this._setChannelPortals(chId, Array.isArray(portals) ? portals : []);
+      this.render(RENDER_REGIONS.HEADER);
+      return this._getChannelPortals(chId);
+    } catch {
+      return this._getChannelPortals(chId);
+    }
+  }
+
+  async gatherChannelParty(channelId = this.state.activeChannelId, portal = null) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    if (!chId) return null;
+    if (this.state.demoMode || typeof this.api.gatherParty !== "function") {
+      const myUid = String(this.state.user?.id ?? "me").trim().toLowerCase();
+      const p = this._setChannelParty(chId, {
+        party_id: "demo-party",
+        channel_id: chId,
+        leader_user_id: myUid,
+        member_ids: [myUid],
+        target_domain: portal?.target_domain ?? "",
+        target_channel_id: portal?.target_channel_id ?? null,
+        status: "gathering",
+        party_epoch: 1,
+      });
+      this.render(RENDER_REGIONS.HEADER);
+      return p;
+    }
+    try {
+      const res = await this.api.gatherParty(chId, {
+        target_domain: portal?.target_domain ?? "",
+        target_channel_id: portal?.target_channel_id ?? null,
+      });
+      const p = this._setChannelParty(chId, res?.party ?? res);
+      this.setNotice("success", "Party gathered — invite friends to depart together.");
+      this.render(RENDER_REGIONS.HEADER);
+      return p;
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to gather party.");
+      return null;
+    }
+  }
+
+  async departChannelParty(channelId = this.state.activeChannelId, portal = null) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const party = this._getChannelParty(chId);
+    const portals = this._getChannelPortals(chId);
+    const target =
+      portal ??
+      portals.find((p) => p.warmth_status === "warm") ??
+      portals[0] ??
+      null;
+    if (!chId || !party || !target || !target.target_channel_id) {
+      this.setNotice("warning", "Gather a party and select a warm portal first.");
+      return null;
+    }
+    if (this.state.demoMode || typeof this.api.departParty !== "function") {
+      const p = this._setChannelParty(chId, { ...party, status: "departed", target_domain: target.target_domain });
+      this.render(RENDER_REGIONS.HEADER);
+      return p;
+    }
+    try {
+      const res = await this.api.departParty(chId, {
+        party_id: party.party_id,
+        target_domain: target.target_domain,
+        target_channel_id: target.target_channel_id,
+      });
+      const p = this._setChannelParty(chId, res?.party ?? { ...party, status: "departed" });
+      this.setNotice("success", `Party departing together to ${target.display_label}.`);
+      this.render(RENDER_REGIONS.HEADER);
+      return p;
+    } catch (err) {
+      this.setNotice("danger", err?.message || "Failed to depart with party.");
+      return null;
+    }
+  }
+
+  async returnHomeChannelParty(channelId = this.state.activeChannelId) {
+    const chId = String(channelId ?? "").trim().toLowerCase();
+    const party = this._getChannelParty(chId);
+    if (!chId) return false;
+    if (!this.state.demoMode && typeof this.api.returnHomeParty === "function") {
+      try {
+        await this.api.returnHomeParty(chId, { party_id: party?.party_id ?? null });
+      } catch (err) {
+        this.setNotice("danger", err?.message || "Failed to return party home.");
+        return false;
+      }
+    }
+    this._setChannelParty(chId, null);
+    this.setNotice("success", "Returned home together.");
+    this.render(RENDER_REGIONS.HEADER);
+    return true;
+  }
+
+  async updateInboundReachability(mode) {
+    const normalized = normalizeReachabilityMode(mode);
+    const prev = this.state.inboundReachability;
+    this.state.inboundReachability = normalized;
+    this.render(RENDER_REGIONS.MODAL);
+    if (this.state.demoMode || typeof this.api.updateMyReachability !== "function") {
+      return normalized;
+    }
+    try {
+      await this.api.updateMyReachability(normalized);
+      this.setNotice("success", `Inbound reachability set to ${normalized.replace(/_/g, " ")}.`);
+      return normalized;
+    } catch (err) {
+      this.state.inboundReachability = prev;
+      this.setNotice("danger", err?.message || "Failed to update reachability.");
+      this.render(RENDER_REGIONS.MODAL);
+      return prev;
+    }
+  }
+
+  async loadMyContactCards() {
+    if (this.state.demoMode || typeof this.api.listMyContactCards !== "function") return [];
+    try {
+      const cards = await this.api.listMyContactCards();
+      this.state.contactCards = Array.isArray(cards) ? cards : [];
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return this.state.contactCards;
+    } catch (err) {
+      this.state.contactCardError = err?.message || "Failed to load contact cards.";
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+      return [];
+    }
+  }
+
+  async createMyContactCard({ label = "", maxUses = 10 } = {}) {
+    this.state.contactCardBusy = true;
+    this.state.contactCardError = "";
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    try {
+      if (this.state.demoMode || typeof this.api.createContactCard !== "function") {
+        const safeUri = sanitizeContactCardUri(
+          `campfire://contact/demo.example/card-${Date.now()}`,
+        );
+        this.state.contactCardLastUri = safeUri;
+        return { contact_uri: safeUri };
+      }
+      const created = await this.api.createContactCard({
+        label: String(label ?? "").trim().slice(0, 64),
+        max_uses: Number.parseInt(String(maxUses ?? 10), 10) || 10,
+      });
+      const safeUri = sanitizeContactCardUri(created?.contact_uri ?? "");
+      if (created?.contact_uri && !safeUri) {
+        this.state.contactCardError = "Server returned an invalid contact card URI.";
+      } else {
+        this.state.contactCardLastUri = safeUri;
+      }
+      this.state.contactCardDraftLabel = "";
+      await this.loadMyContactCards();
+      return created;
+    } catch (err) {
+      this.state.contactCardError = err?.message || "Failed to generate contact card.";
+      return null;
+    } finally {
+      this.state.contactCardBusy = false;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
+  }
+
+  async deleteMyContactCard(cardId) {
+    if (!cardId) return false;
+    this.state.contactCardBusy = true;
+    this.state.contactCardError = "";
+    if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    try {
+      if (!this.state.demoMode && typeof this.api.deleteContactCard === "function") {
+        await this.api.deleteContactCard(cardId);
+      }
+      this.state.contactCards = (Array.isArray(this.state.contactCards) ? this.state.contactCards : []).filter(
+        (c) => String(c?.id ?? "") !== String(cardId),
+      );
+      return true;
+    } catch (err) {
+      this.state.contactCardError = err?.message || "Failed to revoke contact card.";
+      return false;
+    } finally {
+      this.state.contactCardBusy = false;
+      if (this.state.modal === "profile") this.render(RENDER_REGIONS.MODAL);
+    }
   }
 
   // --- Phase 13: Tabletop OS State & Controller Methods ---
@@ -4788,6 +5258,12 @@ export class CampfireApp {
     if (Object.hasOwn(snapshot, "tables")) {
       this._setChannelTables(chId, snapshot.tables);
     }
+    if (Object.hasOwn(snapshot, "portals")) {
+      this._setChannelPortals(chId, snapshot.portals);
+    }
+    if (Object.hasOwn(snapshot, "party")) {
+      this._setChannelParty(chId, snapshot.party);
+    }
     this.render(RENDER_REGIONS.HEADER | RENDER_REGIONS.RIGHT_RAIL);
   }
 
@@ -5942,6 +6418,8 @@ export class CampfireApp {
           tag: this.state.campsiteTag,
           theme: this.state.campsiteTheme,
           minOpenSeats: this.state.campsiteMinOpenSeats,
+          limit: this.state.campsiteLimit,
+          offset: this.state.campsiteOffset,
         });
         const list = Array.isArray(payload?.cards) ? payload.cards : [];
         for (const item of list) {
@@ -6078,6 +6556,14 @@ export class CampfireApp {
       filtered,
       this.state.campsiteEdges,
       this.state.campsiteSelectedDomain,
+      null,
+      {
+        hoveredDomain: this.state.campsiteHoveredDomain,
+        viewport: this.state.campsiteViewport,
+        applyDpr: true,
+        cssWidth: 640,
+        cssHeight: 300,
+      },
     );
     this._lastCampsiteNodes = rendered.nodes || [];
   }
@@ -6211,11 +6697,54 @@ export class CampfireApp {
           type: "button",
           className: "primary",
           onClick: () => {
+            this.state.campsiteOffset = 0;
             void this.refreshCampsiteDirectory();
           },
         },
         ["Load"],
       ),
+    ]);
+    const paginationSpan = el("span", { className: "muted campsite-page-info" }, [""]);
+    const prevPageBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "compact-btn",
+        onClick: () => {
+          const pg = getNexusPaginationState({
+            limit: this.state.campsiteLimit,
+            offset: this.state.campsiteOffset,
+            total: this.state.campsiteTotal,
+          });
+          if (!pg.hasPrev) return;
+          this.state.campsiteOffset = pg.prevOffset;
+          void this.refreshCampsiteDirectory();
+        },
+      },
+      ["Prev"],
+    );
+    const nextPageBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "compact-btn",
+        onClick: () => {
+          const pg = getNexusPaginationState({
+            limit: this.state.campsiteLimit,
+            offset: this.state.campsiteOffset,
+            total: this.state.campsiteTotal,
+          });
+          if (!pg.hasNext) return;
+          this.state.campsiteOffset = pg.nextOffset;
+          void this.refreshCampsiteDirectory();
+        },
+      },
+      ["Next"],
+    );
+    const paginationRow = el("div", { className: "campsite-pagination hidden" }, [
+      prevPageBtn,
+      paginationSpan,
+      nextPageBtn,
     ]);
     const neighborhoodStatsSpan = el("span", { className: "muted" }, [""]);
     const neighborhoodRow = el("div", { className: "row-inline" }, [
@@ -6244,6 +6773,10 @@ export class CampfireApp {
       nexusRow,
       neighborhoodRow,
       neighborhoodStatsSpan,
+      paginationRow,
+      paginationSpan,
+      prevPageBtn,
+      nextPageBtn,
       relayInput,
       queryInput,
       tagInput,
@@ -6251,6 +6784,7 @@ export class CampfireApp {
       seatsInput,
       errorHost,
       resultsHost,
+      paginationRow,
       previewHost,
       canvasActive: false,
       close,
@@ -6274,6 +6808,7 @@ export class CampfireApp {
       ]),
       errorHost,
       resultsHost,
+      paginationRow,
       previewHost,
     ];
   }
@@ -6303,6 +6838,20 @@ export class CampfireApp {
     refs.nexusRow.className = isNexus ? "campsite-relay-row" : "campsite-relay-row hidden";
     refs.neighborhoodRow.className = !isNexus ? "row-inline" : "row-inline hidden";
     refs.neighborhoodStatsSpan.textContent = `${filtered.length} shown · ${this.state.campsiteEdges.length} mutual portals`;
+    if (refs.paginationRow) {
+      const pg = getNexusPaginationState({
+        limit: this.state.campsiteLimit,
+        offset: this.state.campsiteOffset,
+        total: this.state.campsiteTotal,
+      });
+      const showPagination = isNexus && pg.total > pg.limit;
+      refs.paginationRow.className = showPagination
+        ? "campsite-pagination"
+        : "campsite-pagination hidden";
+      refs.paginationSpan.textContent = `Page ${pg.page} / ${pg.totalPages} (${pg.total} total)`;
+      refs.prevPageBtn.disabled = !pg.hasPrev;
+      refs.nextPageBtn.disabled = !pg.hasNext;
+    }
 
     syncInputValue(refs.relayInput, this.state.campsiteRelayUrl);
     syncInputValue(refs.queryInput, this.state.campsiteQuery);
@@ -6335,6 +6884,26 @@ export class CampfireApp {
       ]);
     } else if (isMap) {
       if (!refs.canvasActive || !this._campsiteCanvas) {
+        const hitTestNode = (e) => {
+          const rect = canvas.getBoundingClientRect?.();
+          if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+          const sx = ((e.clientX - rect.left) / rect.width) * 640;
+          const sy = ((e.clientY - rect.top) / rect.height) * 300;
+          const world = screenToWorldConstellation(sx, sy, this.state.campsiteViewport, 640, 300);
+          let hit = null;
+          let bestDist = Infinity;
+          for (const node of this._lastCampsiteNodes || []) {
+            const dx = world.x - node.x;
+            const dy = world.y - node.y;
+            const d = Math.hypot(dx, dy);
+            const hitRadius = node.radius + Math.max(6, 10 / (this.state.campsiteViewport?.zoom || 1));
+            if (d <= hitRadius && d < bestDist) {
+              bestDist = d;
+              hit = node;
+            }
+          }
+          return hit;
+        };
         const canvas = el("canvas", {
           className: "campsite-canvas",
           width: "640",
@@ -6342,31 +6911,104 @@ export class CampfireApp {
           role: "img",
           "aria-label": "2D Campsite Constellation Map",
           onClick: (e) => {
-            const rect = canvas.getBoundingClientRect?.();
-            if (!rect || rect.width <= 0 || rect.height <= 0) return;
-            const x = ((e.clientX - rect.left) / rect.width) * Number(canvas.width || 640);
-            const y = ((e.clientY - rect.top) / rect.height) * Number(canvas.height || 300);
-            let hit = null;
-            let bestDist = Infinity;
-            for (const node of this._lastCampsiteNodes || []) {
-              const dx = x - node.x;
-              const dy = y - node.y;
-              const d = Math.hypot(dx, dy);
-              if (d <= node.radius + 10 && d < bestDist) {
-                bestDist = d;
-                hit = node;
-              }
-            }
+            const hit = hitTestNode(e);
             if (hit) {
               this.state.campsiteSelectedDomain = hit.domain;
               this.render(RENDER_REGIONS.CAMPSITE_BODY);
             }
           },
+          onMouseMove: (e) => {
+            const hit = hitTestNode(e);
+            const nextHover = hit ? hit.domain : "";
+            if (nextHover !== this.state.campsiteHoveredDomain) {
+              this.state.campsiteHoveredDomain = nextHover;
+              this._drawCampsiteCanvas();
+            }
+          },
+          onMouseLeave: () => {
+            if (this.state.campsiteHoveredDomain) {
+              this.state.campsiteHoveredDomain = "";
+              this._drawCampsiteCanvas();
+            }
+          },
+          onWheel: (e) => {
+            e.preventDefault?.();
+            const rect = canvas.getBoundingClientRect?.();
+            const ax = rect && rect.width > 0 ? ((e.clientX - rect.left) / rect.width) * 640 : 320;
+            const ay = rect && rect.height > 0 ? ((e.clientY - rect.top) / rect.height) * 300 : 150;
+            const factor = e.deltaY < 0 ? 1.18 : 0.85;
+            this.state.campsiteViewport = zoomConstellationAt(
+              this.state.campsiteViewport,
+              factor,
+              ax,
+              ay,
+              640,
+              300,
+            );
+            this._drawCampsiteCanvas();
+          },
         });
+        const mapControls = el("div", { className: "campsite-map-controls" }, [
+          el(
+            "button",
+            {
+              type: "button",
+              className: "compact-btn",
+              onClick: () => {
+                this.state.campsiteViewport = zoomConstellationAt(
+                  this.state.campsiteViewport,
+                  1.25,
+                  320,
+                  150,
+                  640,
+                  300,
+                );
+                this._drawCampsiteCanvas();
+              },
+            },
+            ["+"],
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "compact-btn",
+              onClick: () => {
+                this.state.campsiteViewport = zoomConstellationAt(
+                  this.state.campsiteViewport,
+                  0.8,
+                  320,
+                  150,
+                  640,
+                  300,
+                );
+                this._drawCampsiteCanvas();
+              },
+            },
+            ["−"],
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "compact-btn",
+              onClick: () => {
+                this.state.campsiteViewport = panConstellationBy(
+                  this.state.campsiteViewport,
+                  0,
+                  0,
+                );
+                this.state.campsiteViewport = createConstellationViewport();
+                this._drawCampsiteCanvas();
+              },
+            },
+            ["Reset View"],
+          ),
+        ]);
         this._campsiteCanvas = canvas;
         refs.canvasActive = true;
         replaceChildrenSafe(refs.resultsHost, [
-          el("div", { className: "campsite-map-wrap" }, [canvas]),
+          el("div", { className: "campsite-map-wrap" }, [canvas, mapControls]),
         ]);
       }
     } else {
@@ -6710,6 +7352,10 @@ export class CampfireApp {
         activitiesByUser: this.state.activitiesByUser,
         bardListenMode: this.state.bardListenMode,
         tablesByChannel: this.state.tablesByChannel,
+        portalsByChannel: this.state.portalsByChannel,
+        partiesByChannel: this.state.partiesByChannel,
+        partyWhisperStatusByChannel: this.state.partyWhisperStatusByChannel,
+        visitKeysByChannel: this.state.visitKeysByChannel,
         aiAgentsEnabled: this.state.aiAgentsEnabled,
         federationEnabled: this.state.federationEnabled,
         dmFederationPolicy: this.state.dmFederationPolicy,
@@ -6782,6 +7428,10 @@ export class CampfireApp {
       this.state.activitiesByUser = Object.create(null);
       this.state.bardListenMode = "room_aux";
       this.state.tablesByChannel = Object.create(null);
+      this.state.portalsByChannel = Object.create(null);
+      this.state.partiesByChannel = Object.create(null);
+      this.state.partyWhisperStatusByChannel = Object.create(null);
+      this.state.visitKeysByChannel = Object.create(null);
       this._resetTabletopRuntime();
       this._pendingWsPosture = null;
       this.state.modal = null;
@@ -6870,6 +7520,10 @@ export class CampfireApp {
       this.state.activitiesByUser = toNullProtoMap(saved.activitiesByUser);
       this.state.bardListenMode = normalizeBardListenMode(saved.bardListenMode);
       this.state.tablesByChannel = cloneNestedNullProtoMap(saved.tablesByChannel);
+      this.state.portalsByChannel = cloneNestedNullProtoMap(saved.portalsByChannel);
+      this.state.partiesByChannel = toNullProtoMap(saved.partiesByChannel);
+      this.state.partyWhisperStatusByChannel = toNullProtoMap(saved.partyWhisperStatusByChannel);
+      this.state.visitKeysByChannel = toNullProtoMap(saved.visitKeysByChannel);
       this._resetTabletopRuntime();
       this.state.aiAgentsEnabled = saved.aiAgentsEnabled;
       this.state.federationEnabled = saved.federationEnabled;
@@ -7524,6 +8178,17 @@ export class CampfireApp {
     this.state.activitiesByUser = Object.create(null);
     this.state.bardListenMode = "room_aux";
     this.state.tablesByChannel = Object.create(null);
+    this.state.portalsByChannel = Object.create(null);
+    this.state.partiesByChannel = Object.create(null);
+    this.state.partyWhisperStatusByChannel = Object.create(null);
+    this.state.visitKeysByChannel = Object.create(null);
+    this.state.inboundReachability = "friends_only";
+    this.state.contactCards = [];
+    this.state.contactCardDraftLabel = "";
+    this.state.contactCardDraftMaxUses = "10";
+    this.state.contactCardLastUri = "";
+    this.state.contactCardError = "";
+    this.state.contactCardBusy = false;
     this._resetTabletopRuntime();
     this._pendingWsPosture = null;
     this.state.view = "auth";
@@ -9378,6 +10043,7 @@ export class CampfireApp {
                   this.state.modal = "profile";
                   this.render(RENDER_REGIONS.MODAL);
                   void this.refreshNotificationSettings();
+                  void this.loadMyContactCards();
                 },
               },
               ["⚙"],
@@ -10709,6 +11375,113 @@ export class CampfireApp {
               )
             : el("div", { className: "muted" }, ["No push subscriptions registered."]),
         ]),
+        el("div", { className: "settings-section reachability-section" }, [
+          el("div", { className: "section-label" }, ["Inbound Reachability & PQ Contact Cards"]),
+          el("div", { className: "field" }, [
+            el("label", {}, ["Who can start a DM or reach you"]),
+            el(
+              "select",
+              {
+                className: "reachability-select",
+                "aria-label": "Inbound reachability",
+                value: normalizeReachabilityMode(this.state.inboundReachability),
+                onChange: (e) => {
+                  void this.updateInboundReachability(e.target.value);
+                },
+              },
+              [
+                el("option", { value: "friends_only", selected: this.state.inboundReachability === "friends_only" }, [
+                  "Friends only",
+                ]),
+                el("option", { value: "peered_servers", selected: this.state.inboundReachability === "peered_servers" }, [
+                  "Peered servers",
+                ]),
+                el("option", { value: "message_requests", selected: this.state.inboundReachability === "message_requests" }, [
+                  "Message requests",
+                ]),
+                el("option", { value: "contact_card_only", selected: this.state.inboundReachability === "contact_card_only" }, [
+                  "PQ Contact Card only",
+                ]),
+              ],
+            ),
+          ]),
+          el("div", { className: "field" }, [
+            el("label", {}, ["Generate PQ Contact Card (campfire://contact/...)"]),
+            el("div", { className: "row-inline" }, [
+              el("input", {
+                type: "text",
+                className: "contact-card-label-input",
+                maxlength: "64",
+                placeholder: "Label (e.g. Game Night)",
+                value: String(this.state.contactCardDraftLabel || ""),
+                onInput: (e) => {
+                  this.state.contactCardDraftLabel = e.target.value;
+                },
+              }),
+              el("input", {
+                type: "number",
+                className: "contact-card-uses-input",
+                min: "1",
+                max: "1000",
+                value: String(this.state.contactCardDraftMaxUses || "10"),
+                onInput: (e) => {
+                  this.state.contactCardDraftMaxUses = e.target.value;
+                },
+              }),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "primary compact-btn contact-card-create-btn",
+                  disabled: this.state.contactCardBusy,
+                  onClick: () => {
+                    void this.createMyContactCard({
+                      label: this.state.contactCardDraftLabel,
+                      maxUses: this.state.contactCardDraftMaxUses,
+                    });
+                  },
+                },
+                ["Create Card"],
+              ),
+            ]),
+          ]),
+          this.state.contactCardLastUri
+            ? el("div", { className: "contact-card-uri-box", role: "status" }, [
+                el("div", { className: "muted" }, ["Shareable PQ Contact Card URI (shown once):"]),
+                el("code", { className: "contact-card-uri" }, [
+                  sanitizeContactCardUri(this.state.contactCardLastUri),
+                ]),
+              ])
+            : null,
+          this.state.contactCardError
+            ? el("div", { className: "muted push-error", role: "alert" }, [this.state.contactCardError])
+            : null,
+          Array.isArray(this.state.contactCards) && this.state.contactCards.length > 0
+            ? el(
+                "div",
+                { className: "contact-card-list" },
+                this.state.contactCards.map((card) =>
+                  el("div", { className: "contact-card-row" }, [
+                    el("span", { className: "muted" }, [
+                      `${sanitizeRemoteDisplay(card.label || "Contact Card", 64)} · ${Number(card.uses_count) || 0}/${Number(card.max_uses) || 1} uses`,
+                    ]),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "compact-btn danger",
+                        disabled: this.state.contactCardBusy,
+                        onClick: () => {
+                          void this.deleteMyContactCard(card.id);
+                        },
+                      },
+                      ["Revoke"],
+                    ),
+                  ]),
+                ),
+              )
+            : el("div", { className: "muted" }, ["No active PQ contact cards."]),
+        ]),
         el("div", { className: "row-inline" }, [
           el("button", { onClick: close }, ["Close"]),
         ]),
@@ -11646,6 +12419,7 @@ export class CampfireApp {
     const bridgeBannerHost = el("div", { className: "bridge-banner-host" });
     const archivedBannerHost = el("div", { className: "archived-banner-host" });
     const mediaStripHost = el("div", { className: "media-strip-host" });
+    const portalPartyStripHost = el("div", { className: "portal-party-strip-host" });
     const callBarHost = el("div", { className: "call-bar-host" });
     const messageListEl = el("div", { className: "message-list" });
     const toysHost = el("div", { className: "toys-host" });
@@ -11683,6 +12457,7 @@ export class CampfireApp {
       bridgeBannerHost,
       archivedBannerHost,
       mediaStripHost,
+      portalPartyStripHost,
       callBarHost,
       messageListEl,
       toysHost,
@@ -11757,6 +12532,7 @@ export class CampfireApp {
       bridgeBannerHost,
       archivedBannerHost,
       mediaStripHost,
+      portalPartyStripHost,
       callBarHost,
       messageListEl,
       toysHost,
@@ -12056,6 +12832,121 @@ export class CampfireApp {
     return el("div", { className: "media-sync-strip" }, sections);
   }
 
+  _buildPortalPartyStrip() {
+    const chId = String(this.state.activeChannelId ?? "").trim().toLowerCase();
+    if (!chId) return null;
+    const portals = this._getChannelPortals(chId);
+    const party = this._getChannelParty(chId);
+    const whisperContainer = this.state.partyWhisperStatusByChannel;
+    const whisper =
+      whisperContainer && typeof whisperContainer === "object" && Object.hasOwn(whisperContainer, chId)
+        ? whisperContainer[chId]
+        : null;
+    const visitContainer = this.state.visitKeysByChannel;
+    const visitKey =
+      visitContainer && typeof visitContainer === "object" && Object.hasOwn(visitContainer, chId)
+        ? visitContainer[chId]
+        : null;
+    if (portals.length === 0 && !party && !whisper?.available && !visitKey?.available) {
+      return null;
+    }
+
+    const portalBadges = portals.map((portal) => {
+      const warmthClass =
+        portal.warmth_status === "warm"
+          ? "portal-badge portal-warm"
+          : portal.warmth_status === "full"
+            ? "portal-badge portal-full"
+            : "portal-badge portal-offline";
+      const seatsText =
+        portal.max_occupants > 0 ? ` (${portal.occupant_count}/${portal.max_occupants})` : "";
+      return el(
+        "span",
+        {
+          className: warmthClass,
+          title: `${portal.target_domain} · ${portal.warmth_status}`,
+          "data-portal-id": portal.portal_id,
+        },
+        [`${portal.display_label} · ${portal.warmth_status}${seatsText}`],
+      );
+    });
+
+    const controls = [];
+    if (!party) {
+      controls.push(
+        el(
+          "button",
+          {
+            type: "button",
+            className: "compact-btn party-gather-btn",
+            onClick: () => void this.gatherChannelParty(chId, portals[0] ?? null),
+          },
+          ["Gather Party"],
+        ),
+      );
+    } else {
+      controls.push(
+        el("span", { className: "badge live party-count-badge" }, [
+          `Party (${party.member_ids.length})`,
+        ]),
+      );
+      if (portals.length > 0 && party.status !== "departed") {
+        controls.push(
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary compact-btn party-depart-btn",
+              onClick: () => void this.departChannelParty(chId, portals.find((p) => p.warmth_status === "warm") ?? portals[0]),
+            },
+            ["Depart Together"],
+          ),
+        );
+      }
+      controls.push(
+        el(
+          "button",
+          {
+            type: "button",
+            className: "compact-btn party-return-btn",
+            onClick: () => void this.returnHomeChannelParty(chId),
+          },
+          ["Return Home Together"],
+        ),
+      );
+    }
+
+    if (whisper?.available) {
+      controls.push(
+        el("span", { className: "badge party-whisper-badge" }, [
+          `Squad Whisper (MEK_party · e${whisper.party_epoch})`,
+        ]),
+      );
+    }
+    if (visitKey?.available) {
+      controls.push(
+        el("span", { className: "badge visit-key-badge" }, [
+          `CEK_visit ready · e${visitKey.visit_epoch}`,
+        ]),
+      );
+    }
+
+    return el(
+      "div",
+      {
+        className: "portal-party-strip",
+        role: "region",
+        "aria-label": "Portal Warmth & Party Travel",
+      },
+      [
+        portalBadges.length > 0
+          ? el("div", { className: "portal-warmth-badges" }, portalBadges)
+          : null,
+        el("div", { className: "party-travel-controls" }, controls),
+      ],
+    );
+  }
+
   _patchHeader() {
     const ws = this._shell?.workspace;
     if (!ws) return;
@@ -12071,6 +12962,10 @@ export class CampfireApp {
     if (ws.mediaStripHost) {
       const mediaStrip = this._buildMediaSyncStrip();
       replaceChildrenSafe(ws.mediaStripHost, mediaStrip ? [mediaStrip] : []);
+    }
+    if (ws.portalPartyStripHost) {
+      const portalPartyStrip = this._buildPortalPartyStrip();
+      replaceChildrenSafe(ws.portalPartyStripHost, portalPartyStrip ? [portalPartyStrip] : []);
     }
   }
 

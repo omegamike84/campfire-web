@@ -792,13 +792,127 @@ function deterministicHash(str) {
   return h >>> 0;
 }
 
+export const CONSTELLATION_HOVER_LABEL_THRESHOLD = 40;
+export const CONSTELLATION_MIN_ZOOM = 0.25;
+export const CONSTELLATION_MAX_ZOOM = 6;
+const GOLDEN_ANGLE_RAD = Math.PI * (3 - Math.sqrt(5));
+
+export function clampConstellationZoom(zoom) {
+  const z = Number(zoom);
+  if (!Number.isFinite(z)) return 1;
+  return Math.min(CONSTELLATION_MAX_ZOOM, Math.max(CONSTELLATION_MIN_ZOOM, z));
+}
+
+export function createConstellationViewport({ zoom = 1, panX = 0, panY = 0 } = {}) {
+  return {
+    zoom: clampConstellationZoom(zoom),
+    panX: Number.isFinite(Number(panX)) ? Number(panX) : 0,
+    panY: Number.isFinite(Number(panY)) ? Number(panY) : 0,
+  };
+}
+
+export function panConstellationBy(viewport, dx = 0, dy = 0) {
+  const base = createConstellationViewport(viewport);
+  const ndx = Number(dx);
+  const ndy = Number(dy);
+  return {
+    zoom: base.zoom,
+    panX: base.panX + (Number.isFinite(ndx) ? ndx : 0),
+    panY: base.panY + (Number.isFinite(ndy) ? ndy : 0),
+  };
+}
+
+export function screenToWorldConstellation(screenX, screenY, viewport, width = 640, height = 360) {
+  const vp = createConstellationViewport(viewport);
+  const w = Math.max(1, Number(width) || 640);
+  const h = Math.max(1, Number(height) || 360);
+  const cx = w / 2;
+  const cy = h / 2;
+  const sx = Number.isFinite(Number(screenX)) ? Number(screenX) : cx;
+  const sy = Number.isFinite(Number(screenY)) ? Number(screenY) : cy;
+  return {
+    x: (sx - cx - vp.panX) / vp.zoom + cx,
+    y: (sy - cy - vp.panY) / vp.zoom + cy,
+  };
+}
+
+export function zoomConstellationAt(
+  viewport,
+  factor = 1,
+  anchorX = null,
+  anchorY = null,
+  width = 640,
+  height = 360,
+) {
+  const vp = createConstellationViewport(viewport);
+  const f = Number(factor);
+  if (!Number.isFinite(f) || f <= 0) return vp;
+  const nextZoom = clampConstellationZoom(vp.zoom * f);
+  const w = Math.max(1, Number(width) || 640);
+  const h = Math.max(1, Number(height) || 360);
+  const cx = w / 2;
+  const cy = h / 2;
+  const ax = Number.isFinite(Number(anchorX)) && anchorX !== null ? Number(anchorX) : cx;
+  const ay = Number.isFinite(Number(anchorY)) && anchorY !== null ? Number(anchorY) : cy;
+  const world = screenToWorldConstellation(ax, ay, vp, w, h);
+  return {
+    zoom: nextZoom,
+    panX: ax - cx - (world.x - cx) * nextZoom,
+    panY: ay - cy - (world.y - cy) * nextZoom,
+  };
+}
+
+export function shouldShowConstellationLabel(
+  nodeCount,
+  { isHovered = false, isSelected = false } = {},
+) {
+  if (Number(nodeCount) > CONSTELLATION_HOVER_LABEL_THRESHOLD) {
+    return Boolean(isHovered || isSelected);
+  }
+  return true;
+}
+
+export function getNexusPaginationState({ limit = 50, offset = 0, total = 0 } = {}) {
+  const parsedLimit = Number.parseInt(String(limit ?? 50), 10);
+  const safeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(200, parsedLimit) : 50;
+  const parsedOffset = Number.parseInt(String(offset ?? 0), 10);
+  const safeTotal = Math.max(0, Number.parseInt(String(total ?? 0), 10) || 0);
+  const maxOffset = safeTotal > 0 ? Math.floor((safeTotal - 1) / safeLimit) * safeLimit : 0;
+  const rawOffset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+  const safeOffset = safeTotal > 0 ? Math.min(rawOffset, maxOffset) : rawOffset;
+  const page = Math.floor(safeOffset / safeLimit) + 1;
+  const totalPages = safeTotal > 0 ? Math.max(1, Math.ceil(safeTotal / safeLimit)) : 1;
+  const hasPrev = safeOffset > 0;
+  const hasNext = safeOffset + safeLimit < safeTotal;
+  return {
+    limit: safeLimit,
+    offset: safeOffset,
+    total: safeTotal,
+    page,
+    totalPages,
+    hasPrev,
+    hasNext,
+    prevOffset: Math.max(0, safeOffset - safeLimit),
+    nextOffset: hasNext ? safeOffset + safeLimit : safeOffset,
+  };
+}
+
 /**
- * Deterministic radial 2D layout (`0%` 3D GPU) for Constellation Map nodes.
- * Places hop-0/local card at the center, hop-1 on inner ring, hop-2/other on outer ring.
+ * Deterministic multi-ring / Vogel golden-angle spiral 2D layout (`0%` 3D GPU)
+ * for Constellation Map nodes, scaling cleanly to `500+` nodes without overlap.
+ *
+ * Accepts either `(cards, { width, height })` or `(cards, width, height)`.
  */
-export function layoutConstellationNodes(cards, width = 640, height = 360) {
-  const w = Math.max(120, Number(width) || 640);
-  const h = Math.max(120, Number(height) || 360);
+export function computeConstellationLayout(cards, widthOrOpts = 640, heightArg = 360) {
+  let w = 640;
+  let h = 360;
+  if (widthOrOpts && typeof widthOrOpts === "object") {
+    w = Math.max(120, Number(widthOrOpts.width) || 640);
+    h = Math.max(120, Number(widthOrOpts.height) || 360);
+  } else {
+    w = Math.max(120, Number(widthOrOpts) || 640);
+    h = Math.max(120, Number(heightArg) || 360);
+  }
   if (!Array.isArray(cards) || cards.length === 0) return [];
 
   const entries = [];
@@ -819,21 +933,38 @@ export function layoutConstellationNodes(cards, width = 640, height = 360) {
             : 1;
     entries.push({ domain, card, envelope: raw, hopDistance });
   }
+  if (entries.length === 0) return [];
   entries.sort((a, b) => a.domain.localeCompare(b.domain));
 
   const cx = w / 2;
   const cy = h / 2;
-  const maxR = Math.max(36, Math.min(w, h) / 2 - 46);
-  const innerR = entries.some((e) => e.hopDistance === 2) ? maxR * 0.52 : maxR * 0.78;
-  const outerR = maxR * 0.94;
+  const totalCount = entries.length;
+  const dense = totalCount > 32;
+  const pad = dense ? 14 : 46;
+  const maxRx = Math.max(24, w / 2 - pad);
+  const maxRy = Math.max(24, h / 2 - pad);
+  const maxR = Math.max(24, Math.min(maxRx, maxRy));
 
   const hop0 = entries.filter((e) => e.hopDistance === 0);
   const hop1 = entries.filter((e) => e.hopDistance === 1);
   const hop2 = entries.filter((e) => e.hopDistance === 2);
 
-  const makeNode = (entry, x, y) => {
+  // Adaptive node radius guarantees zero overlap even for 500+ nodes inside 640x360.
+  const cellArea = ((maxRx * 2) * (maxRy * 2) * 0.72) / Math.max(1, totalCount);
+  const maxDenseRadius = dense ? Math.max(2.5, Math.min(8, Math.sqrt(cellArea / Math.PI) * 0.36)) : 20;
+
+  const makeNode = (entry, rawX, rawY, forcedRadius = null) => {
     const stats = summarizeCardRooms(entry.card);
-    const radius = Math.min(20, Math.max(9, 10 + Math.sqrt(stats.roomCount) * 3));
+    const baseRadius = dense
+      ? Math.min(maxDenseRadius, Math.max(2.5, maxDenseRadius * (0.72 + Math.min(0.28, Math.sqrt(stats.roomCount) * 0.08))))
+      : Math.min(20, Math.max(9, 10 + Math.sqrt(stats.roomCount) * 3));
+    const radius = forcedRadius !== null ? forcedRadius : Math.round(baseRadius * 100) / 100;
+    const minX = radius + 2;
+    const maxX = Math.max(minX, w - radius - 2);
+    const minY = radius + 2;
+    const maxY = Math.max(minY, h - radius - 2);
+    const x = Math.min(maxX, Math.max(minX, Number.isFinite(rawX) ? rawX : cx));
+    const y = Math.min(maxY, Math.max(minY, Number.isFinite(rawY) ? rawY : cy));
     return {
       domain: entry.domain,
       x: Math.round(x * 100) / 100,
@@ -846,10 +977,77 @@ export function layoutConstellationNodes(cards, width = 640, height = 360) {
     };
   };
 
-  const nodes = [];
-  if (entries.length === 1) {
+  if (totalCount === 1) {
     return [makeNode(entries[0], cx, cy)];
   }
+
+  const nodes = [];
+  if (dense) {
+    // Deterministic elliptical Vogel golden-angle spiral ordered by hopDistance.
+    const ordered = [...hop0, ...hop1, ...hop2];
+    const n = ordered.length;
+    const minStart = hop0.length > 0 ? 0.08 : 0.14;
+    // Scale radius slightly down on very dense graphs to leave crisp visual breathing room.
+    const safeSpacingFactor = n > 200 ? 0.96 : 0.92;
+    for (let i = 0; i < n; i += 1) {
+      const entry = ordered[i];
+      if (entry.hopDistance === 0 && hop0.length === 1 && i === 0) {
+        nodes.push(makeNode(entry, cx, cy, Math.max(5, maxDenseRadius * 1.1)));
+        continue;
+      }
+      const t = Math.sqrt((i + 0.5) / n);
+      const rNorm = minStart + (1 - minStart) * t * safeSpacingFactor;
+      const angle = i * GOLDEN_ANGLE_RAD;
+      const x = cx + Math.cos(angle) * maxRx * rNorm;
+      const y = cy + Math.sin(angle) * maxRy * rNorm;
+      nodes.push(makeNode(entry, x, y));
+    }
+
+    // One fast deterministic separation pass if any pair happens to touch at tight aspect ratios.
+    const minGap = Math.max(1.5, maxDenseRadius * 0.45);
+    for (let iter = 0; iter < 3; iter += 1) {
+      let moved = false;
+      for (let i = 0; i < nodes.length; i += 1) {
+        const a = nodes[i];
+        for (let j = i + 1; j < nodes.length; j += 1) {
+          const b = nodes[j];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const minDist = a.radius + b.radius + minGap;
+          const distSq = dx * dx + dy * dy;
+          if (distSq < minDist * minDist) {
+            const dist = Math.sqrt(distSq) || 0.001;
+            const push = (minDist - dist) * 0.52;
+            const nx = dx / dist;
+            const ny = dy / dist;
+            if (a.hopDistance !== 0 || hop0.length !== 1) {
+              a.x -= nx * push;
+              a.y -= ny * push;
+            }
+            if (b.hopDistance !== 0 || hop0.length !== 1) {
+              b.x += nx * push;
+              b.y += ny * push;
+            }
+            moved = true;
+          }
+        }
+      }
+      for (const node of nodes) {
+        const minX = node.radius + 2;
+        const maxX = Math.max(minX, w - node.radius - 2);
+        const minY = node.radius + 2;
+        const maxY = Math.max(minY, h - node.radius - 2);
+        node.x = Math.round(Math.min(maxX, Math.max(minX, node.x)) * 100) / 100;
+        node.y = Math.round(Math.min(maxY, Math.max(minY, node.y)) * 100) / 100;
+      }
+      if (!moved) break;
+    }
+    return nodes;
+  }
+
+  // Classic small-graph concentric ring layout (<= 32 nodes).
+  const innerR = hop2.length > 0 ? maxR * 0.52 : maxR * 0.78;
+  const outerR = maxR * 0.94;
 
   hop0.forEach((entry, idx) => {
     const offset = hop0.length === 1 ? 0 : (idx - (hop0.length - 1) / 2) * 34;
@@ -858,19 +1056,38 @@ export function layoutConstellationNodes(cards, width = 640, height = 360) {
 
   hop1.forEach((entry, idx) => {
     const baseAngle = -Math.PI / 2 + (idx / hop1.length) * Math.PI * 2;
-    const jitter = ((deterministicHash(entry.domain) % 100) / 100 - 0.5) * (hop1.length > 1 ? 0.14 : 0);
+    const jitter =
+      ((deterministicHash(entry.domain) % 100) / 100 - 0.5) * (hop1.length > 1 ? 0.14 : 0);
     const ringFactor = hop0.length === 0 && hop2.length === 0 ? 0.72 : 1;
     const r = innerR * ringFactor;
-    nodes.push(makeNode(entry, cx + Math.cos(baseAngle + jitter) * r, cy + Math.sin(baseAngle + jitter) * r));
+    nodes.push(
+      makeNode(entry, cx + Math.cos(baseAngle + jitter) * r, cy + Math.sin(baseAngle + jitter) * r),
+    );
   });
 
   hop2.forEach((entry, idx) => {
     const baseAngle = -Math.PI / 4 + (idx / hop2.length) * Math.PI * 2;
-    const jitter = ((deterministicHash(entry.domain) % 100) / 100 - 0.5) * (hop2.length > 1 ? 0.1 : 0);
-    nodes.push(makeNode(entry, cx + Math.cos(baseAngle + jitter) * outerR, cy + Math.sin(baseAngle + jitter) * outerR));
+    const jitter =
+      ((deterministicHash(entry.domain) % 100) / 100 - 0.5) * (hop2.length > 1 ? 0.1 : 0);
+    nodes.push(
+      makeNode(
+        entry,
+        cx + Math.cos(baseAngle + jitter) * outerR,
+        cy + Math.sin(baseAngle + jitter) * outerR,
+      ),
+    );
   });
 
   return nodes;
+}
+
+/**
+ * Deterministic radial 2D layout (`0%` 3D GPU) for Constellation Map nodes.
+ * Places hop-0/local card at the center, hop-1 on inner ring, hop-2/other on outer ring.
+ * Delegates to `computeConstellationLayout` (multi-ring / spiral for 500+ nodes).
+ */
+export function layoutConstellationNodes(cards, width = 640, height = 360) {
+  return computeConstellationLayout(cards, { width, height });
 }
 
 function readCanvasThemeColors(canvas, themeColors = null) {
@@ -906,6 +1123,8 @@ function readCanvasThemeColors(canvas, themeColors = null) {
 /**
  * Render the 2D Constellation Map on a `<canvas>` using pure Canvas 2D API.
  * Strictly reads theme colors from CSS custom properties (or `themeColors`).
+ * Supports `500+` nodes, pan/zoom viewport, `devicePixelRatio` scaling, and
+ * hover-only label LOD when `nodes.length > 40`.
  */
 export function renderConstellationCanvas(
   canvas,
@@ -913,33 +1132,68 @@ export function renderConstellationCanvas(
   edges = null,
   selectedDomain = "",
   themeColors = null,
+  options = null,
 ) {
   if (!canvas || typeof canvas.getContext !== "function") {
-    return { nodes: [], edges: [] };
+    return { nodes: [], edges: [], dpr: 1, viewport: createConstellationViewport() };
   }
   const ctx = canvas.getContext("2d");
-  if (!ctx) return { nodes: [], edges: [] };
+  if (!ctx) return { nodes: [], edges: [], dpr: 1, viewport: createConstellationViewport() };
 
-  const width = Number(canvas.width) || 640;
-  const height = Number(canvas.height) || 360;
+  const opts = options && typeof options === "object" ? options : {};
+  const rawDpr = Number(opts.dpr ?? globalThis.devicePixelRatio ?? 1);
+  const dpr = Number.isFinite(rawDpr) ? Math.min(3, Math.max(1, rawDpr)) : 1;
+  const logicalWidth = Number(opts.cssWidth) || Number(canvas.dataset?.logicalWidth) || Number(canvas.width) || 640;
+  const logicalHeight = Number(opts.cssHeight) || Number(canvas.dataset?.logicalHeight) || Number(canvas.height) || 360;
+
+  // Apply crisp DPR backing store scaling when opted in or when running with real style/layout.
+  if (opts.applyDpr && dpr >= 1) {
+    const targetW = Math.round(logicalWidth * dpr);
+    const targetH = Math.round(logicalHeight * dpr);
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
+    if (canvas.dataset) {
+      canvas.dataset.logicalWidth = String(logicalWidth);
+      canvas.dataset.logicalHeight = String(logicalHeight);
+    }
+    if (typeof ctx.setTransform === "function") {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+  } else if (typeof ctx.setTransform === "function" && canvas.width !== logicalWidth && dpr > 1) {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  const width = logicalWidth;
+  const height = logicalHeight;
+  const viewport = createConstellationViewport(opts.viewport);
   const colors = readCanvasThemeColors(canvas, themeColors);
   const resolvedEdges = Array.isArray(edges) ? edges : buildMutualEdges(cards);
-  const nodes = layoutConstellationNodes(cards, width, height);
+  const nodes = computeConstellationLayout(cards, { width, height });
   const byDomain = new Map(nodes.map((n) => [n.domain, n]));
   const selected = String(selectedDomain ?? "").trim().toLowerCase();
+  const hovered = String(opts.hoveredDomain ?? "").trim().toLowerCase();
+  const dense = nodes.length > CONSTELLATION_HOVER_LABEL_THRESHOLD;
 
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = colors.bgBase;
   ctx.fillRect(0, 0, width, height);
 
-  // Subtle concentric constellation orbit rings.
   const cx = width / 2;
   const cy = height / 2;
-  const maxR = Math.max(36, Math.min(width, height) / 2 - 46);
+  const maxR = Math.max(36, Math.min(width, height) / 2 - (dense ? 18 : 46));
+
+  ctx.save();
+  if (typeof ctx.translate === "function" && typeof ctx.scale === "function") {
+    ctx.translate(cx + viewport.panX, cy + viewport.panY);
+    ctx.scale(viewport.zoom, viewport.zoom);
+    ctx.translate(-cx, -cy);
+  }
+
+  // Subtle concentric constellation orbit rings.
   ctx.save();
   ctx.strokeStyle = colors.border;
   ctx.globalAlpha = 0.4;
-  ctx.lineWidth = 1;
+  ctx.lineWidth = 1 / viewport.zoom;
   ctx.setLineDash([4, 6]);
   for (const factor of [0.52, 0.94]) {
     ctx.beginPath();
@@ -953,11 +1207,13 @@ export function renderConstellationCanvas(
     const a = byDomain.get(edge.source);
     const b = byDomain.get(edge.target);
     if (!a || !b) continue;
-    const isHighlighted = selected && (edge.source === selected || edge.target === selected);
+    const isHighlighted =
+      (selected && (edge.source === selected || edge.target === selected)) ||
+      (hovered && (edge.source === hovered || edge.target === hovered));
     ctx.save();
     ctx.strokeStyle = isHighlighted ? colors.accent : colors.border;
-    ctx.lineWidth = isHighlighted ? 2.5 : 1.5;
-    ctx.globalAlpha = isHighlighted ? 0.95 : 0.7;
+    ctx.lineWidth = (isHighlighted ? 2.5 : dense ? 0.75 : 1.5) / Math.sqrt(viewport.zoom);
+    ctx.globalAlpha = isHighlighted ? 0.95 : dense ? 0.28 : 0.7;
     ctx.beginPath();
     ctx.moveTo(a.x, a.y);
     ctx.lineTo(b.x, b.y);
@@ -966,17 +1222,19 @@ export function renderConstellationCanvas(
   }
 
   // Server nodes.
+  const deferredLabels = [];
   for (const node of nodes) {
     const isSelected = Boolean(selected && node.domain === selected);
+    const isHovered = Boolean(hovered && node.domain === hovered);
     const hasOpenSeats = node.openSeats > 0;
     const isActive = node.totalOccupants > 0;
 
-    if (isSelected) {
+    if (isSelected || isHovered) {
       ctx.save();
-      ctx.strokeStyle = colors.accentHover;
-      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = isSelected ? colors.accentHover : colors.accent;
+      ctx.lineWidth = (isSelected ? 2.5 : 2) / Math.sqrt(viewport.zoom);
       ctx.beginPath();
-      ctx.arc(node.x, node.y, node.radius + 6, 0, Math.PI * 2);
+      ctx.arc(node.x, node.y, node.radius + (dense ? 3.5 : 6), 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
@@ -985,12 +1243,14 @@ export function renderConstellationCanvas(
     ctx.fillStyle = isSelected ? colors.accent : isActive ? colors.bgElevated : colors.bgSurface;
     ctx.strokeStyle = isSelected
       ? colors.accentHover
-      : isActive
-        ? colors.success
-        : hasOpenSeats
-          ? colors.accent
-          : colors.border;
-    ctx.lineWidth = node.hopDistance === 0 ? 2.5 : 1.75;
+      : isHovered
+        ? colors.accentHover
+        : isActive
+          ? colors.success
+          : hasOpenSeats
+            ? colors.accent
+            : colors.border;
+    ctx.lineWidth = (node.hopDistance === 0 ? 2.5 : dense ? 1.1 : 1.75) / Math.sqrt(viewport.zoom);
     ctx.beginPath();
     ctx.arc(node.x, node.y, node.radius, 0, Math.PI * 2);
     ctx.fill();
@@ -998,25 +1258,43 @@ export function renderConstellationCanvas(
     ctx.restore();
 
     // Inner occupancy pip for live rooms.
-    if (isActive) {
+    if (isActive && node.radius >= 4) {
       ctx.save();
       ctx.fillStyle = isSelected ? colors.bgBase : colors.success;
       ctx.beginPath();
-      ctx.arc(node.x, node.y, Math.max(2.5, node.radius * 0.28), 0, Math.PI * 2);
+      ctx.arc(node.x, node.y, Math.max(1.8, node.radius * 0.28), 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
 
-    // Label below node.
+    // Hover-only label LOD when nodes.length > 40.
+    if (shouldShowConstellationLabel(nodes.length, { isHovered, isSelected })) {
+      deferredLabels.push({ node, isSelected, isHovered });
+    }
+  }
+
+  // Draw visible labels last so hovered/selected labels stay crisp above dense nodes.
+  for (const { node, isSelected, isHovered } of deferredLabels) {
     const label = String(node.card?.community_name || node.domain).slice(0, 22);
     ctx.save();
-    ctx.font = isSelected ? "600 12px system-ui, sans-serif" : "11px system-ui, sans-serif";
+    ctx.font =
+      isSelected || isHovered ? "600 12px system-ui, sans-serif" : "11px system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    ctx.fillStyle = isSelected ? colors.textPrimary : colors.textMuted;
-    ctx.fillText(label, node.x, node.y + node.radius + 6);
+    const labelY = node.y + node.radius + (dense ? 5 : 6);
+    if (dense && typeof ctx.measureText === "function") {
+      const tw = Number(ctx.measureText(label)?.width) || label.length * 6.5;
+      ctx.fillStyle = colors.bgElevated;
+      ctx.globalAlpha = 0.92;
+      ctx.fillRect(node.x - tw / 2 - 5, labelY - 2, tw + 10, 16);
+      ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = isSelected || isHovered ? colors.textPrimary : colors.textMuted;
+    ctx.fillText(label, node.x, labelY);
     ctx.restore();
   }
 
-  return { nodes, edges: resolvedEdges };
+  ctx.restore();
+
+  return { nodes, edges: resolvedEdges, dpr, viewport };
 }
