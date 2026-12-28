@@ -5,7 +5,78 @@
  * sent to peered servers during discovery or guest passport exchange.
  */
 
+import { fromBase64, toBase64 } from "./crypto.js";
 import { sanitizeUrl } from "./sanitize.js";
+
+const MERKLE_ROOT_BYTES = 48;
+const MERKLE_ROOT_HEX_RE = /^[0-9a-fA-F]{96}$/;
+
+function bytesFromHex(hexStr) {
+  const out = new Uint8Array(hexStr.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(hexStr.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function normalizeMerkleRootB64(value) {
+  if (value instanceof Uint8Array) {
+    if (value.byteLength !== MERKLE_ROOT_BYTES) {
+      throw new ApiError(`merkle_root must be exactly ${MERKLE_ROOT_BYTES} bytes.`, {
+        code: "invalid_merkle_root",
+      });
+    }
+    return toBase64(value);
+  }
+  if (typeof value !== "string") {
+    throw new ApiError("merkle_root must be a 48-byte base64 or 96-char hex string.", {
+      code: "invalid_merkle_root",
+    });
+  }
+  const trimmed = value.trim();
+  if (MERKLE_ROOT_HEX_RE.test(trimmed)) {
+    return toBase64(bytesFromHex(trimmed));
+  }
+  let decoded;
+  try {
+    decoded = fromBase64(trimmed);
+  } catch {
+    throw new ApiError("merkle_root must be valid 48-byte base64 or 96-char hex.", {
+      code: "invalid_merkle_root",
+    });
+  }
+  if (decoded.byteLength !== MERKLE_ROOT_BYTES) {
+    throw new ApiError(`merkle_root must decode to exactly ${MERKLE_ROOT_BYTES} bytes.`, {
+      code: "invalid_merkle_root",
+    });
+  }
+  return toBase64(decoded);
+}
+
+function normalizeWireB64Field(value, fieldName, { required = true } = {}) {
+  if (value === undefined || value === null) {
+    if (required) {
+      throw new ApiError(`${fieldName} is required.`, { code: `invalid_${fieldName}` });
+    }
+    return undefined;
+  }
+  if (value instanceof Uint8Array) {
+    if (required && value.byteLength === 0) {
+      throw new ApiError(`${fieldName} must not be empty.`, { code: `invalid_${fieldName}` });
+    }
+    return toBase64(value);
+  }
+  if (typeof value !== "string") {
+    throw new ApiError(`${fieldName} must be a base64 string or Uint8Array.`, {
+      code: `invalid_${fieldName}`,
+    });
+  }
+  const trimmed = value.trim();
+  if (required && trimmed.length === 0) {
+    throw new ApiError(`${fieldName} must not be empty.`, { code: `invalid_${fieldName}` });
+  }
+  return trimmed;
+}
 
 const ERROR_SLUG_RE = /^[a-z][a-z0-9_]+$/;
 
@@ -545,14 +616,68 @@ export class CampfireApiClient {
   }
 
   uploadEnvelopesMerkle(channelId, payload = {}) {
+    if (!payload || typeof payload !== "object") {
+      throw new ApiError("Merkle batch payload must be an object.", {
+        code: "invalid_merkle_batch",
+      });
+    }
+    const rawEnvelopes = payload.envelopes;
+    if (!Array.isArray(rawEnvelopes)) {
+      throw new ApiError("envelopes must be an array.", { code: "invalid_envelopes" });
+    }
+    const rawRoot =
+      payload.merkle_root ??
+      payload.merkle_root_hex ??
+      payload.merkleRoot ??
+      payload.merkleRootHex;
+    const rawBatchSig =
+      payload.batch_sig ?? payload.batch_sig_b64 ?? payload.batchSig ?? payload.batchSigB64;
+
+    const normalizedEnvelopes = rawEnvelopes.map((env) => {
+      if (!env || typeof env !== "object") {
+        throw new ApiError("Each envelope entry must be an object.", {
+          code: "invalid_envelopes",
+        });
+      }
+      const recipientDeviceId = String(
+        env.recipient_device_id ?? env.recipientDeviceId ?? "",
+      ).trim();
+      const item = {
+        recipient_device_id: recipientDeviceId,
+        kem_ciphertext: normalizeWireB64Field(
+          env.kem_ciphertext ??
+            env.kem_ciphertext_b64 ??
+            env.kemCiphertext ??
+            env.kemCiphertextB64,
+          "kem_ciphertext",
+        ),
+        wrapped_cek: normalizeWireB64Field(
+          env.wrapped_cek ?? env.wrapped_cek_b64 ?? env.wrappedCek ?? env.wrappedCekB64,
+          "wrapped_cek",
+        ),
+      };
+      const rawSenderSig = env.sender_sig ?? env.senderSig;
+      if (rawSenderSig !== undefined && rawSenderSig !== null && rawSenderSig !== "") {
+        item.sender_sig = normalizeWireB64Field(rawSenderSig, "sender_sig");
+      }
+      const rawProof = env.merkle_proof ?? env.merkleProof;
+      if (Array.isArray(rawProof)) {
+        item.merkle_proof = rawProof.map((step) => ({
+          hash: step.hash,
+          side: step.side,
+        }));
+      }
+      return item;
+    });
+
     const body = {
       epoch: payload.epoch,
-      sender_device_id: payload.sender_device_id ?? payload.senderDeviceId,
-      envelopes: payload.envelopes,
+      sender_device_id: String(payload.sender_device_id ?? payload.senderDeviceId ?? "").trim(),
+      envelopes: normalizedEnvelopes,
       mode: "merkle_batch",
-      merkle_root: payload.merkle_root ?? payload.merkleRoot,
-      batch_sig: payload.batch_sig ?? payload.batchSig,
-      leaf_count: payload.leaf_count ?? payload.leafCount,
+      merkle_root: normalizeMerkleRootB64(rawRoot),
+      batch_sig: normalizeWireB64Field(rawBatchSig, "batch_sig"),
+      leaf_count: payload.leaf_count ?? payload.leafCount ?? normalizedEnvelopes.length,
     };
     return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/envelopes`, {
       method: "POST",
@@ -564,10 +689,72 @@ export class CampfireApiClient {
     return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/keys/tree`);
   }
 
-  commitChannelTreekem(channelId, payload) {
+  commitChannelTreekem(channelId, payload = {}) {
+    if (!payload || typeof payload !== "object") {
+      throw new ApiError("TreeKEM commit payload must be an object.", {
+        code: "invalid_treekem_commit",
+      });
+    }
+    const rawUpdated = payload.updated_nodes ?? payload.updatedNodes ?? [];
+    const rawCopath = payload.copath_ciphertexts ?? payload.copathCiphertexts ?? [];
+    const rawRemoved = payload.removed_leaf_indices ?? payload.removedLeafIndices ?? [];
+    if (!Array.isArray(rawUpdated) || !Array.isArray(rawCopath) || !Array.isArray(rawRemoved)) {
+      throw new ApiError(
+        "TreeKEM commit removed_leaf_indices, updated_nodes, and copath_ciphertexts must be arrays.",
+        { code: "invalid_treekem_commit" },
+      );
+    }
+
+    const updatedNodes = rawUpdated.map((n) => {
+      const nodeItem = {
+        node_idx: Number(n.node_idx ?? n.nodeIdx),
+        node_pub_b64: normalizeWireB64Field(
+          n.node_pub_b64 ?? n.node_pub ?? n.nodePubB64 ?? n.kem_pub,
+          "node_pub_b64",
+        ),
+        encrypted_node_priv_b64: normalizeWireB64Field(
+          n.encrypted_node_priv_b64 ?? n.encrypted_node_priv ?? n.encryptedNodePrivB64,
+          "encrypted_node_priv_b64",
+        ),
+      };
+      const devId = n.device_id ?? n.deviceId;
+      if (devId !== undefined && devId !== null && String(devId).trim() !== "") {
+        nodeItem.device_id = String(devId).trim();
+      }
+      return nodeItem;
+    });
+
+    const copathCiphertexts = rawCopath.map((c) => ({
+      node_idx: Number(c.node_idx ?? c.nodeIdx),
+      target_node_idx: Number(c.target_node_idx ?? c.targetNodeIdx),
+      kem_ciphertext_b64: normalizeWireB64Field(
+        c.kem_ciphertext_b64 ?? c.kem_ciphertext ?? c.kemCiphertextB64,
+        "kem_ciphertext_b64",
+      ),
+      wrapped_path_secret_b64: normalizeWireB64Field(
+        c.wrapped_path_secret_b64 ??
+          c.wrapped_path_secret ??
+          c.wrappedPathSecretB64 ??
+          c.wrapped_secret,
+        "wrapped_path_secret_b64",
+      ),
+    }));
+
+    const body = {
+      epoch: Number(payload.epoch),
+      sender_device_id: String(payload.sender_device_id ?? payload.senderDeviceId ?? "").trim(),
+      leaf_count: Number(payload.leaf_count ?? payload.leafCount),
+      removed_leaf_indices: rawRemoved.map((idx) => Number(idx)),
+      updated_nodes: updatedNodes,
+      copath_ciphertexts: copathCiphertexts,
+      sender_sig_b64: normalizeWireB64Field(
+        payload.sender_sig_b64 ?? payload.senderSigB64 ?? payload.commit_sig ?? payload.commitSig,
+        "sender_sig_b64",
+      ),
+    };
     return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/keys/tree/commit`, {
       method: "POST",
-      body: payload,
+      body,
     });
   }
 

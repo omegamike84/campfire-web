@@ -274,7 +274,11 @@ export function detectPhase16Capabilities(serverInfo) {
   if (!Array.isArray(rawCaps)) {
     return { merkleBatchV1: false, treekemV2: false };
   }
-  const capSet = new Set(rawCaps.filter((item) => typeof item === "string"));
+  const capSet = new Set(
+    rawCaps
+      .filter((item) => typeof item === "string")
+      .map((item) => item.trim().toLowerCase()),
+  );
   return {
     merkleBatchV1: capSet.has(PHASE16_CAPABILITY_MERKLE_BATCH),
     treekemV2: capSet.has(PHASE16_CAPABILITY_TREEKEM_V2),
@@ -740,11 +744,16 @@ export async function deriveTreekemCekForMember({
   nodePubs = null,
   senderIkSigPub,
   channelId = null,
+  currentEpoch = null,
   verifySigFn = pqSigVerify,
   kemDecapFn = pqKemDecapsulate,
+  kemPubFromPrivFn = null,
 } = {}) {
   if (typeof kemDecapFn !== "function") {
     throw new TypeError("kemDecapFn must be a function.");
+  }
+  if (kemPubFromPrivFn !== null && typeof kemPubFromPrivFn !== "function") {
+    throw new TypeError("kemPubFromPrivFn must be a function when provided.");
   }
   const validSig = await verifyTreekemCommitSig(commitPayload, senderIkSigPub, { verifySigFn });
   if (!validSig) {
@@ -759,12 +768,34 @@ export async function deriveTreekemCekForMember({
   }
 
   const epoch = commitPayload.epoch;
+  if (currentEpoch !== null && currentEpoch !== undefined) {
+    if (!isStrictInt(currentEpoch) || currentEpoch < 0) {
+      throw new RangeError("currentEpoch must be a non-negative integer.");
+    }
+    if (epoch <= currentEpoch) {
+      throw new Error(
+        `TreeKEM commit epoch (${epoch}) must be strictly greater than currentEpoch (${currentEpoch}).`,
+      );
+    }
+  }
+
   const leafCount = commitPayload.leaf_count;
   if (!isStrictInt(ownLeafIdx) || ownLeafIdx < 0 || ownLeafIdx >= leafCount) {
     throw new RangeError(`ownLeafIdx must be in [0, ${leafCount - 1}].`);
   }
   if (commitPayload.removed_leaf_indices.includes(ownLeafIdx)) {
     throw new Error(`Leaf ${ownLeafIdx} was removed in epoch ${epoch}.`);
+  }
+
+  const capacity = treekemCapacity(leafCount);
+  const updatedNodeIdxSet = new Set(commitPayload.updated_nodes.map((item) => item.node_idx));
+  for (const r of commitPayload.removed_leaf_indices) {
+    const removedNodeIdx = capacity - 1 + r;
+    if (updatedNodeIdxSet.has(removedNodeIdx)) {
+      throw new Error(
+        `Removed leaf ${r} (node ${removedNodeIdx}) must not be re-inserted in updated_nodes.`,
+      );
+    }
   }
 
   const privMap = toNodeKeyMap(nodePrivs);
@@ -842,47 +873,65 @@ export async function deriveTreekemCekForMember({
 
     const newNodePrivs = new Map();
     let curr = u;
-    while (true) {
-      const upd = updatedByIdx.get(curr);
-      if (upd) {
-        const encKey = await deriveNodePrivKey(currSecret);
-        try {
-          const pNonce = upd.encPriv.subarray(0, AES_IV_BYTES);
-          const pCt = upd.encPriv.subarray(AES_IV_BYTES);
-          const nodePriv = await aesGcmDecrypt(
-            encKey,
-            pNonce,
-            pCt,
-            buildNodePrivAad(chNorm, epoch, curr),
-          );
-          if (
-            nodePriv.byteLength !== HYBRID_KEM_PRIV_BYTES &&
-            nodePriv.byteLength !== HYBRID_KEM_SEED_PRIV_BYTES
-          ) {
-            zeroBytes(nodePriv);
-            throw new Error(`Invalid decrypted node_priv length at node ${curr}.`);
+    try {
+      while (true) {
+        const upd = updatedByIdx.get(curr);
+        if (upd) {
+          const encKey = await deriveNodePrivKey(currSecret);
+          try {
+            const pNonce = upd.encPriv.subarray(0, AES_IV_BYTES);
+            const pCt = upd.encPriv.subarray(AES_IV_BYTES);
+            const nodePriv = await aesGcmDecrypt(
+              encKey,
+              pNonce,
+              pCt,
+              buildNodePrivAad(chNorm, epoch, curr),
+            );
+            if (
+              nodePriv.byteLength !== HYBRID_KEM_PRIV_BYTES &&
+              nodePriv.byteLength !== HYBRID_KEM_SEED_PRIV_BYTES
+            ) {
+              zeroBytes(nodePriv);
+              throw new Error(`Invalid decrypted node_priv length at node ${curr}.`);
+            }
+            if (kemPubFromPrivFn) {
+              const derivedPub = await kemPubFromPrivFn(nodePriv);
+              if (
+                !(derivedPub instanceof Uint8Array) ||
+                derivedPub.byteLength !== HYBRID_KEM_PUB_BYTES ||
+                !constantTimeEqualBytes(derivedPub, upd.pub)
+              ) {
+                zeroBytes(nodePriv);
+                throw new Error(`Decrypted node_priv does not match node_pub at node ${curr}.`);
+              }
+            }
+            newNodePrivs.set(curr, nodePriv);
+          } finally {
+            zeroBytes(encKey);
           }
-          newNodePrivs.set(curr, nodePriv);
-        } finally {
-          zeroBytes(encKey);
         }
+        if (curr === 0) break;
+        const nextNode = treekemParent(curr);
+        const nextSecret = await derivePathSecret(currSecret, chNorm, epoch, nextNode);
+        zeroBytes(currSecret);
+        currSecret = nextSecret;
+        curr = nextNode;
       }
-      if (curr === 0) break;
-      const nextNode = treekemParent(curr);
-      const nextSecret = await derivePathSecret(currSecret, chNorm, epoch, nextNode);
-      zeroBytes(currSecret);
-      currSecret = nextSecret;
-      curr = nextNode;
-    }
 
-    const cek = await deriveTreekemCek(currSecret, chNorm, epoch);
-    return {
-      cek,
-      newNodePrivs,
-      newNodePubs,
-      matchedNodeIdx: u,
-      matchedTargetNodeIdx: target,
-    };
+      const cek = await deriveTreekemCek(currSecret, chNorm, epoch);
+      return {
+        cek,
+        newNodePrivs,
+        newNodePubs,
+        matchedNodeIdx: u,
+        matchedTargetNodeIdx: target,
+      };
+    } catch (err) {
+      for (const priv of newNodePrivs.values()) {
+        zeroBytes(priv);
+      }
+      throw err;
+    }
   } finally {
     if (kemSs) zeroBytes(kemSs);
     if (wrapKey) zeroBytes(wrapKey);

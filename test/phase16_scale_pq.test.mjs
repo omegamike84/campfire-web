@@ -313,6 +313,122 @@ test("treekem_v2 vectors: canonical payload, real WASM sig, all remaining leaves
     /signature/i,
   );
   assert.equal(decapCalled, false);
+
+  // Epoch monotonicity: epoch <= currentEpoch MUST reject before calling kemDecapFn.
+  decapCalled = false;
+  for (const staleEpoch of [commit.epoch, commit.epoch + 1]) {
+    await assert.rejects(
+      () =>
+        deriveTreekemCekForMember({
+          commitPayload: commit,
+          ownLeafIdx: 1,
+          nodePrivs: leafNodePrivs(1),
+          nodePubs: tk.initial_node_pubs_b64,
+          senderIkSigPub: tk.sender_ik_sig_pub_b64,
+          channelId: tk.channel_id,
+          currentEpoch: staleEpoch,
+          verifySigFn: verifyHybridSig,
+          kemDecapFn: async (...args) => {
+            decapCalled = true;
+            return kemDecap(...args);
+          },
+        }),
+      /currentEpoch/i,
+    );
+  }
+  assert.equal(decapCalled, false);
+
+  // Valid strictly newer epoch succeeds when currentEpoch < commit.epoch.
+  const newerRes = await deriveTreekemCekForMember({
+    commitPayload: commit,
+    ownLeafIdx: 1,
+    nodePrivs: leafNodePrivs(1),
+    nodePubs: tk.initial_node_pubs_b64,
+    senderIkSigPub: tk.sender_ik_sig_pub_b64,
+    channelId: tk.channel_id,
+    currentEpoch: commit.epoch - 1,
+    verifySigFn: verifyHybridSig,
+    kemDecapFn: kemDecap,
+  });
+  assert.equal(toHex(newerRes.cek), tk.expected_cek_hex);
+
+  // Removed-leaf re-insertion: any r in removed_leaf_indices mapped to (capacity - 1) + r
+  // appearing in updated_nodes MUST be rejected before calling kemDecapFn.
+  decapCalled = false;
+  const removedLeafIdx = 3;
+  const removedNodeIdx = cap - 1 + removedLeafIdx;
+  const reinsertCommit = {
+    ...commit,
+    updated_nodes: [
+      ...commit.updated_nodes,
+      {
+        node_idx: removedNodeIdx,
+        node_pub_b64: commit.updated_nodes[0].node_pub_b64,
+        encrypted_node_priv_b64: commit.updated_nodes[0].encrypted_node_priv_b64,
+      },
+    ],
+  };
+  await assert.rejects(
+    () =>
+      deriveTreekemCekForMember({
+        commitPayload: reinsertCommit,
+        ownLeafIdx: 1,
+        nodePrivs: leafNodePrivs(1),
+        nodePubs: tk.initial_node_pubs_b64,
+        senderIkSigPub: tk.sender_ik_sig_pub_b64,
+        channelId: tk.channel_id,
+        verifySigFn: async () => true,
+        kemDecapFn: async (...args) => {
+          decapCalled = true;
+          return kemDecap(...args);
+        },
+      }),
+    /re-?insert|updated_nodes/i,
+  );
+  assert.equal(decapCalled, false);
+
+  // node_priv <-> node_pub binding: kemPubFromPrivFn mismatch MUST reject.
+  const wrongPub = new Uint8Array(1216);
+  wrongPub.fill(0xaa);
+  await assert.rejects(
+    () =>
+      deriveTreekemCekForMember({
+        commitPayload: commit,
+        ownLeafIdx: 1,
+        nodePrivs: leafNodePrivs(1),
+        nodePubs: tk.initial_node_pubs_b64,
+        senderIkSigPub: tk.sender_ik_sig_pub_b64,
+        channelId: tk.channel_id,
+        verifySigFn: verifyHybridSig,
+        kemDecapFn: kemDecap,
+        kemPubFromPrivFn: async () => wrongPub,
+      }),
+    /node_pub/i,
+  );
+
+  // kemPubFromPrivFn returning the matching node_pub_b64 succeeds.
+  const pubByNode = new Map(
+    commit.updated_nodes.map((n) => [n.node_idx, fromBase64(n.node_pub_b64)]),
+  );
+  let pubCheckCount = 0;
+  const boundRes = await deriveTreekemCekForMember({
+    commitPayload: commit,
+    ownLeafIdx: 1,
+    nodePrivs: leafNodePrivs(1),
+    nodePubs: tk.initial_node_pubs_b64,
+    senderIkSigPub: tk.sender_ik_sig_pub_b64,
+    channelId: tk.channel_id,
+    verifySigFn: verifyHybridSig,
+    kemDecapFn: kemDecap,
+    kemPubFromPrivFn: async () => {
+      pubCheckCount += 1;
+      // Matching check order is bottom-up along leaf 1's updated ancestors (3 -> 1 -> 0).
+      const checkedNodeIdx = [3, 1, 0][pubCheckCount - 1];
+      return pubByNode.get(checkedNodeIdx);
+    },
+  });
+  assert.equal(pubCheckCount, 3);
+  assert.equal(toHex(boundRes.cek), tk.expected_cek_hex);
 });
 
 test("sw.js caches /src/treekem.js and api.js exposes Phase 16 routes/methods", async () => {
@@ -336,33 +452,104 @@ test("sw.js caches /src/treekem.js and api.js exposes Phase 16 routes/methods", 
   });
   api.setTokens({ accessToken: "tok" });
 
+  const mb = vectors.merkle_batch;
+  const expectedRootB64 = toBase64(
+    Uint8Array.from(mb.merkle_root_hex.match(/.{2}/g).map((h) => Number.parseInt(h, 16))),
+  );
   await api.uploadEnvelopesMerkle("ch/1", {
-    epoch: 7,
-    senderDeviceId: "dev-1",
-    envelopes: [],
-    merkleRoot: "root-b64",
-    batchSig: "sig-b64",
-    leafCount: 5,
+    epoch: mb.epoch,
+    sender_device_id: mb.sender_device_id,
+    envelopes: mb.envelopes,
+    merkle_root_hex: mb.merkle_root_hex,
+    batch_sig_b64: mb.batch_sig_b64,
+    leaf_count: mb.leaf_count,
   });
+
+  const tk = vectors.treekem_v2;
   await api.getChannelTreekemState("ch/1");
-  await api.commitChannelTreekem("ch/1", { epoch: 2, commit_sig: "sig" });
+  await api.commitChannelTreekem("ch/1", {
+    ...tk.commit_payload,
+    updated_nodes: tk.commit_payload.updated_nodes.map((n, idx) =>
+      idx === 0 ? { ...n, device_id: "dev-root" } : n,
+    ),
+  });
   await api.listChannelTreekemCommits("ch/1", { sinceEpoch: 3, limit: 50 });
 
   assert.equal(calls.length, 4);
   assert.equal(calls[0].method, "POST");
   assert.equal(calls[0].url, "https://campfire.example/api/v1/channels/ch%2F1/envelopes");
   assert.equal(calls[0].body.mode, "merkle_batch");
-  assert.equal(calls[0].body.merkle_root, "root-b64");
-  assert.equal(calls[0].body.batch_sig, "sig-b64");
-  assert.equal(calls[0].body.leaf_count, 5);
-  assert.equal(calls[0].body.sender_device_id, "dev-1");
+  assert.equal(calls[0].body.epoch, mb.epoch);
+  assert.equal(calls[0].body.merkle_root, expectedRootB64);
+  assert.equal(fromBase64(calls[0].body.merkle_root).byteLength, 48);
+  assert.equal(calls[0].body.batch_sig, mb.batch_sig_b64);
+  assert.equal("merkle_root_hex" in calls[0].body, false);
+  assert.equal("batch_sig_b64" in calls[0].body, false);
+  assert.equal(calls[0].body.leaf_count, mb.leaf_count);
+  assert.equal(calls[0].body.sender_device_id, mb.sender_device_id);
+  assert.equal(calls[0].body.envelopes.length, mb.envelopes.length);
+  for (let i = 0; i < mb.envelopes.length; i += 1) {
+    const sent = calls[0].body.envelopes[i];
+    const src = mb.envelopes[i];
+    assert.equal(sent.recipient_device_id, src.recipient_device_id);
+    assert.equal(sent.kem_ciphertext, src.kem_ciphertext_b64);
+    assert.equal(sent.wrapped_cek, src.wrapped_cek_b64);
+    assert.equal("kem_ciphertext_b64" in sent, false);
+    assert.equal("wrapped_cek_b64" in sent, false);
+    assert.equal("leaf_hash_hex" in sent, false);
+    assert.deepEqual(sent.merkle_proof, src.merkle_proof);
+  }
+
+  // Invalid merkle_root length fails closed.
+  assert.throws(
+    () =>
+      api.uploadEnvelopesMerkle("ch/1", {
+        epoch: 1,
+        sender_device_id: "dev-1",
+        envelopes: [],
+        merkle_root: toBase64(new Uint8Array(32)),
+        batch_sig: "sig",
+      }),
+    /48 bytes/i,
+  );
 
   assert.equal(calls[1].method, "GET");
   assert.equal(calls[1].url, "https://campfire.example/api/v1/channels/ch%2F1/keys/tree");
 
   assert.equal(calls[2].method, "POST");
   assert.equal(calls[2].url, "https://campfire.example/api/v1/channels/ch%2F1/keys/tree/commit");
-  assert.deepEqual(calls[2].body, { epoch: 2, commit_sig: "sig" });
+  const sentCommit = calls[2].body;
+  assert.equal("pqc_suite_version" in sentCommit, false);
+  assert.equal("channel_id" in sentCommit, false);
+  assert.deepEqual(Object.keys(sentCommit).sort(), [
+    "copath_ciphertexts",
+    "epoch",
+    "leaf_count",
+    "removed_leaf_indices",
+    "sender_device_id",
+    "sender_sig_b64",
+    "updated_nodes",
+  ]);
+  assert.equal(sentCommit.epoch, tk.commit_payload.epoch);
+  assert.equal(sentCommit.sender_device_id, tk.commit_payload.sender_device_id);
+  assert.equal(sentCommit.leaf_count, tk.commit_payload.leaf_count);
+  assert.deepEqual(sentCommit.removed_leaf_indices, tk.commit_payload.removed_leaf_indices);
+  assert.equal(sentCommit.sender_sig_b64, tk.commit_payload.sender_sig_b64);
+  assert.equal(sentCommit.updated_nodes.length, tk.commit_payload.updated_nodes.length);
+  for (let i = 0; i < tk.commit_payload.updated_nodes.length; i += 1) {
+    assert.equal(sentCommit.updated_nodes[i].node_idx, tk.commit_payload.updated_nodes[i].node_idx);
+    assert.equal(
+      sentCommit.updated_nodes[i].node_pub_b64,
+      tk.commit_payload.updated_nodes[i].node_pub_b64,
+    );
+    assert.equal(
+      sentCommit.updated_nodes[i].encrypted_node_priv_b64,
+      tk.commit_payload.updated_nodes[i].encrypted_node_priv_b64,
+    );
+  }
+  assert.equal(sentCommit.updated_nodes[0].device_id, "dev-root");
+  assert.equal("device_id" in sentCommit.updated_nodes[1], false);
+  assert.deepEqual(sentCommit.copath_ciphertexts, tk.commit_payload.copath_ciphertexts);
 
   assert.equal(calls[3].method, "GET");
   assert.equal(
@@ -380,6 +567,10 @@ test("detectPhase16Capabilities fails closed and treekem.js meets security/style
   });
   assert.deepEqual(
     detectPhase16Capabilities({ capabilities: ["merkle_batch_v1", "treekem_v2"] }),
+    { merkleBatchV1: true, treekemV2: true },
+  );
+  assert.deepEqual(
+    detectPhase16Capabilities({ capabilities: ["  MERKLE_BATCH_V1  ", " TreeKEM_V2\t"] }),
     { merkleBatchV1: true, treekemV2: true },
   );
 
