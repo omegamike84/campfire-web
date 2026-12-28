@@ -2341,4 +2341,33 @@ button.badge.ai-agent:hover:not(:disabled) {
   white-space: nowrap;
 }
 
+/* Phase 15: Community Root Quorum status */
+.community-root-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  background: var(--cf-bg-base);
+}
+
+.community-root-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.88em;
+}
+
+.community-root-key {
+  color: var(--cf-text-muted);
+}
+
+.community-root-val {
+  color: var(--cf-text-primary);
+  font-family: var(--cf-font-mono);
+  word-break: break-all;
+}
+
 

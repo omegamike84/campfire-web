@@ -6,7 +6,7 @@
  * and cross-origin requests. Never caches API responses or E2EE blobs.
  */
 
-const CACHE_NAME = "campfire-shell-v0.9.0";
+const CACHE_NAME = "campfire-shell-v0.15.0";
 export const APP_SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -35,7 +35,38 @@ export const APP_SHELL_ASSETS = [
 ];
 
 const APP_SHELL_SET = new Set(APP_SHELL_ASSETS);
-const BYPASS_PREFIXES = ["/api/", "/api", "/livekit/", "/livekit", "/ws/", "/ws", "/healthz"];
+const BYPASS_PREFIXES = [
+  "/api/v1/community/",
+  "/api/v1/keeper/",
+  "/api/",
+  "/api",
+  "/livekit/",
+  "/livekit",
+  "/ws/",
+  "/ws",
+  "/healthz",
+];
+
+/**
+ * Delete all Campfire app shell caches for the current origin.
+ * Used during verified Phase 15 domain migration to prevent stale origin cache poisoning.
+ */
+export async function purgeOriginCaches(cachesApi = globalThis.caches) {
+  if (!cachesApi || typeof cachesApi.keys !== "function" || typeof cachesApi.delete !== "function") {
+    return [];
+  }
+  const keys = await cachesApi.keys();
+  const deleted = [];
+  for (const key of keys) {
+    if (typeof key === "string" && key.startsWith("campfire-shell-")) {
+      const removed = await cachesApi.delete(key);
+      if (removed !== false) {
+        deleted.push(key);
+      }
+    }
+  }
+  return deleted;
+}
 
 export const ZERO_METADATA_WAKEUP_TITLE = "Campfire";
 export const ZERO_METADATA_WAKEUP_BODY = "Activity at the hearth — open to decrypt.";
@@ -121,7 +152,12 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
       caches.match(request).then((cached) => {
         if (cached) return cached;
         return fetch(request).then((response) => {
-          if (response.ok && response.type === "basic" && isAppShellAsset(request.url, self.location.origin)) {
+          if (
+            response.ok &&
+            !response.redirected &&
+            response.type === "basic" &&
+            isAppShellAsset(request.url, self.location.origin)
+          ) {
             const copy = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
           }
@@ -129,6 +165,47 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
         });
       }),
     );
+  });
+
+  self.addEventListener("message", (event) => {
+    const data = event?.data;
+    if (!data || typeof data !== "object") return;
+    if (data.type === "campfire_domain_migration") {
+      let safeOrigin = null;
+      if (typeof data.newOrigin === "string" && data.newOrigin.trim()) {
+        try {
+          const parsed = new URL(data.newOrigin.trim());
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+            safeOrigin = parsed.origin;
+          }
+        } catch {
+          safeOrigin = null;
+        }
+      }
+      const work = purgeOriginCaches(typeof caches !== "undefined" ? caches : null).then(
+        (deletedCaches) => {
+          const ack = {
+            type: "campfire_domain_migration_ack",
+            ok: true,
+            newOrigin: safeOrigin,
+            deletedCaches,
+          };
+          try {
+            if (event.ports && event.ports[0] && typeof event.ports[0].postMessage === "function") {
+              event.ports[0].postMessage(ack);
+            } else if (event.source && typeof event.source.postMessage === "function") {
+              event.source.postMessage(ack);
+            }
+          } catch {
+            // Ignore postMessage errors on closing tabs.
+          }
+          return deletedCaches;
+        },
+      );
+      if (typeof event.waitUntil === "function") {
+        event.waitUntil(work);
+      }
+    }
   });
 
   self.addEventListener("push", (event) => {

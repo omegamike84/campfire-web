@@ -1681,3 +1681,505 @@ export async function decryptAndVerifyMessage({ rawMessage, channelId, cek, send
 export async function computeKeyFingerprintSha384(pubBytes) {
   return sha384Hex(pubBytes);
 }
+
+// ---------------------------------------------------------------------------
+// Phase 15: Immortal Communities M-of-N Quorum & Hearth Keeper Log
+// ---------------------------------------------------------------------------
+
+export const COMMUNITY_ROOT_DOMAIN = "campfire-community-root-v1|";
+export const COMMUNITY_MIGRATION_SIG_DOMAIN = "campfire-community-migration-v1|";
+export const COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN = "campfire-community-quorum-update-v1|";
+export const REPLICATION_LOG_SIG_DOMAIN = "campfire-replication-log-v1|";
+export const REPLICATION_LOG_GENESIS_PREV_HASH = "0".repeat(96);
+export const MIN_COMMUNITY_STEWARDS = 1;
+export const MAX_COMMUNITY_STEWARDS = 16;
+export const ALLOWED_REPLICATION_ENTRY_TYPES = new Set([
+  "blob_manifest",
+  "cek_envelope",
+  "channel_state",
+  "identity_key",
+  "message_ciphertext",
+  "message_tombstone",
+  "poll_ciphertext",
+  "trace_ciphertext",
+]);
+
+const HEX_SHA384_LOWER_RE = /^[0-9a-f]{96}$/;
+const IMMORTAL_DOMAIN_RE =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const IMMORTAL_HYBRID_SIG_PUB_BYTES = 1984;
+const IMMORTAL_HYBRID_SIG_BYTES = 3373;
+const MIGRATION_CERT_PAYLOAD_KEYS = [
+  "community_id",
+  "issued_at",
+  "monotonic_seq",
+  "new_api_base_url",
+  "new_domain",
+  "new_server_sig_fp",
+  "new_server_sig_pub",
+  "old_domain",
+  "reason",
+  "threshold",
+];
+
+function isStrictSafeInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isLoopbackDomainHost(hostname) {
+  const h = String(hostname ?? "").trim().toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
+}
+
+function decodeStrictBase64(b64, expectedLen) {
+  if (typeof b64 !== "string" || b64.length === 0) return null;
+  if (/\s/.test(b64)) return null;
+  try {
+    const bytes = fromBase64(b64);
+    if (bytes.byteLength !== expectedLen) return null;
+    if (toBase64(bytes) !== b64) return null;
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function canonicalizeJsonValue(value) {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new RangeError("canonicalJsonUtf8 cannot serialize non-finite numbers.");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalizeJsonValue(item)).join(",")}]`;
+  }
+  if (isPlainObject(value)) {
+    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const parts = [];
+    for (const key of keys) {
+      const val = value[key];
+      if (val === undefined) {
+        throw new TypeError(`canonicalJsonUtf8 cannot serialize undefined property "${key}".`);
+      }
+      parts.push(`${JSON.stringify(key)}:${canonicalizeJsonValue(val)}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  throw new TypeError(`canonicalJsonUtf8 cannot serialize value of type ${typeof value}.`);
+}
+
+/**
+ * Serialize a JSON value to canonical compact UTF-8 bytes with sorted keys,
+ * separators (",", ":"), and unescaped UTF-8 characters.
+ */
+export function canonicalJsonUtf8(value) {
+  return utf8Encode(canonicalizeJsonValue(value));
+}
+
+function validateSafeMigrationApiBaseUrl(rawUrl, expectedDomain) {
+  if (typeof rawUrl !== "string" || !rawUrl || rawUrl !== rawUrl.trim()) {
+    return { ok: false, reason: "invalid_new_api_base_url" };
+  }
+  if (rawUrl.includes("?") || rawUrl.includes("#")) {
+    return { ok: false, reason: "unsafe_new_api_base_url" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, reason: "invalid_new_api_base_url" };
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return { ok: false, reason: "unsafe_new_api_base_url" };
+  }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    return { ok: false, reason: "unsafe_new_api_base_url" };
+  }
+  const host = String(parsed.hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (
+    parsed.protocol !== "https:" &&
+    !(parsed.protocol === "http:" && isLoopbackDomainHost(host))
+  ) {
+    return { ok: false, reason: "insecure_new_api_base_url" };
+  }
+  if (!host || (host !== expectedDomain && !host.endsWith(`.${expectedDomain}`))) {
+    return { ok: false, reason: "new_api_base_url_host_mismatch" };
+  }
+  return { ok: true, url: rawUrl.replace(/\/+$/, ""), origin: parsed.origin };
+}
+
+function validateIssuedAt(value) {
+  if (isStrictSafeInt(value) && value > 0) return true;
+  if (typeof value === "string" && value.trim().length > 0) return true;
+  return false;
+}
+
+/**
+ * Compute immutable SHA-384 hex community_id over (threshold, sorted unique steward fps).
+ */
+export async function computeCommunityId(threshold, stewardFingerprints) {
+  if (!isStrictSafeInt(threshold)) {
+    throw new RangeError("threshold must be an integer.");
+  }
+  if (!Array.isArray(stewardFingerprints)) {
+    throw new TypeError("stewardFingerprints must be an array of SHA-384 hex fingerprints.");
+  }
+  const count = stewardFingerprints.length;
+  if (threshold < MIN_COMMUNITY_STEWARDS || threshold > count || count > MAX_COMMUNITY_STEWARDS) {
+    throw new RangeError(
+      `Require ${MIN_COMMUNITY_STEWARDS} <= threshold (${threshold}) <= len(stewards) (${count}) <= ${MAX_COMMUNITY_STEWARDS}.`,
+    );
+  }
+  const normalized = stewardFingerprints.map((raw) => {
+    if (typeof raw !== "string") {
+      throw new TypeError("Steward fingerprint must be a string.");
+    }
+    const fp = raw.trim().toLowerCase();
+    if (!HEX_SHA384_LOWER_RE.test(fp)) {
+      throw new RangeError("Steward fingerprint must be 96 lowercase hex chars.");
+    }
+    return fp;
+  });
+  const unique = new Set(normalized);
+  if (unique.size !== normalized.length) {
+    throw new RangeError("Steward fingerprints must be unique.");
+  }
+  const sortedFps = [...normalized].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const payload = { steward_fingerprints: sortedFps, threshold };
+  return sha384Hex(concatBytes(utf8Encode(COMMUNITY_ROOT_DOMAIN), canonicalJsonUtf8(payload)));
+}
+
+/**
+ * Fail-closed verification of an M-of-N PQ-signed DomainMigrationCertificate.
+ * Uses a single COMMUNITY_MIGRATION_SIG_DOMAIN prefix (never double-prefixed).
+ */
+export async function verifyDomainMigrationCert(
+  cert,
+  activeStewards,
+  {
+    requiredThreshold,
+    expectedCommunityId = null,
+    lastSeq = null,
+    verifySigFn = pqSigVerify,
+  } = {},
+) {
+  if (!isPlainObject(cert)) {
+    return { ok: false, reason: "cert_must_be_object" };
+  }
+  if (typeof verifySigFn !== "function") {
+    return { ok: false, reason: "missing_verify_fn" };
+  }
+  for (const key of MIGRATION_CERT_PAYLOAD_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(cert, key)) {
+      return { ok: false, reason: "missing_cert_fields" };
+    }
+  }
+  if (!Object.prototype.hasOwnProperty.call(cert, "quorum_sigs")) {
+    return { ok: false, reason: "missing_quorum_sigs" };
+  }
+
+  if (
+    !isStrictSafeInt(requiredThreshold) ||
+    requiredThreshold < MIN_COMMUNITY_STEWARDS ||
+    requiredThreshold > MAX_COMMUNITY_STEWARDS
+  ) {
+    return { ok: false, reason: "invalid_required_threshold" };
+  }
+  if (!Array.isArray(activeStewards) || activeStewards.length < requiredThreshold || activeStewards.length > MAX_COMMUNITY_STEWARDS) {
+    return { ok: false, reason: "invalid_active_stewards" };
+  }
+
+  const cid = cert.community_id;
+  if (typeof cid !== "string" || !HEX_SHA384_LOWER_RE.test(cid)) {
+    return { ok: false, reason: "invalid_community_id" };
+  }
+  if (expectedCommunityId !== null && expectedCommunityId !== undefined) {
+    const exp = String(expectedCommunityId).trim().toLowerCase();
+    if (!HEX_SHA384_LOWER_RE.test(exp) || !constantTimeEqualStr(cid, exp)) {
+      return { ok: false, reason: "community_id_mismatch" };
+    }
+  }
+
+  const seq = cert.monotonic_seq;
+  if (!isStrictSafeInt(seq) || seq < 1) {
+    return { ok: false, reason: "invalid_monotonic_seq" };
+  }
+  if (lastSeq !== null && lastSeq !== undefined) {
+    if (!isStrictSafeInt(lastSeq) || lastSeq < 0 || seq <= lastSeq) {
+      return { ok: false, reason: "stale_monotonic_seq" };
+    }
+  }
+
+  const threshold = cert.threshold;
+  if (!isStrictSafeInt(threshold) || threshold !== requiredThreshold) {
+    return { ok: false, reason: "threshold_mismatch" };
+  }
+
+  if (!validateIssuedAt(cert.issued_at)) {
+    return { ok: false, reason: "invalid_issued_at" };
+  }
+
+  if (typeof cert.reason !== "string") {
+    return { ok: false, reason: "invalid_reason" };
+  }
+  if (typeof cert.old_domain !== "string" || !IMMORTAL_DOMAIN_RE.test(cert.old_domain)) {
+    return { ok: false, reason: "invalid_old_domain" };
+  }
+  if (typeof cert.new_domain !== "string" || !IMMORTAL_DOMAIN_RE.test(cert.new_domain)) {
+    return { ok: false, reason: "invalid_new_domain" };
+  }
+
+  const urlCheck = validateSafeMigrationApiBaseUrl(cert.new_api_base_url, cert.new_domain);
+  if (!urlCheck.ok) {
+    return { ok: false, reason: urlCheck.reason };
+  }
+
+  const newServerPub = decodeStrictBase64(cert.new_server_sig_pub, IMMORTAL_HYBRID_SIG_PUB_BYTES);
+  if (!newServerPub) {
+    return { ok: false, reason: "invalid_new_server_sig_pub" };
+  }
+  const newServerFp = cert.new_server_sig_fp;
+  if (typeof newServerFp !== "string" || !HEX_SHA384_LOWER_RE.test(newServerFp)) {
+    return { ok: false, reason: "invalid_new_server_sig_fp" };
+  }
+  const computedServerFp = await sha384Hex(newServerPub);
+  if (!constantTimeEqualStr(computedServerFp, newServerFp)) {
+    return { ok: false, reason: "new_server_sig_fp_mismatch" };
+  }
+
+  // Validate active stewards: unique lowercase fps, matching pubkey fingerprints, and matching community_id.
+  const stewardPubs = new Map();
+  const stewardFps = [];
+  for (const steward of activeStewards) {
+    if (!isPlainObject(steward)) {
+      return { ok: false, reason: "invalid_active_steward" };
+    }
+    const fp = steward.steward_sig_fp;
+    if (typeof fp !== "string" || !HEX_SHA384_LOWER_RE.test(fp)) {
+      return { ok: false, reason: "invalid_active_steward_fp" };
+    }
+    if (stewardPubs.has(fp)) {
+      return { ok: false, reason: "duplicate_active_steward_fp" };
+    }
+    const pubB64 = steward.steward_sig_pub ?? steward.steward_sig_pub_b64;
+    const pubBytes = decodeStrictBase64(pubB64, IMMORTAL_HYBRID_SIG_PUB_BYTES);
+    if (!pubBytes) {
+      return { ok: false, reason: "invalid_active_steward_pub" };
+    }
+    const actualFp = await sha384Hex(pubBytes);
+    if (!constantTimeEqualStr(actualFp, fp)) {
+      return { ok: false, reason: "active_steward_fp_mismatch" };
+    }
+    stewardPubs.set(fp, pubBytes);
+    stewardFps.push(fp);
+  }
+
+  let derivedCommunityId;
+  try {
+    derivedCommunityId = await computeCommunityId(requiredThreshold, stewardFps);
+  } catch {
+    return { ok: false, reason: "invalid_active_stewards" };
+  }
+  if (!constantTimeEqualStr(derivedCommunityId, cid)) {
+    return { ok: false, reason: "community_id_mismatch" };
+  }
+
+  if (!Array.isArray(cert.quorum_sigs)) {
+    return { ok: false, reason: "quorum_sigs_must_be_list" };
+  }
+
+  const payload = {};
+  for (const key of MIGRATION_CERT_PAYLOAD_KEYS) {
+    payload[key] = cert[key];
+  }
+  let sigInput;
+  try {
+    sigInput = concatBytes(
+      utf8Encode(COMMUNITY_MIGRATION_SIG_DOMAIN),
+      canonicalJsonUtf8(payload),
+    );
+  } catch {
+    return { ok: false, reason: "invalid_cert_payload" };
+  }
+
+  const seenSigners = new Set();
+  for (const entry of cert.quorum_sigs) {
+    if (!isPlainObject(entry)) {
+      return { ok: false, reason: "quorum_sig_entry_must_be_object" };
+    }
+    const fpRaw = entry.steward_fp;
+    if (typeof fpRaw !== "string") {
+      return { ok: false, reason: "invalid_signer_fp" };
+    }
+    const fpNorm = fpRaw.trim().toLowerCase();
+    if (!HEX_SHA384_LOWER_RE.test(fpNorm)) {
+      return { ok: false, reason: "invalid_signer_fp" };
+    }
+    if (seenSigners.has(fpNorm)) {
+      return { ok: false, reason: "duplicate_steward_sig" };
+    }
+    const stewardPub = stewardPubs.get(fpNorm);
+    if (!stewardPub) {
+      return { ok: false, reason: "unknown_steward_signer" };
+    }
+    const sigBytes = decodeStrictBase64(entry.signature, IMMORTAL_HYBRID_SIG_BYTES);
+    if (!sigBytes) {
+      return { ok: false, reason: "invalid_steward_signature_format" };
+    }
+    let valid = false;
+    try {
+      valid = Boolean(await verifySigFn(sigInput, sigBytes, stewardPub));
+    } catch {
+      valid = false;
+    }
+    if (!valid) {
+      return { ok: false, reason: "invalid_steward_signature" };
+    }
+    seenSigners.add(fpNorm);
+  }
+
+  if (seenSigners.size < requiredThreshold) {
+    return { ok: false, reason: "insufficient_quorum" };
+  }
+
+  return {
+    ok: true,
+    reason: "ok",
+    communityId: cid,
+    monotonicSeq: seq,
+    oldDomain: cert.old_domain,
+    newDomain: cert.new_domain,
+    newApiBaseUrl: urlCheck.url,
+    newOrigin: urlCheck.origin,
+    newServerSigFp: newServerFp,
+    verifiedSignerCount: seenSigners.size,
+  };
+}
+
+/**
+ * Compute SHA-384 hex digest chaining a replication log entry to prevEntryHash.
+ */
+export async function computeReplicationEntryHash(
+  prevEntryHash,
+  seq,
+  entryType,
+  entityId,
+  payloadJson,
+) {
+  if (typeof prevEntryHash !== "string" || !HEX_SHA384_LOWER_RE.test(prevEntryHash)) {
+    throw new RangeError("prevEntryHash must be 96 lowercase hex chars.");
+  }
+  if (!isStrictSafeInt(seq) || seq < 1) {
+    throw new RangeError("seq must be a positive integer.");
+  }
+  if (!ALLOWED_REPLICATION_ENTRY_TYPES.has(entryType)) {
+    throw new RangeError(`Unsupported replication entryType: ${String(entryType)}`);
+  }
+  if (typeof entityId !== "string" || !entityId || entityId.includes("|")) {
+    throw new RangeError("entityId must be a non-empty string without '|'.");
+  }
+  const canonicalPayload = utf8Decode(canonicalJsonUtf8(payloadJson));
+  const preimage = utf8Encode(`${prevEntryHash}|${seq}|${entryType}|${entityId}|${canonicalPayload}`);
+  return sha384Hex(preimage);
+}
+
+/**
+ * Fail-closed verification of a hash-chained, server-signed replication log entry.
+ * Uses a single REPLICATION_LOG_SIG_DOMAIN prefix over the entry_hash ASCII bytes.
+ */
+export async function verifyReplicationLogEntry(
+  entry,
+  serverSigPub,
+  {
+    expectedPrevHash = null,
+    expectedSeq = null,
+    verifySigFn = pqSigVerify,
+  } = {},
+) {
+  if (!isPlainObject(entry)) {
+    return { ok: false, reason: "invalid_entry" };
+  }
+  if (typeof verifySigFn !== "function") {
+    return { ok: false, reason: "missing_verify_fn" };
+  }
+  const pubBytes =
+    serverSigPub instanceof Uint8Array
+      ? serverSigPub.byteLength === IMMORTAL_HYBRID_SIG_PUB_BYTES
+        ? serverSigPub
+        : null
+      : decodeStrictBase64(serverSigPub, IMMORTAL_HYBRID_SIG_PUB_BYTES);
+  if (!pubBytes) {
+    return { ok: false, reason: "invalid_server_sig_pub" };
+  }
+  if (!isStrictSafeInt(entry.seq) || entry.seq < 1) {
+    return { ok: false, reason: "invalid_seq" };
+  }
+  if (expectedSeq !== null && expectedSeq !== undefined && entry.seq !== expectedSeq) {
+    return { ok: false, reason: "seq_mismatch" };
+  }
+  if (typeof entry.prev_entry_hash !== "string" || !HEX_SHA384_LOWER_RE.test(entry.prev_entry_hash)) {
+    return { ok: false, reason: "invalid_prev_entry_hash" };
+  }
+  if (expectedPrevHash !== null && expectedPrevHash !== undefined) {
+    if (!constantTimeEqualStr(entry.prev_entry_hash, String(expectedPrevHash))) {
+      return { ok: false, reason: "prev_entry_hash_mismatch" };
+    }
+  }
+  if (typeof entry.entry_hash !== "string" || !HEX_SHA384_LOWER_RE.test(entry.entry_hash)) {
+    return { ok: false, reason: "invalid_entry_hash" };
+  }
+  let computedHash;
+  try {
+    computedHash = await computeReplicationEntryHash(
+      entry.prev_entry_hash,
+      entry.seq,
+      entry.entry_type,
+      entry.entity_id,
+      entry.payload_json,
+    );
+  } catch {
+    return { ok: false, reason: "entry_hash_error" };
+  }
+  if (!constantTimeEqualStr(computedHash, entry.entry_hash)) {
+    return { ok: false, reason: "entry_hash_mismatch" };
+  }
+  const sigBytes =
+    entry.server_sig instanceof Uint8Array
+      ? entry.server_sig.byteLength === IMMORTAL_HYBRID_SIG_BYTES
+        ? entry.server_sig
+        : null
+      : decodeStrictBase64(entry.server_sig, IMMORTAL_HYBRID_SIG_BYTES);
+  if (!sigBytes) {
+    return { ok: false, reason: "invalid_server_sig" };
+  }
+  const sigInput = concatBytes(
+    utf8Encode(REPLICATION_LOG_SIG_DOMAIN),
+    utf8Encode(entry.entry_hash),
+  );
+  let valid = false;
+  try {
+    valid = Boolean(await verifySigFn(sigInput, sigBytes, pubBytes));
+  } catch {
+    valid = false;
+  }
+  if (!valid) {
+    return { ok: false, reason: "invalid_server_signature" };
+  }
+  return { ok: true, reason: "ok", entryHash: computedHash };
+}

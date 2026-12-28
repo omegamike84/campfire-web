@@ -649,5 +649,5 @@ test("Item 18: scripts/build.mjs stamps deterministic SHA-256 bundle hash into d
 
   // Source template remains unstamped.
   const srcSw = await readFile(path.join(WEB_ROOT, "src", "sw.js"), "utf8");
-  assert.ok(srcSw.includes('const CACHE_NAME = "campfire-shell-v0.9.0";'));
+  assert.ok(srcSw.includes('const CACHE_NAME = "campfire-shell-v0.15.0";'));
 });

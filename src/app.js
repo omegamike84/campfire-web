@@ -68,6 +68,8 @@ import {
   verifyAndDecryptSparkNote,
   verifyAndDecryptTraceMeta,
   verifyDeviceSelfSig,
+  verifyDomainMigrationCert,
+  computeCommunityId,
   wrapCekEnvelope,
 } from "./e2ee_protocol.js";
 import { LiveKitAdapter } from "./livekit_adapter.js";
@@ -163,6 +165,87 @@ const HH_MM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 export const ZERO_METADATA_PUSH_COPY =
   "Zero-metadata privacy: push relays only receive an opaque wakeup tickle — zero sender handles, channel names, or message text ever leave your server.";
+
+export const COMMUNITY_ROOTS_STORAGE_KEY = "campfire_community_roots_v1";
+const HEX_SHA384_LOWER_RE = /^[0-9a-f]{96}$/;
+const FORBIDDEN_ROOT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function formatShortCommunityId(communityId) {
+  const cid = String(communityId ?? "").trim().toLowerCase();
+  if (!cid) return "—";
+  if (cid.length <= 20) return cid;
+  return `${cid.slice(0, 12)}…${cid.slice(-8)}`;
+}
+
+export function loadPinnedCommunityRoots(storage = globalThis.localStorage) {
+  const out = Object.create(null);
+  if (!storage || typeof storage.getItem !== "function") return out;
+  try {
+    const raw = storage.getItem(COMMUNITY_ROOTS_STORAGE_KEY);
+    if (!raw) return out;
+    const parsed = JSON.parse(raw, (key, value) => {
+      if (FORBIDDEN_ROOT_KEYS.has(key)) return undefined;
+      return value;
+    });
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+    for (const [key, entry] of Object.entries(parsed)) {
+      const cid = String(key).trim().toLowerCase();
+      if (!HEX_SHA384_LOWER_RE.test(cid)) continue;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const threshold = Number(entry.quorum_threshold);
+      const quorumSeq = Number(entry.quorum_seq);
+      const stewards = Array.isArray(entry.stewards) ? entry.stewards : [];
+      if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > 16) continue;
+      if (!Number.isSafeInteger(quorumSeq) || quorumSeq < 0) continue;
+      out[cid] = {
+        community_id: cid,
+        quorum_threshold: threshold,
+        quorum_seq: quorumSeq,
+        stewards,
+        last_migration_seq:
+          Number.isSafeInteger(Number(entry.last_migration_seq)) && Number(entry.last_migration_seq) >= 0
+            ? Number(entry.last_migration_seq)
+            : 0,
+        active_domain: typeof entry.active_domain === "string" ? entry.active_domain : "",
+        active_api_base_url:
+          typeof entry.active_api_base_url === "string" ? entry.active_api_base_url : "",
+        active_server_sig_fp:
+          typeof entry.active_server_sig_fp === "string" ? entry.active_server_sig_fp : "",
+      };
+    }
+  } catch {
+    // Ignore malformed or restricted storage reads; never crash startup.
+  }
+  return out;
+}
+
+export function savePinnedCommunityRoots(rootsMap, storage = globalThis.localStorage) {
+  if (!storage || typeof storage.setItem !== "function") return;
+  try {
+    const clean = {};
+    if (rootsMap && typeof rootsMap === "object") {
+      for (const [key, val] of Object.entries(rootsMap)) {
+        const cid = String(key).trim().toLowerCase();
+        if (!HEX_SHA384_LOWER_RE.test(cid) || !val || typeof val !== "object") continue;
+        clean[cid] = {
+          community_id: cid,
+          quorum_threshold: val.quorum_threshold,
+          quorum_seq: val.quorum_seq,
+          stewards: Array.isArray(val.stewards) ? val.stewards : [],
+          last_migration_seq: Number(val.last_migration_seq) || 0,
+          active_domain: typeof val.active_domain === "string" ? val.active_domain : "",
+          active_api_base_url:
+            typeof val.active_api_base_url === "string" ? val.active_api_base_url : "",
+          active_server_sig_fp:
+            typeof val.active_server_sig_fp === "string" ? val.active_server_sig_fp : "",
+        };
+      }
+    }
+    storage.setItem(COMMUNITY_ROOTS_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // Ignore storage quota or restricted context errors.
+  }
+}
 
 export const DEFAULT_NOTIFICATION_PREFS = Object.freeze({
   enabled: false,
@@ -1820,6 +1903,10 @@ export class CampfireApp {
       contactCardConfirmRevokeId: "",
       contactCardError: "",
       contactCardBusy: false,
+      communityRoots: loadPinnedCommunityRoots(),
+      activeCommunityId: null,
+      activeCommunityOrigin: "",
+      communityRootLoading: false,
     };
     this._tabletopHost = null;
     this._tabletopCanvas = null;
@@ -3747,6 +3834,8 @@ export class CampfireApp {
           }
         }
       }
+    } else if (frame.type === "community_migration_announced") {
+      void this.handleCommunityMigrationAnnounced(payload);
     } else if (frame.type === "error") {
       const pending = this._pendingWsPosture;
       if (pending) {
@@ -3766,6 +3855,158 @@ export class CampfireApp {
         }
       }
     }
+  }
+
+  async loadCommunityRoot() {
+    if (this._destroyed || this.state.demoMode || typeof this.api?.getCommunityRoot !== "function") {
+      return null;
+    }
+    this.state.communityRootLoading = true;
+    try {
+      const root = await this.api.getCommunityRoot();
+      if (!root || typeof root !== "object") return null;
+      const cid = String(root.community_id ?? "").trim().toLowerCase();
+      if (!HEX_SHA384_LOWER_RE.test(cid)) return null;
+      const threshold = Number(root.quorum_threshold);
+      const quorumSeq = Number(root.quorum_seq ?? 0);
+      const stewards = Array.isArray(root.stewards) ? root.stewards : [];
+      if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > 16) return null;
+      if (!Number.isSafeInteger(quorumSeq) || quorumSeq < 0) return null;
+      if (stewards.length < threshold || stewards.length > 16) return null;
+
+      const stewardFps = stewards
+        .map((s) => String(s?.steward_sig_fp ?? "").trim().toLowerCase())
+        .filter((fp) => HEX_SHA384_LOWER_RE.test(fp));
+      if (stewardFps.length !== stewards.length) return null;
+      const derivedCid = await computeCommunityId(threshold, stewardFps);
+      if (derivedCid !== cid) {
+        this.setNotice(
+          "danger",
+          "Rejected inconsistent community root: steward quorum does not match community_id.",
+        );
+        return null;
+      }
+
+      const nextRoots = toNullProtoMap(this.state.communityRoots);
+      const existing = nextRoots[cid];
+      if (!existing) {
+        nextRoots[cid] = {
+          community_id: cid,
+          quorum_threshold: threshold,
+          quorum_seq: quorumSeq,
+          stewards,
+          last_migration_seq: 0,
+          active_domain: this.state.homeDomain || "",
+          active_api_base_url: this.api?.getBaseUrl?.() || "",
+          active_server_sig_fp: "",
+        };
+      } else if (quorumSeq > existing.quorum_seq) {
+        nextRoots[cid] = {
+          ...existing,
+          quorum_threshold: threshold,
+          quorum_seq: quorumSeq,
+          stewards,
+        };
+      }
+      this.state.communityRoots = nextRoots;
+      this.state.activeCommunityId = cid;
+      savePinnedCommunityRoots(nextRoots);
+      return nextRoots[cid];
+    } catch {
+      return null;
+    } finally {
+      this.state.communityRootLoading = false;
+      if (this.state.modal === "profile") {
+        this.render(RENDER_REGIONS.MODAL);
+      }
+    }
+  }
+
+  async handleCommunityMigrationAnnounced(payload) {
+    const cert =
+      payload && typeof payload === "object" && payload.cert && typeof payload.cert === "object"
+        ? payload.cert
+        : payload;
+    if (!cert || typeof cert !== "object") {
+      this.setNotice("danger", "Rejected malformed domain migration announcement.");
+      return { ok: false, reason: "invalid_payload" };
+    }
+    const cid = String(cert.community_id ?? payload?.community_id ?? "").trim().toLowerCase();
+    const pinned =
+      this.state.communityRoots && HEX_SHA384_LOWER_RE.test(cid)
+        ? this.state.communityRoots[cid]
+        : null;
+    if (!pinned) {
+      this.setNotice(
+        "warning",
+        "Ignored migration announcement: community root is not pinned on this client.",
+      );
+      return { ok: false, reason: "community_not_pinned" };
+    }
+
+    let result;
+    try {
+      result = await verifyDomainMigrationCert(cert, pinned.stewards, {
+        requiredThreshold: pinned.quorum_threshold,
+        expectedCommunityId: cid,
+        lastSeq: Number(pinned.last_migration_seq ?? 0),
+        verifySigFn: pqSigVerify,
+      });
+    } catch {
+      result = { ok: false, reason: "verification_error" };
+    }
+    if (!result?.ok) {
+      this.setNotice(
+        "danger",
+        `Rejected invalid domain migration certificate (${result?.reason || "verification_failed"}).`,
+      );
+      return { ok: false, reason: result?.reason || "verification_failed" };
+    }
+
+    const nextRoots = toNullProtoMap(this.state.communityRoots);
+    nextRoots[cid] = {
+      ...pinned,
+      last_migration_seq: result.monotonicSeq,
+      active_domain: result.newDomain,
+      active_api_base_url: result.newApiBaseUrl,
+      active_server_sig_fp: result.newServerSigFp,
+    };
+    this.state.communityRoots = nextRoots;
+    this.state.activeCommunityId = cid;
+    this.state.activeCommunityOrigin = result.newOrigin;
+    this.state.homeDomain = result.newDomain;
+    savePinnedCommunityRoots(nextRoots);
+
+    // Notify service worker to purge stale shell caches for the old origin.
+    try {
+      const swController =
+        typeof navigator !== "undefined" ? navigator.serviceWorker?.controller : null;
+      if (swController && typeof swController.postMessage === "function") {
+        swController.postMessage({
+          type: "campfire_domain_migration",
+          newOrigin: result.newOrigin,
+        });
+      }
+    } catch {
+      // Non-fatal if service worker controller is unavailable.
+    }
+
+    this.setNotice(
+      "success",
+      `Community migrated to ${result.newDomain} (seq #${result.monotonicSeq}). Stale cache purged.`,
+    );
+    this.render(
+      RENDER_REGIONS.HEADER |
+        (this.state.modal === "profile" ? RENDER_REGIONS.MODAL : 0),
+    );
+    return {
+      ok: true,
+      communityId: cid,
+      newDomain: result.newDomain,
+      newOrigin: result.newOrigin,
+      newApiBaseUrl: result.newApiBaseUrl,
+      monotonicSeq: result.monotonicSeq,
+    };
   }
 
   _rollbackPosture(channelId, userId, prevValue) {
@@ -8313,6 +8554,7 @@ export class CampfireApp {
         this.state.aiAgentsEnabled = false;
         this.state.federationEnabled = false;
       }
+      void this.loadCommunityRoot();
       if (typeof this.api.listUsers === "function") {
         try {
           const usersRes = await this.api.listUsers({ paginated: true, limit: 200 });
@@ -10468,6 +10710,7 @@ export class CampfireApp {
                   this.render(RENDER_REGIONS.MODAL);
                   void this.refreshNotificationSettings();
                   void this.loadMyContactCards();
+                  void this.loadCommunityRoot();
                 },
               },
               ["⚙"],
@@ -12240,6 +12483,47 @@ export class CampfireApp {
                 }),
               )
             : el("div", { className: "muted" }, ["No active PQ contact cards."]),
+        ]),
+        el("div", { className: "settings-section community-root-section" }, [
+          el("div", { className: "section-label" }, ["Community Root Quorum"]),
+          (() => {
+            const cid = this.state.activeCommunityId;
+            const pinned = cid && this.state.communityRoots ? this.state.communityRoots[cid] : null;
+            if (!pinned) {
+              return el("div", { className: "muted" }, [
+                this.state.communityRootLoading
+                  ? "Loading immutable community root…"
+                  : "No immutable community root pinned yet.",
+              ]);
+            }
+            const stewardCount = Array.isArray(pinned.stewards) ? pinned.stewards.length : 0;
+            return el("div", { className: "community-root-card", role: "status" }, [
+              el("div", { className: "community-root-row" }, [
+                el("span", { className: "community-root-key" }, ["Community ID"]),
+                el("span", { className: "community-root-val", title: pinned.community_id }, [
+                  formatShortCommunityId(pinned.community_id),
+                ]),
+              ]),
+              el("div", { className: "community-root-row" }, [
+                el("span", { className: "community-root-key" }, ["Quorum Threshold"]),
+                el("span", { className: "community-root-val" }, [
+                  `${Number(pinned.quorum_threshold) || 0}-of-${stewardCount}`,
+                ]),
+              ]),
+              el("div", { className: "community-root-row" }, [
+                el("span", { className: "community-root-key" }, ["Quorum Seq"]),
+                el("span", { className: "community-root-val" }, [
+                  `#${Number(pinned.quorum_seq) || 0}`,
+                ]),
+              ]),
+              pinned.active_domain
+                ? el("div", { className: "community-root-row" }, [
+                    el("span", { className: "community-root-key" }, ["Active Domain"]),
+                    el("span", { className: "community-root-val" }, [pinned.active_domain]),
+                  ])
+                : null,
+            ]);
+          })(),
         ]),
         el("div", { className: "row-inline" }, [
           el("button", { onClick: close }, ["Close"]),

@@ -1382,4 +1382,85 @@ export class CampfireApiClient {
       body: { disappearing_ttl_seconds: ttl },
     });
   }
+
+  // --- Phase 15: Immortal Communities M-of-N Quorum & Hearth Keeper ---
+  getCommunityRoot() {
+    return this.request("/api/v1/community/root", { auth: false });
+  }
+
+  setCommunityQuorum(payload = {}) {
+    return this.request("/api/v1/admin/community/quorum", {
+      method: "PUT",
+      body: payload ?? {},
+    });
+  }
+
+  publishMigrationCert(cert) {
+    const body =
+      cert && typeof cert === "object" && !Array.isArray(cert) && Object.prototype.hasOwnProperty.call(cert, "cert")
+        ? cert
+        : { cert };
+    return this.request("/api/v1/admin/community/migration-cert", {
+      method: "POST",
+      body,
+    });
+  }
+
+  registerKeeper(quotaBytes) {
+    const rawQuota =
+      quotaBytes && typeof quotaBytes === "object"
+        ? (quotaBytes.quota_bytes ?? quotaBytes.quotaBytes)
+        : quotaBytes;
+    const quota = Number(rawQuota);
+    if (!Number.isSafeInteger(quota) || quota < 1_073_741_824 || quota > 53_687_091_200) {
+      throw new ApiError(
+        "Keeper quota_bytes must be an integer between 1 GiB (1073741824) and 50 GiB (53687091200).",
+        { code: "invalid_keeper_quota" },
+      );
+    }
+    return this.request("/api/v1/keeper/register", {
+      method: "POST",
+      body: { quota_bytes: quota },
+    });
+  }
+
+  getKeeperStatus() {
+    return this.request("/api/v1/keeper/status");
+  }
+
+  unregisterKeeper() {
+    return this.request("/api/v1/keeper/register", {
+      method: "DELETE",
+    });
+  }
+
+  triggerKeeperSnapshot() {
+    return this.request("/api/v1/keeper/snapshot", {
+      method: "POST",
+      body: {},
+    });
+  }
+
+  getKeeperLog({ sinceSeq = 0, since_seq = undefined, limit = 500 } = {}) {
+    const params = new URLSearchParams();
+    const resolvedSince = since_seq !== undefined ? since_seq : sinceSeq;
+    const cleanSince = Math.max(0, Number.parseInt(String(resolvedSince ?? 0), 10) || 0);
+    const cleanLimit = Math.min(500, Math.max(1, Number.parseInt(String(limit ?? 500), 10) || 500));
+    params.set("since_seq", String(cleanSince));
+    params.set("limit", String(cleanLimit));
+    return this.request(`/api/v1/keeper/log?${params.toString()}`);
+  }
+
+  downloadKeeperBlob(blobId) {
+    return this.request(`/api/v1/keeper/blobs/${encodeURIComponent(blobId)}`, {
+      responseType: "arrayBuffer",
+    });
+  }
+
+  repitchCommunity(payload = {}) {
+    return this.request("/api/v1/admin/community/repitch", {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
 }

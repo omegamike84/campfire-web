@@ -780,7 +780,7 @@ test("Zero hardcoded hex colors outside src/themes.js and version is bumped to 0
   const pkg = JSON.parse(await readFile(path.join(WEB_ROOT, "package.json"), "utf8"));
   assert.equal(pkg.version, "0.9.0");
   const sw = await readFile(path.join(srcDir, "sw.js"), "utf8");
-  assert.ok(sw.includes('const CACHE_NAME = "campfire-shell-v0.9.0";'));
+  assert.ok(sw.includes('const CACHE_NAME = "campfire-shell-v0.15.0";'));
   assert.ok(sw.includes('"/src/campsite.js"'));
   const appJs = await readFile(path.join(srcDir, "app.js"), "utf8");
   assert.equal(appJs.includes("innerHTML"), false);
