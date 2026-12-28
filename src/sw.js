@@ -19,6 +19,7 @@ export const APP_SHELL_ASSETS = [
   "/src/pq_wasm_loader.js",
   "/src/pq_worker.js",
   "/src/e2ee_protocol.js",
+  "/src/ratchet.js",
   "/assets/campfire_pq.wasm",
   "/src/cache.js",
   "/src/sanitize.js",

@@ -2301,3 +2301,42 @@ button.badge.ai-agent:hover:not(:disabled) {
   font-size: 0.82em;
 }
 
+/* Phase 14.5: Disappearing Message TTL Selector & Re-Key Control */
+.retention-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.badge.retention {
+  background: var(--cf-bg-elevated);
+  border: 1px solid var(--cf-border);
+  color: var(--cf-text-muted);
+}
+
+.badge.retention.active {
+  border-color: var(--cf-warning);
+  color: var(--cf-warning);
+}
+
+.retention-select {
+  padding: 0.15rem 0.35rem;
+  font-size: 0.78em;
+  line-height: 1.2;
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  background: var(--cf-bg-base);
+  color: var(--cf-text-primary);
+}
+
+.retention-select:focus-visible {
+  outline: 2px solid var(--cf-accent);
+  outline-offset: 1px;
+}
+
+.rekey-btn {
+  font-size: 0.82em;
+  white-space: nowrap;
+}
+
+

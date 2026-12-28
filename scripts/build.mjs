@@ -28,6 +28,7 @@ const SRC_ASSETS = [
   "pq_wasm_loader.js",
   "pq_worker.js",
   "e2ee_protocol.js",
+  "ratchet.js",
   "cache.js",
   "sanitize.js",
   "virtual_list.js",

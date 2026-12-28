@@ -83,6 +83,11 @@ import {
   WebRtcP2pSession,
 } from "./p2p_file_transfer.js";
 import { createWorkerPqProvider } from "./pq_wasm_loader.js";
+import {
+  DISAPPEARING_TTL_OPTIONS,
+  formatDisappearingTtlLabel,
+  normalizeDisappearingTtl,
+} from "./ratchet.js";
 import { clearMarkdownCache, renderMarkdownToFragment, sanitizeUrl } from "./sanitize.js";
 import {
   applyThemeToDocument,
@@ -1801,6 +1806,7 @@ export class CampfireApp {
       partiesByChannel: Object.create(null),
       partyWhisperStatusByChannel: Object.create(null),
       visitKeysByChannel: Object.create(null),
+      retentionTtlByChannel: Object.create(null),
       inboundReachability: "friends_only",
       contactCards: [],
       contactCardDraftLabel: "",
@@ -3662,6 +3668,65 @@ export class CampfireApp {
         };
         this.state.visitKeysByChannel = nextVisit;
         this.render(RENDER_REGIONS.HEADER);
+      }
+    } else if (frame.type === "retention_updated") {
+      const rawChId = String(payload.channel_id ?? "").trim();
+      const normChId = rawChId.toLowerCase();
+      if (normChId) {
+        let ttl = null;
+        try {
+          ttl = normalizeDisappearingTtl(payload.disappearing_ttl_seconds);
+        } catch {
+          return;
+        }
+        const nextRetention = toNullProtoMap(this.state.retentionTtlByChannel);
+        nextRetention[normChId] = ttl;
+        this.state.retentionTtlByChannel = nextRetention;
+        this.state.channels = this.state.channels.map((c) =>
+          String(c.id ?? "").toLowerCase() === normChId
+            ? { ...c, disappearing_ttl_seconds: ttl }
+            : c,
+        );
+        this.state.dms = this.state.dms.map((d) =>
+          String(d.channelId ?? d.id ?? "").toLowerCase() === normChId
+            ? { ...d, disappearing_ttl_seconds: ttl }
+            : d,
+        );
+        this.render(RENDER_REGIONS.HEADER);
+      }
+    } else if (frame.type === "messages_expired") {
+      const rawChId = String(payload.channel_id ?? "").trim();
+      const normChId = rawChId.toLowerCase();
+      const rawIds = Array.isArray(payload.message_ids) ? payload.message_ids : [];
+      if (normChId && rawIds.length > 0) {
+        const expiredIds = rawIds
+          .map((id) => String(id ?? "").trim())
+          .filter(Boolean);
+        if (expiredIds.length > 0) {
+          const expiredSet = new Set(expiredIds.map((id) => id.toLowerCase()));
+          const nextByChannel = { ...this.state.messagesByChannel };
+          let mutated = false;
+          for (const key of Object.keys(nextByChannel)) {
+            if (!Object.hasOwn(nextByChannel, key)) continue;
+            if (key.toLowerCase() !== normChId) continue;
+            const list = Array.isArray(nextByChannel[key]) ? nextByChannel[key] : [];
+            const filtered = list.filter(
+              (m) => !(m && expiredSet.has(String(m.id ?? "").trim().toLowerCase())),
+            );
+            if (filtered.length !== list.length) {
+              nextByChannel[key] = filtered;
+              mutated = true;
+            }
+          }
+          if (mutated) {
+            this.state.messagesByChannel = nextByChannel;
+          }
+          clearMarkdownCache();
+          void this.purgeExpiredMessagesFromCache(rawChId, expiredIds);
+          if (String(this.state.activeChannelId ?? "").trim().toLowerCase() === normChId) {
+            this.render(RENDER_REGIONS.MESSAGES);
+          }
+        }
       }
     } else if (frame.type === "error") {
       const pending = this._pendingWsPosture;
@@ -7652,6 +7717,7 @@ export class CampfireApp {
         partiesByChannel: this.state.partiesByChannel,
         partyWhisperStatusByChannel: this.state.partyWhisperStatusByChannel,
         visitKeysByChannel: this.state.visitKeysByChannel,
+        retentionTtlByChannel: this.state.retentionTtlByChannel,
         aiAgentsEnabled: this.state.aiAgentsEnabled,
         federationEnabled: this.state.federationEnabled,
         dmFederationPolicy: this.state.dmFederationPolicy,
@@ -7728,6 +7794,7 @@ export class CampfireApp {
       this.state.partiesByChannel = Object.create(null);
       this.state.partyWhisperStatusByChannel = Object.create(null);
       this.state.visitKeysByChannel = Object.create(null);
+      this.state.retentionTtlByChannel = Object.create(null);
       this._resetTabletopRuntime();
       this._pendingWsPosture = null;
       this.state.modal = null;
@@ -7820,6 +7887,7 @@ export class CampfireApp {
       this.state.partiesByChannel = toNullProtoMap(saved.partiesByChannel);
       this.state.partyWhisperStatusByChannel = toNullProtoMap(saved.partyWhisperStatusByChannel);
       this.state.visitKeysByChannel = toNullProtoMap(saved.visitKeysByChannel);
+      this.state.retentionTtlByChannel = toNullProtoMap(saved.retentionTtlByChannel);
       this._resetTabletopRuntime();
       this.state.aiAgentsEnabled = saved.aiAgentsEnabled;
       this.state.federationEnabled = saved.federationEnabled;
@@ -8263,8 +8331,20 @@ export class CampfireApp {
               is_archived: c.is_archived === true,
               unread: Number(c.unread_count || 0),
               epoch: Number(c.current_key_epoch || 1),
+              disappearing_ttl_seconds: c.disappearing_ttl_seconds ?? null,
             };
           });
+          const nextRetention = toNullProtoMap(this.state.retentionTtlByChannel);
+          for (const ch of this.state.channels) {
+            const normId = String(ch.id ?? "").trim().toLowerCase();
+            if (!normId) continue;
+            try {
+              nextRetention[normId] = normalizeDisappearingTtl(ch.disappearing_ttl_seconds);
+            } catch {
+              nextRetention[normId] = null;
+            }
+          }
+          this.state.retentionTtlByChannel = nextRetention;
           this.state.activeChannelId = this.state.channels[0].id;
         }
       } catch {
@@ -8325,6 +8405,20 @@ export class CampfireApp {
           this.state.dms = dms
             .map((d) => normalizeDmThread(d, user?.id))
             .filter(Boolean);
+          const nextRetention = toNullProtoMap(this.state.retentionTtlByChannel);
+          for (let i = 0; i < dms.length; i += 1) {
+            const raw = dms[i];
+            const normId = String(raw?.channel_id ?? raw?.id ?? "").trim().toLowerCase();
+            if (!normId) continue;
+            if (Object.hasOwn(raw, "disappearing_ttl_seconds")) {
+              try {
+                nextRetention[normId] = normalizeDisappearingTtl(raw.disappearing_ttl_seconds);
+              } catch {
+                nextRetention[normId] = null;
+              }
+            }
+          }
+          this.state.retentionTtlByChannel = nextRetention;
         }
       } catch {
         // Non-fatal if DMs list is unavailable.
@@ -8479,6 +8573,7 @@ export class CampfireApp {
     this.state.partiesByChannel = Object.create(null);
     this.state.partyWhisperStatusByChannel = Object.create(null);
     this.state.visitKeysByChannel = Object.create(null);
+    this.state.retentionTtlByChannel = Object.create(null);
     this.state.inboundReachability = "friends_only";
     this.state.contactCards = [];
     this.state.contactCardDraftLabel = "";
@@ -11303,6 +11398,266 @@ export class CampfireApp {
     );
   }
 
+  getChannelRetentionTtl(channelId) {
+    const normChId = String(channelId ?? "").trim().toLowerCase();
+    if (!normChId) return null;
+    const map = this.state.retentionTtlByChannel;
+    if (map && Object.hasOwn(map, normChId)) {
+      const val = map[normChId];
+      return typeof val === "number" && Number.isInteger(val) ? val : null;
+    }
+    return null;
+  }
+
+  async setRetentionTtl(channelId, rawTtlValue, { isDm = false } = {}) {
+    const chId = String(channelId ?? "").trim();
+    const normChId = chId.toLowerCase();
+    if (!normChId || this.state.guestMode) return null;
+    let ttl = null;
+    try {
+      ttl = normalizeDisappearingTtl(rawTtlValue);
+    } catch (err) {
+      this.setNotice("warning", err?.message || "Invalid disappearing message TTL.");
+      return null;
+    }
+    if (this.state.demoMode) {
+      const nextRetention = toNullProtoMap(this.state.retentionTtlByChannel);
+      nextRetention[normChId] = ttl;
+      this.state.retentionTtlByChannel = nextRetention;
+      this.setNotice(
+        "success",
+        ttl === null
+          ? "Disappearing mode turned off (demo mode)."
+          : `Disappearing mode set to ${formatDisappearingTtlLabel(ttl)} (demo mode).`,
+      );
+      this.render(RENDER_REGIONS.HEADER);
+      return { channel_id: chId, disappearing_ttl_seconds: ttl };
+    }
+    try {
+      const res = isDm
+        ? await this.api.setDmRetention(chId, ttl)
+        : await this.api.setChannelRetention(chId, ttl);
+      const resolvedTtl =
+        res && Object.hasOwn(res, "disappearing_ttl_seconds")
+          ? normalizeDisappearingTtl(res.disappearing_ttl_seconds)
+          : ttl;
+      const nextRetention = toNullProtoMap(this.state.retentionTtlByChannel);
+      nextRetention[normChId] = resolvedTtl;
+      this.state.retentionTtlByChannel = nextRetention;
+      this.setNotice(
+        "success",
+        resolvedTtl === null
+          ? "Disappearing mode turned off."
+          : `Disappearing mode set to ${formatDisappearingTtlLabel(resolvedTtl)}.`,
+      );
+      this.render(RENDER_REGIONS.HEADER);
+      return res ?? { channel_id: chId, disappearing_ttl_seconds: resolvedTtl };
+    } catch (err) {
+      this.setNotice("warning", err?.message || "Failed to update disappearing message retention.");
+      return null;
+    }
+  }
+
+  async purgeExpiredMessagesFromCache(channelId, messageIds = []) {
+    if (!this.cache) return { removedKeys: 0, updatedKeys: 0 };
+    const rawChId = String(channelId ?? "").trim();
+    const normChId = rawChId.toLowerCase();
+    const ids = (Array.isArray(messageIds) ? messageIds : [])
+      .map((id) => String(id ?? "").trim())
+      .filter(Boolean);
+    if (!normChId || ids.length === 0) return { removedKeys: 0, updatedKeys: 0 };
+    const expiredSet = new Set(ids.map((id) => id.toLowerCase()));
+    let removedKeys = 0;
+    let updatedKeys = 0;
+    const handledKeys = new Set();
+
+    const safeDelete = async (key) => {
+      if (handledKeys.has(key)) return;
+      handledKeys.add(key);
+      try {
+        await this.cache.delete(key);
+        removedKeys += 1;
+      } catch {
+        // Cache may already be wiped or entry absent.
+      }
+    };
+
+    const scrubEntry = async (key) => {
+      if (handledKeys.has(key)) return;
+      handledKeys.add(key);
+      try {
+        const value = await this.cache.getJson(key);
+        if (value === null || value === undefined) return;
+        if (Array.isArray(value)) {
+          const filtered = value.filter((item) => {
+            if (!item || typeof item !== "object") return true;
+            const itemId = String(item.id ?? item.message_id ?? "").trim().toLowerCase();
+            return !itemId || !expiredSet.has(itemId);
+          });
+          if (filtered.length === 0) {
+            await this.cache.delete(key);
+            removedKeys += 1;
+          } else if (filtered.length !== value.length) {
+            await this.cache.setJson(key, filtered);
+            updatedKeys += 1;
+          }
+          return;
+        }
+        if (typeof value === "object") {
+          const entryMsgId = String(value.id ?? value.message_id ?? "").trim().toLowerCase();
+          if (entryMsgId && expiredSet.has(entryMsgId)) {
+            await this.cache.delete(key);
+            removedKeys += 1;
+            return;
+          }
+          if (key.endsWith(":latest") && !entryMsgId) {
+            await this.cache.delete(key);
+            removedKeys += 1;
+            return;
+          }
+          if (Object.hasOwn(value, "entries") && Array.isArray(value.entries)) {
+            const filteredEntries = value.entries.filter((item) => {
+              if (!item || typeof item !== "object") return true;
+              const itemId = String(item.id ?? item.message_id ?? "").trim().toLowerCase();
+              return !itemId || !expiredSet.has(itemId);
+            });
+            if (filteredEntries.length !== value.entries.length) {
+              await this.cache.setJson(key, { ...value, entries: filteredEntries });
+              updatedKeys += 1;
+            }
+          }
+        }
+      } catch {
+        // Ignore individual unreadable/wiped cache entries during shredding.
+      }
+    };
+
+    const candidateChIds = rawChId === normChId ? [rawChId] : [rawChId, normChId];
+    for (const cId of candidateChIds) {
+      for (const mId of ids) {
+        await safeDelete(`msg:${cId}:${mId}`);
+        const normMId = mId.toLowerCase();
+        if (normMId !== mId) {
+          await safeDelete(`msg:${cId}:${normMId}`);
+        }
+      }
+      await scrubEntry(`msg:${cId}:latest`);
+      await scrubEntry(`messages:${cId}`);
+      await scrubEntry(`search:${cId}`);
+    }
+
+    if (typeof this.cache.listKeys === "function") {
+      try {
+        const allKeys = await this.cache.listKeys();
+        for (const key of allKeys) {
+          const keyLower = key.toLowerCase();
+          if (
+            keyLower.startsWith(`msg:${normChId}:`) ||
+            keyLower.startsWith(`messages:${normChId}`) ||
+            keyLower.startsWith(`search:${normChId}`)
+          ) {
+            const suffix = keyLower.startsWith(`msg:${normChId}:`)
+              ? keyLower.slice(`msg:${normChId}:`.length)
+              : "";
+            if (suffix && expiredSet.has(suffix)) {
+              await safeDelete(key);
+            } else {
+              await scrubEntry(key);
+            }
+          }
+        }
+      } catch {
+        // Cache may already be wiped.
+      }
+    }
+
+    return { removedKeys, updatedKeys };
+  }
+
+  async rekeyActiveSession(channelId) {
+    const chId = String(channelId ?? "").trim();
+    if (!chId || this.state.guestMode) return null;
+    if (this.state.demoMode) {
+      this.setNotice("success", "Session re-key requested (demo mode).");
+      return { ok: true, demo: true };
+    }
+    if (!this._e2ee?.deviceId || !this._e2ee?.ikSigPriv) {
+      this.setNotice("warning", "Cannot re-key session: active post-quantum device identity unavailable.");
+      return null;
+    }
+    const ch = this.state.channels.find((c) => c.id === chId) ?? null;
+    const dm = this.state.dms.find((d) => d.channelId === chId) ?? null;
+    const currentEpoch = Number(ch?.epoch ?? dm?.epoch ?? 1);
+    const nextEpoch = Number.isFinite(currentEpoch) && currentEpoch >= 1 ? currentEpoch + 1 : 2;
+    let cek = null;
+    try {
+      cek = await generateAesKeyBytes();
+      await this.api.createChannelEpoch(chId, {
+        epoch: nextEpoch,
+        sender_device_id: this._e2ee.deviceId,
+        pqc_suite_version: PQC_SUITE_VERSION,
+      });
+      await this._wrapAndUploadCekEnvelopes(chId, nextEpoch, cek);
+      this.state.channels = this.state.channels.map((c) =>
+        c.id === chId ? { ...c, epoch: nextEpoch } : c,
+      );
+      this.state.dms = this.state.dms.map((d) =>
+        d.channelId === chId ? { ...d, epoch: nextEpoch } : d,
+      );
+      this.setNotice("success", `Session re-keyed to epoch ${nextEpoch}.`);
+      this.render(RENDER_REGIONS.HEADER);
+      return { ok: true, epoch: nextEpoch };
+    } catch (err) {
+      if (err?.status === 403) {
+        this.setNotice("warning", "Only staff or DM participants can trigger a manual session re-key.");
+      } else if (err?.status === 409) {
+        this.setNotice("warning", "Session epoch already rotated — refresh to fetch the latest key.");
+      } else {
+        this.setNotice("danger", err?.message || "Failed to re-key session.");
+      }
+      return null;
+    } finally {
+      if (cek) zeroBytes(cek);
+    }
+  }
+
+  _buildRetentionControl(channelId, isDm) {
+    const currentTtl = this.getChannelRetentionTtl(channelId);
+    const selectValue = currentTtl === null ? "" : String(currentTtl);
+    const labelText = formatDisappearingTtlLabel(currentTtl);
+    return el("label", { className: "retention-control", title: `Disappearing messages: ${labelText}` }, [
+      el(
+        "span",
+        {
+          className: currentTtl !== null ? "badge retention active" : "badge retention",
+        },
+        [currentTtl !== null ? `TTL: ${labelText}` : "TTL: Off"],
+      ),
+      el(
+        "select",
+        {
+          className: "retention-select",
+          "aria-label": "Disappearing message TTL",
+          value: selectValue,
+          onChange: (e) => {
+            const raw = e?.target?.value ?? "";
+            void this.setRetentionTtl(channelId, raw === "" ? null : Number(raw), { isDm });
+          },
+        },
+        DISAPPEARING_TTL_OPTIONS.map((opt) =>
+          el(
+            "option",
+            {
+              value: opt.value === null ? "" : String(opt.value),
+              selected: opt.value === currentTtl,
+            },
+            [opt.label],
+          ),
+        ),
+      ),
+    ]);
+  }
+
   _buildPostureSelector(channelId) {
     const normChId = String(channelId ?? "").trim().toLowerCase();
     const myUid = String(this.state.user?.id ?? "").trim().toLowerCase();
@@ -12544,8 +12899,26 @@ export class CampfireApp {
         dm?.is_group
           ? el("span", { className: "badge" }, [`${dm.memberCount || dm.participants?.length || 0} members`])
           : null,
+        !this.state.guestMode && (ch || dm)
+          ? this._buildRetentionControl(ch ? ch.id : dm.channelId, Boolean(dm && !ch))
+          : null,
       ]),
       el("div", { className: "header-actions" }, [
+        !this.state.guestMode && (ch || dm)
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost rekey-btn",
+                "aria-label": "Re-Key Session",
+                title: "Rotate post-quantum session key epoch",
+                onClick: () => {
+                  void this.rekeyActiveSession(ch ? ch.id : dm.channelId);
+                },
+              },
+              ["Re-Key Session"],
+            )
+          : null,
         dm && !this.state.guestMode && !this.state.demoMode
           ? el(
               "button",

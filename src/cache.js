@@ -284,6 +284,13 @@ export class EncryptedCache {
     await this._adapter.delete(String(entryKey));
   }
 
+  async listKeys() {
+    this._assertActive();
+    if (typeof this._adapter.keys !== "function") return [];
+    const keys = await this._adapter.keys();
+    return Array.isArray(keys) ? keys.map((k) => String(k)) : [];
+  }
+
   async purgeUnreadable() {
     const key = await this._getCryptoKey();
     if (typeof this._adapter.keys !== "function") return 0;

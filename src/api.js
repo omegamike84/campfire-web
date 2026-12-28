@@ -1334,4 +1334,52 @@ export class CampfireApiClient {
       },
     );
   }
+
+  // --- Phase 14.5: PQC Ratchet Prekeys & Disappearing Message Retention ---
+  uploadPrekeys(payload = {}) {
+    return this.request("/api/v1/keys/prekeys", {
+      method: "POST",
+      body: payload ?? {},
+    });
+  }
+
+  getMyPrekeyCount() {
+    return this.request("/api/v1/keys/prekeys/me/count");
+  }
+
+  claimUserPrekeys(userId) {
+    return this.request(`/api/v1/keys/prekeys/${encodeURIComponent(userId)}`);
+  }
+
+  setChannelRetention(channelId, disappearingTtlSeconds) {
+    const ttl = disappearingTtlSeconds === null || disappearingTtlSeconds === undefined
+      ? null
+      : Number(disappearingTtlSeconds);
+    if (ttl !== null && (!Number.isInteger(ttl) || ttl < 300 || ttl > 2592000)) {
+      throw new ApiError(
+        "Disappearing TTL must be null or an integer between 300 and 2592000 seconds.",
+        { code: "invalid_retention_ttl" },
+      );
+    }
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/retention`, {
+      method: "PUT",
+      body: { disappearing_ttl_seconds: ttl },
+    });
+  }
+
+  setDmRetention(dmId, disappearingTtlSeconds) {
+    const ttl = disappearingTtlSeconds === null || disappearingTtlSeconds === undefined
+      ? null
+      : Number(disappearingTtlSeconds);
+    if (ttl !== null && (!Number.isInteger(ttl) || ttl < 300 || ttl > 2592000)) {
+      throw new ApiError(
+        "Disappearing TTL must be null or an integer between 300 and 2592000 seconds.",
+        { code: "invalid_retention_ttl" },
+      );
+    }
+    return this.request(`/api/v1/dms/${encodeURIComponent(dmId)}/retention`, {
+      method: "PUT",
+      body: { disappearing_ttl_seconds: ttl },
+    });
+  }
 }
