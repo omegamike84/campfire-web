@@ -1,24 +1,26 @@
 # Campfire Web/PWA Lite Client (`@campfire/web`)
 
-Zero-3D, zero-dependency, Apache-2.0 Web/PWA Lite Client (`@campfire/web@0.9.0`) for **Campfire**. It matches server protocol **v0.12** and the Godot desktop client `ThemeManager`.
+Zero-3D, zero-runtime-dependency, `Apache-2.0` Web/PWA Lite Client for **Campfire**. Matches `campfire-server/PROTOCOL.md` **v0.25** and shares semantic theme parity with `campfire-client`, `campfire-desktop`, and `campfire-pager`.
+
+- **Current Milestone:** Phase 20 Complete (PQXDH + SPQR, Tabletop OS WASM, Multi-Hub Constellation Admin Modal, and Relayed 1:1 Calls)
+- **Protocol:** `campfire-server/PROTOCOL.md` v0.25
+- **PQC Suite:** `mlkem768-mldsa65-aes256gcm-v1`
 
 ---
 
 ## Key Features
 
-- **Zero 3D and zero runtime dependencies:** Uses plain ES modules with no bundler or external npm runtime packages.
-- **Theme parity:** Includes all **13 semantic tokens** and **7 built-in presets** (`campfire_dark`, `light`, `terminal`, `darcula`, `hacker`, `tango_dark`, `tango_light`). Supports custom theme JSON validation, import, and export.
-- **Zero hardcoded colors:** `src/styles.css` and `src/app.js` use CSS custom properties from `src/themes.js` only.
-- **Self-hosted PQ WASM WebWorker:** Compiles MIT `liboqs 0.15.0` (`ML-KEM-768`, `ML-DSA-65`, `OQS_USE_OPENSSL=OFF`) and CC0/BSD-2-Clause `Monocypher 4.0.2` (`X25519`, `Ed25519`, `64 MiB` `Argon2id`) into `public/assets/campfire_pq.wasm`. Uses `emsdk 7.0.5` and verifies byte-for-byte parity with `pqc_v1_vectors.json` (see [`THIRD_PARTY_NOTICES.txt`](./THIRD_PARTY_NOTICES.txt)). Runs in a dedicated ES-module WebWorker with same-origin loading and `SHA-384` SRI checks at build time and runtime. Uses zero classical fallback (`PqProviderUnavailableError` when missing).
-- **Live E2EE auth, CEK wrapping, and messaging:** Supports challenge-login, `Argon2id`, MFA prompts, vault unwrap (`vaultKey` zeroed immediately), and `sender_device_id` to `author_id` checks. Validates `32 B` CEK envelopes, TOFU pins, and live send/edit/delete over WebSocket. Tampered edits keep the last verified text. Uses single-flight `401` refresh with monotonic epoch guards, Safety Fingerprints over `1984`-byte `ik_sig_pub`, and secret zeroing on `logout()` and `destroy()`.
-- **DM calling, federated attachments, and P2P file transfers (Phase 9.8):** Adds E2EE DM LiveKit calling, federated encrypted attachments, and `campfire-p2p-file-v1` WebRTC file transfers (`src/p2p_file_transfer.js`). Verifies Hybrid `Ed25519 + ML-DSA-65` signals before decryption, chunks files into `64 KiB` `CFP2` frames with `SHA-384` checks, and defaults `iceServers` to `[]` (no third-party STUN/TURN defaults).
-- **Virtualized message feed (`<= 40` rows):** Uses `RENDER_REGIONS` dirty bitmasks for small DOM updates. Keeps inputs persistent and wipes DM-ID and Markdown caches on `dm_removed`, leave, `logout()`, `visitPortal()`, `returnHome()`, and `destroy()`.
-- **Federation Portals and The Campsite (`src/campsite.js`):** Shows 1–2 hop peer gossip and Nexus directories on a `0%` 3D GPU 2D map with Guest Passport travel. Verifies cards with WASM `pqSigVerify`. Rejects unverified third-party Nexus cards by default and marks unverified gossip cards with **`Unverified gossip`**.
-- **Zero-plaintext local cache (`src/cache.js`):** Stores only `AES-256-GCM` `{ iv, ciphertext }` blobs in IndexedDB. `purgeUnreadable()` removes stale rows on open. Logout wipes the store.
-- **XSS and CSP defense (`src/sanitize.js`, `public/index.html`):** Allows `http` and `https` URLs only. Escapes HTML and renders Markdown with a bounded LRU cache. Sets strict CSP (`script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https: wss:; form-action 'none';`). `campfire-server/Caddyfile` adds `frame-ancestors 'none'`.
-- **Secure transport and hashed PWA cache (`src/api.js`, `src/ws.js`, `src/sw.js`):** Uses same-origin REST and WSS with first-frame auth only (no query tokens). Stamps `CACHE_NAME` with a `SHA-256` bundle hash (`campfire-shell-v<version>-<hash12>`). Bypasses `/api/*`, `/livekit/*`, and non-GET requests.
-- **Safe avatar cropping (`src/avatar_crop.js`):** Reads binary headers for PNG, JPEG, WebP, and GIF before creating `new Image()`. Enforces `<= 4096×4096` and `<= 16,777,216` pixels. Crops to `256×256` PNG/WebP and strips EXIF/GPS metadata.
-- **Optional LiveKit SFrame adapter (`src/livekit_adapter.js`):** Supports audio-only campfires and 2D video calls when `livekit-client` is loaded.
+- **Zero 3D and Zero Runtime Dependencies:** Uses plain modular ES modules (`src/app*.js`) with no bundler and no external npm runtime packages.
+- **Theme Parity (9 Presets + System Auto):** Includes all **13 semantic tokens** across **9 built-in presets** (`campfire_dark`, `light`, `terminal`, `darcula`, `hacker`, `tango_dark`, `tango_light`, `pager_dark`, `pager_light`) plus `system` auto-switching. Supports custom theme JSON validation, import, and export.
+- **Zero Hardcoded Colors:** `src/styles.css` and `src/app*.js` read CSS custom properties from `src/themes.js` only.
+- **Self-Hosted PQ WASM WebWorker:** Compiles MIT `liboqs 0.15.0` (`ML-KEM-768`, `ML-DSA-65`, `OQS_USE_OPENSSL=OFF`) and CC0/BSD-2-Clause `Monocypher 4.0.2` (`X25519`, `Ed25519`, `64 MiB` `Argon2id`) into `public/assets/campfire_pq.wasm`. Runs in an ES-module WebWorker with same-origin loading, `SHA-384` SRI verification, and zero classical fallback (`PqProviderUnavailableError` when missing).
+- **Live E2EE Auth, Ratchet, and Group Trees:** Supports challenge-login, `Argon2id`, TOTP MFA, vault unwrap (with immediate `vaultKey` zeroing), two-sided `PQXDH + SPQR` 1:1 DMs, Deniable DMs, Delete-on-Delivery, `PQ-TreeKEM v2`, and Hearth Keeper domain migration.
+- **Sparks, Traces, Booths, and Tabletop OS:** Supports Hearth Sparks, ephemeral Traces, Archived/Bridged channels, Booths, and a deterministic WebAssembly `.cfcart` tabletop cartridge runner.
+- **DM Calling, Relayed Calls, and P2P Files:** Supports E2EE 1:1, Group, and Federated DM calls (including zero-IP-disclosure relayed 1:1 calls with TURN-only `rtcConfig`), blind-proxied encrypted attachments, and `campfire-p2p-file-v1` `CFP2` transfers (`iceServers: []` by default).
+- **Federation, Portals, and Constellation Admin Modal:** Displays 1–2 hop peer gossip, Nexus directories, Portals, Parties, Reachability policies, and PQ Contact Cards on a `0%` 3D GPU 2D map. Includes an Owner/Admin Federation & Multi-Nexus Constellation Hubs modal (up to 5 hubs).
+- **Virtualized Feed and Zero-Plaintext Cache:** Renders `<= 40` rows with `RENDER_REGIONS` dirty bitmasks. Stores only `AES-256-GCM` `{ iv, ciphertext }` blobs in IndexedDB (`src/cache.js`) and wipes caches on logout.
+- **XSS, CSP, and Hashed PWA Service Worker:** Allows `http` and `https` URLs only, escapes HTML, and stamps `CACHE_NAME` with a `SHA-256` bundle hash (`campfire-shell-v<version>-<hash12>`). Bypasses `/api/*`, `/livekit/*`, and non-GET requests.
+- **Safe Avatar Cropping (`src/avatar_crop.js`):** Checks PNG, JPEG, WebP, and GIF headers before decode (`<= 4096×4096`), crops to `256×256`, and strips EXIF/GPS metadata.
 
 ---
 
@@ -29,9 +31,9 @@ Zero-3D, zero-dependency, Apache-2.0 Web/PWA Lite Client (`@campfire/web@0.9.0`)
 
 ---
 
-## Download the Code
+## Clone the Repository
 
-Clone the `main` branch next to `campfire-server/`:
+Clone `campfire-web` (`main` for releases, or `dev` for active development) next to `campfire-server/`:
 
 ```bash
 git clone --branch main https://github.com/omegamike84/campfire-web.git
@@ -42,11 +44,11 @@ To use a specific release tag instead of `main`, run `git checkout <release-tag>
 
 ---
 
-## Build and Install
+## Install and Compile
 
 ### Build the Static Bundle
 
-1. Optional: Rebuild `public/assets/campfire_pq.wasm` only if you changed C/WASM code:
+1. Optional: Rebuild `public/assets/campfire_pq.wasm` only if you changed C or WASM code:
 
 ```bash
 bash wasm/build_wasm.sh
@@ -71,11 +73,11 @@ You can also run `npm test`.
 ### Install and Serve
 
 - **With `campfire-server` Docker Compose:** Place `campfire-web/` next to `campfire-server/`. By default, `campfire-server/docker-compose.yml` mounts `../campfire-web/dist` read-only at `/srv/web`. Set `CAMPFIRE_WEB_DIR` in `campfire-server/.env` if you use a different path.
-- **With another static HTTPS server:** Copy the contents of `dist/` to your web root. Configure these HTTP response headers:
+- **With another static HTTPS server:** Copy the contents of `dist/` to your web root and set these HTTP response headers:
   - `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https: wss:; frame-ancestors 'none';`
   - Serve `.wasm` files with `Content-Type: application/wasm`.
 
-**Note:** When testing against `campfire-server`'s `docker-compose.dev.yml` (`https://localhost`), trust `/tmp/campfire-caddy-root.crt` in your browser or OS. That lets `wss://` sockets and the Service Worker register.
+**Note:** When testing against `campfire-server`'s `docker-compose.dev.yml` (`https://localhost`), trust `/tmp/campfire-caddy-root.crt` in your browser or OS so `wss://` sockets and the Service Worker register.
 
 ---
 
