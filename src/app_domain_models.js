@@ -1228,6 +1228,8 @@ export function normalizeDmThread(raw, selfUserId = null) {
     presence: peerObj?.presence || raw.presence || "offline",
     unread: Number(raw.unread_count ?? raw.unread ?? 0),
     epoch: Number(raw.current_key_epoch ?? raw.epoch ?? 1),
+    peer_trust_tier: typeof raw.peer_trust_tier === "string" ? raw.peer_trust_tier : undefined,
+    is_peered_domain: typeof raw.is_peered_domain === "boolean" ? raw.is_peered_domain : undefined,
     disappearing_ttl_seconds: raw.disappearing_ttl_seconds ?? null,
     retention_mode:
       typeof raw.retention_mode === "string" && raw.retention_mode

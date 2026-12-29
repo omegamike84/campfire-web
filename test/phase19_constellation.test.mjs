@@ -6,7 +6,8 @@ import {
   isNonPeeredFederatedDm,
   selectSafeIceConfig,
 } from "../src/p2p_file_transfer.js";
-import { VALID_REACHABILITY_MODES } from "../src/app_domain_models.js";
+import { VALID_REACHABILITY_MODES, normalizeDmThread } from "../src/app_domain_models.js";
+import { CampfireApp } from "../src/app.js";
 
 test("Web Phase 19 reachability modes include constellation_servers", () => {
   assert.ok(VALID_REACHABILITY_MODES.includes("constellation_servers"));
@@ -104,4 +105,48 @@ test("Web Phase 19 WebRtcP2pSession filters non-relay ICE candidates in relay mo
   } finally {
     globalThis.RTCPeerConnection = origRtc;
   }
+});
+
+test("Web H3 normalizeDmThread preserves peer_trust_tier and is_peered_domain", () => {
+  const nonPeered = normalizeDmThread({
+    dm_id: "dm-1",
+    channel_id: "ch-1",
+    peer_trust_tier: "constellation",
+    is_peered_domain: false,
+  });
+  assert.equal(nonPeered.peer_trust_tier, "constellation");
+  assert.equal(nonPeered.is_peered_domain, false);
+
+  const peered = normalizeDmThread({
+    dm_id: "dm-2",
+    channel_id: "ch-2",
+    peer_trust_tier: "peered",
+    is_peered_domain: true,
+  });
+  assert.equal(peered.peer_trust_tier, "peered");
+  assert.equal(peered.is_peered_domain, true);
+
+  const missing = normalizeDmThread({
+    dm_id: "dm-3",
+    channel_id: "ch-3",
+  });
+  assert.equal(missing.peer_trust_tier, undefined);
+  assert.equal(missing.is_peered_domain, undefined);
+  assert.equal(isNonPeeredFederatedDm(missing), true);
+});
+
+test("Web H3 sendFriendRequest preserves intro_token case on campfire://contact URIs", async () => {
+  const captured = [];
+  const fakeApp = Object.create(CampfireApp.prototype);
+  fakeApp.state = { guestMode: false, demoMode: false, homeDomain: "a.example", friends: [] };
+  fakeApp.setNotice = () => {};
+  fakeApp.refreshFriendsAndDms = async () => {};
+  fakeApp.api = {
+    sendFriendRequest: async (handle, introToken) => {
+      captured.push({ handle, introToken });
+      return { status: "pending_out" };
+    },
+  };
+  await fakeApp.sendFriendRequest("campfire://contact/Alice@B.Example?fp=aa&intro=AbCdEf123_-XyZ");
+  assert.deepEqual(captured, [{ handle: "alice@b.example", introToken: "AbCdEf123_-XyZ" }]);
 });

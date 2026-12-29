@@ -1766,8 +1766,28 @@ export const messagingMethods = {
       this.setNotice("warning", "Friends are disabled while visiting a federated server.");
       return null;
     }
-    const handle = String(rawHandle ?? "").replace(CONTROL_CHARS_RE, "").trim().toLowerCase();
-    if (!handle) return null;
+    const cleanedRaw = String(rawHandle ?? "").replace(CONTROL_CHARS_RE, "").trim();
+    if (!cleanedRaw) return null;
+    let handle = cleanedRaw.toLowerCase();
+    let introToken = null;
+    if (/^campfire:\/\/contact\//i.test(cleanedRaw)) {
+      const rest = cleanedRaw.slice("campfire://contact/".length);
+      const qIdx = rest.indexOf("?");
+      const rawCardHandle = (qIdx >= 0 ? rest.slice(0, qIdx) : rest).trim();
+      try {
+        handle = decodeURIComponent(rawCardHandle).trim().toLowerCase();
+      } catch {
+        this.setNotice("danger", "Invalid percent-encoding in PQ Contact Card URI.");
+        return null;
+      }
+      if (!handle || !handle.includes("@")) {
+        this.setNotice("danger", "PQ Contact Card URI must include a user@server handle.");
+        return null;
+      }
+      const params = new URLSearchParams(qIdx >= 0 ? rest.slice(qIdx + 1) : "");
+      const introParam = (params.get("intro") || "").trim();
+      if (introParam) introToken = introParam;
+    }
     if (this.state.demoMode) {
       const canonical = formatCanonicalHandle(handle, this.state.homeDomain || "campfire.local");
       const domain = extractHandleDomain(canonical);
@@ -1791,7 +1811,7 @@ export const messagingMethods = {
       return friend;
     }
     try {
-      const res = await this.api.sendFriendRequest(handle);
+      const res = await this.api.sendFriendRequest(handle, introToken);
       const canonical = formatCanonicalHandle(
         res?.peer_handle || handle,
         res?.peer_domain || this.state.homeDomain,

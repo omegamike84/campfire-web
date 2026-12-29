@@ -839,10 +839,14 @@ export class CampfireApiClient {
     return this.request("/api/v1/friends");
   }
 
-  sendFriendRequest(handle) {
+  sendFriendRequest(handle, introToken = null) {
+    const body = { handle };
+    if (typeof introToken === "string" && introToken.trim()) {
+      body.intro_token = introToken.trim();
+    }
     return this.request("/api/v1/friends/request", {
       method: "POST",
-      body: { handle },
+      body,
     });
   }
 
