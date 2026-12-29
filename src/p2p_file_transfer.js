@@ -59,11 +59,17 @@ export const P2P_VALID_SIGNAL_TYPES = Object.freeze(
   ]),
 );
 
+/**
+ * Fail-closed check: returns `true` when DM metadata is missing, empty, or non-peered.
+ */
 export function isNonPeeredFederatedDm(dm) {
-  if (!dm || typeof dm !== "object") return false;
+  if (!dm || typeof dm !== "object") return true;
   if (dm.is_peered_domain === false) return true;
   const tier = typeof dm.peer_trust_tier === "string" ? dm.peer_trust_tier.trim().toLowerCase() : "";
-  return tier === "constellation" || tier === "lease" || tier === "open";
+  if (tier === "constellation" || tier === "lease" || tier === "open") return true;
+  if ((tier === "local" || tier === "peered") && dm.is_peered_domain !== false) return false;
+  if (dm.is_peered_domain === true) return false;
+  return true;
 }
 
 export function selectSafeIceConfig(iceServers, dm) {
@@ -704,6 +710,10 @@ export class WebRtcP2pSession {
 
     const handleIce = (event) => {
       if (this._closed || !event?.candidate) return;
+      if (this.iceTransportPolicy === "relay") {
+        const candStr = String(event.candidate.candidate || "").toLowerCase();
+        if (!candStr.includes(" typ relay")) return;
+      }
       this._onIceCandidate(event.candidate);
     };
     const handleState = () => {

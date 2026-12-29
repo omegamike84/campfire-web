@@ -1232,6 +1232,10 @@ export const callsMediaMethods = {
       const iceSel = selectSafeIceConfig(iceServers, dmMeta);
       if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
         zeroBytes(fileKey);
+        this.setNotice?.(
+          "warning",
+          "Blocked incoming direct P2P file on a non-peered DM (no TURN relay configured to protect your IP). Ask the sender for an encrypted attachment or link.",
+        );
         return;
       }
       if (this._p2pSessions.has(transferId)) {

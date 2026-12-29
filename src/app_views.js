@@ -2238,7 +2238,7 @@ export const viewMethods = {
               ],
             ),
             el("div", { className: "muted reachability-help" }, [
-              "Friends only: accepted friends can DM you. Peered servers: members of peered communities can reach you. Message requests: others wait in your request inbox. PQ Contact Card only: requires a valid campfire://contact URI.",
+              "Friends only: accepted friends can DM you. Peered servers: members of peered communities can reach you. Constellation & peered servers: members of peered servers and shared Constellation mesh communities can reach you. Message requests: others wait in your request inbox. PQ Contact Card only: requires a valid campfire://contact URI.",
             ]),
           ]),
           el("div", { className: "field" }, [
