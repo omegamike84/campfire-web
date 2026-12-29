@@ -727,6 +727,8 @@ test("CampfireApp DM calling (local + federated + muted), P2P UI/wipe, and feder
         handle: "bob@peer.example",
         muted: false,
         participants: [{ id: bobId, username: "bob", handle: "bob@peer.example" }],
+        peer_trust_tier: "peered",
+        is_peered_domain: true,
         epoch: 1,
       },
     ];
@@ -1232,7 +1234,7 @@ test("Wave 4: sanitizeFilename, P2P offer hardening, octet-stream Blob, device p
     app.state.view = "workspace";
     app.state.user = { id: "01950000-0000-7000-8000-00000000a088", username: "alice" };
     app.state.dms = [
-      { id: dmId, channelId: dmId, is_group: false, peer: "bob", participants: [{ id: bobId, username: "bob" }], epoch: 1 },
+      { id: dmId, channelId: dmId, is_group: false, peer: "bob", participants: [{ id: bobId, username: "bob" }], peer_trust_tier: "local", is_peered_domain: true, epoch: 1 },
     ];
     app.state.activeChannelId = dmId;
     app._e2ee.deviceId = "01950000-0000-7000-8000-00000000ad88";

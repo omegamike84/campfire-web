@@ -539,6 +539,42 @@ export class CampfireApiClient {
     return this.request("/api/v1/auth/me");
   }
 
+  // --- TOTP MFA ---
+  getMfaStatus() {
+    return this.request("/api/v1/auth/mfa/status");
+  }
+
+  enrollMfa() {
+    return this.request("/api/v1/auth/mfa/enroll", { method: "POST" });
+  }
+
+  confirmMfa(pendingEnrollmentToken, totpCode) {
+    return this.request("/api/v1/auth/mfa/confirm", {
+      method: "POST",
+      body: {
+        pending_enrollment_token: String(pendingEnrollmentToken ?? ""),
+        totp_code: String(totpCode ?? "").trim(),
+      },
+    });
+  }
+
+  regenerateMfaBackupCodes(totpCode) {
+    return this.request("/api/v1/auth/mfa/backup-codes/regenerate", {
+      method: "POST",
+      body: { totp_code: String(totpCode ?? "").trim() },
+    });
+  }
+
+  disableMfa({ auth_secret_b64, totp_code = undefined, backup_code = undefined } = {}) {
+    const body = { auth_secret_b64 };
+    if (totp_code) body.totp_code = String(totp_code).trim();
+    if (backup_code) body.backup_code = String(backup_code).trim();
+    return this.request("/api/v1/auth/mfa/disable", {
+      method: "POST",
+      body,
+    });
+  }
+
   // --- Keys / Devices ---
   registerDevice(payload) {
     return this.request("/api/v1/keys/devices", { method: "POST", body: payload });
@@ -803,10 +839,14 @@ export class CampfireApiClient {
     return this.request("/api/v1/friends");
   }
 
-  sendFriendRequest(handle) {
+  sendFriendRequest(handle, introToken = null) {
+    const body = { handle };
+    if (typeof introToken === "string" && introToken.trim()) {
+      body.intro_token = introToken.trim();
+    }
     return this.request("/api/v1/friends/request", {
       method: "POST",
-      body: { handle },
+      body,
     });
   }
 
@@ -1061,6 +1101,24 @@ export class CampfireApiClient {
       method: "POST",
       rawBody: encryptedBytes,
       headers,
+    });
+  }
+
+  uploadAttachment(channelId, ciphertextBytes, attachmentId = null) {
+    const headers = { "Content-Type": "application/octet-stream" };
+    if (attachmentId) headers["x-attachment-id"] = String(attachmentId);
+    return this.request(`/api/v1/channels/${encodeURIComponent(channelId)}/attachments`, {
+      method: "POST",
+      rawBody: ciphertextBytes,
+      headers,
+    });
+  }
+
+  uploadAttachmentPreview(attachmentId, ciphertextBytes) {
+    return this.request(`/api/v1/attachments/${encodeURIComponent(attachmentId)}/preview`, {
+      method: "POST",
+      rawBody: ciphertextBytes,
+      headers: { "Content-Type": "application/octet-stream" },
     });
   }
 
@@ -1385,12 +1443,13 @@ export class CampfireApiClient {
     const allowed = new Set([
       "friends_only",
       "peered_servers",
+      "constellation_servers",
       "message_requests",
       "contact_card_only",
     ]);
     if (!allowed.has(mode)) {
       throw new ApiError(
-        "Invalid reachability mode (must be friends_only, peered_servers, message_requests, or contact_card_only).",
+        "Invalid reachability mode (must be friends_only, peered_servers, constellation_servers, message_requests, or contact_card_only).",
         { code: "invalid_reachability" },
       );
     }
@@ -1719,5 +1778,51 @@ export class CampfireApiClient {
       method: "POST",
       body: payload ?? {},
     });
+  }
+
+  // --- Phase 19/20: Multi-Nexus Constellation Hubs & Federation Settings ---
+  getAdminFederationSettings() {
+    return this.request("/api/v1/admin/federation/settings");
+  }
+
+  updateAdminFederationSettings(payload = {}) {
+    return this.request("/api/v1/admin/federation/settings", {
+      method: "PATCH",
+      body: payload ?? {},
+    });
+  }
+
+  listConstellationHubs() {
+    return this.request("/api/v1/admin/constellations");
+  }
+
+  addConstellationHub(payload = {}) {
+    return this.request("/api/v1/admin/constellations", {
+      method: "POST",
+      body: {
+        nexus_url: String(payload?.nexus_url ?? "").trim(),
+        send_telemetry: Boolean(payload?.send_telemetry),
+        list_publicly: Boolean(payload?.list_publicly),
+        enable_constellation_dms: Boolean(payload?.enable_constellation_dms),
+        bootstrap: payload?.bootstrap !== false,
+      },
+    });
+  }
+
+  updateConstellationHub(hubId, payload = {}) {
+    return this.request(`/api/v1/admin/constellations/${encodeURIComponent(String(hubId))}`, {
+      method: "PATCH",
+      body: payload ?? {},
+    });
+  }
+
+  deleteConstellationHub(hubId) {
+    return this.request(`/api/v1/admin/constellations/${encodeURIComponent(String(hubId))}`, {
+      method: "DELETE",
+    });
+  }
+
+  syncConstellationHubs() {
+    return this.request("/api/v1/admin/constellations/sync", { method: "POST" });
   }
 }

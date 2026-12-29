@@ -3,6 +3,24 @@
  * Falls back gracefully when the optional `livekit-client` bundle is not loaded.
  */
 
+export function filterTurnOnlyIceServers(servers) {
+  if (!Array.isArray(servers)) return [];
+  const out = [];
+  for (const entry of servers) {
+    if (!entry || !entry.urls) continue;
+    const rawUrls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+    const turnUrls = rawUrls
+      .map((u) => String(u ?? "").trim())
+      .filter((u) => /^turns?:/i.test(u));
+    if (turnUrls.length === 0) continue;
+    const item = { urls: turnUrls };
+    if (entry.username) item.username = String(entry.username);
+    if (entry.credential) item.credential = String(entry.credential);
+    out.push(item);
+  }
+  return out;
+}
+
 export class LiveKitAdapter {
   constructor({ onState = () => {}, livekitGlobal = null } = {}) {
     this._onState = onState;
@@ -65,8 +83,23 @@ export class LiveKitAdapter {
     }
   }
 
-  async join({ channelId, livekitUrl, token, roomName, mode = "audio", sframeKeyBytes = null, worker = null } = {}) {
+  async join({ channelId, livekitUrl, token, roomName, mode = "audio", sframeKeyBytes = null, worker = null, relayOnly = false, relayIceServers = [] } = {}) {
     await this.leave();
+    let relayRtcConfig = null;
+    if (relayOnly) {
+      const turnOnly = filterTurnOnlyIceServers(relayIceServers);
+      if (turnOnly.length === 0) {
+        return {
+          ok: false,
+          reason: "relay_turn_required",
+          message: "Relayed federated calls require a TURN/TURNS relay server to protect your IP (fail-closed).",
+        };
+      }
+      relayRtcConfig = {
+        iceTransportPolicy: "relay",
+        iceServers: turnOnly,
+      };
+    }
     const sdk = this._resolveSdk();
     if (!sdk || typeof sdk.Room !== "function") {
       return {
@@ -105,11 +138,15 @@ export class LiveKitAdapter {
       ownsWorker = true;
       e2eeOptions.worker = e2eeWorker;
     }
-    const room = new sdk.Room({
+    const roomOpts = {
       e2ee: e2eeOptions,
       adaptiveStream: mode === "video",
       dynacast: mode === "video",
-    });
+    };
+    if (relayRtcConfig) {
+      roomOpts.rtcConfig = relayRtcConfig;
+    }
+    const room = new sdk.Room(roomOpts);
 
     if (typeof room.setE2EEEnabled !== "function") {
       this._terminateWorker(e2eeWorker, ownsWorker);
@@ -160,7 +197,11 @@ export class LiveKitAdapter {
     }
 
     try {
-      await room.connect(livekitUrl, token);
+      if (relayRtcConfig) {
+        await room.connect(livekitUrl, token, { rtcConfig: relayRtcConfig });
+      } else {
+        await room.connect(livekitUrl, token);
+      }
       if (room.isE2EEEnabled !== true) {
         this._detachRoomListeners(room, syncParticipants);
         try {

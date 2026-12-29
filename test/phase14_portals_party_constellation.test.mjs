@@ -606,6 +606,7 @@ test("Portal warmth, Party Travel state, WS events, room_snapshot hydration, and
     assert.deepEqual(VALID_REACHABILITY_MODES, [
       "friends_only",
       "peered_servers",
+      "constellation_servers",
       "message_requests",
       "contact_card_only",
     ]);

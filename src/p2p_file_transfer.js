@@ -59,6 +59,59 @@ export const P2P_VALID_SIGNAL_TYPES = Object.freeze(
   ]),
 );
 
+/**
+ * Fail-closed check: returns `true` when DM metadata is missing, empty, or non-peered.
+ */
+export function isNonPeeredFederatedDm(dm) {
+  if (!dm || typeof dm !== "object") return true;
+  if (dm.is_peered_domain === false) return true;
+  const tier = typeof dm.peer_trust_tier === "string" ? dm.peer_trust_tier.trim().toLowerCase() : "";
+  if (tier === "constellation" || tier === "lease" || tier === "open") return true;
+  if ((tier === "local" || tier === "peered") && dm.is_peered_domain !== false) return false;
+  if (dm.is_peered_domain === true) return false;
+  return true;
+}
+
+export function selectSafeIceConfig(iceServers, dm) {
+  const clean = sanitizeIceServers(iceServers);
+  if (!isNonPeeredFederatedDm(dm)) {
+    return {
+      mode: "direct",
+      rtcConfig: { iceServers: clean, iceTransportPolicy: "all" },
+      fallbackReason: null,
+    };
+  }
+  const turnOnly = [];
+  for (const entry of clean) {
+    const raw = entry?.urls;
+    const list =
+      typeof raw === "string"
+        ? [raw]
+        : Array.isArray(raw)
+          ? raw.filter((u) => typeof u === "string")
+          : [];
+    const filtered = list.filter((u) => /^turns?:/i.test(u.trim()));
+    if (filtered.length > 0) {
+      turnOnly.push({
+        ...entry,
+        urls: typeof raw === "string" ? filtered[0] : filtered,
+      });
+    }
+  }
+  if (turnOnly.length > 0) {
+    return {
+      mode: "relay_only",
+      rtcConfig: { iceServers: turnOnly, iceTransportPolicy: "relay" },
+      fallbackReason: null,
+    };
+  }
+  return {
+    mode: "blocked_no_turn",
+    rtcConfig: null,
+    fallbackReason: "non_peered_dm_requires_turn_relay",
+  };
+}
+
 const AES_TAG_BYTES = 16;
 const EMPTY_SALT = new Uint8Array(0);
 const PIPE_BYTE = utf8Encode("|");
@@ -591,6 +644,7 @@ export class WebRtcP2pSession {
     chunkSize = P2P_DEFAULT_CHUNK_SIZE,
     maxSizeBytes = P2P_MAX_INCOMING_SIZE_BYTES,
     iceServers = [],
+    iceTransportPolicy = null,
     maxBufferedAmount = P2P_MAX_BUFFERED_AMOUNT,
     RTCPeerConnectionImpl = null,
     onIceCandidate = () => {},
@@ -605,6 +659,7 @@ export class WebRtcP2pSession {
     this.maxBufferedAmount = Math.max(1024, Number(maxBufferedAmount) || P2P_MAX_BUFFERED_AMOUNT);
     // Strict zero-leak default: never inject third-party STUN servers.
     this.iceServers = sanitizeIceServers(iceServers);
+    this.iceTransportPolicy = iceTransportPolicy === "relay" ? "relay" : null;
     this._PC = RTCPeerConnectionImpl ?? globalThis.RTCPeerConnection ?? null;
     this._onIceCandidate = onIceCandidate;
     this._onProgress = onProgress;
@@ -646,11 +701,19 @@ export class WebRtcP2pSession {
     if (!this._PC) {
       throw new Error("WebRTC RTCPeerConnection is unavailable in this environment.");
     }
-    const pc = new this._PC({ iceServers: this.iceServers });
+    const rtcConfig = { iceServers: this.iceServers };
+    if (this.iceTransportPolicy === "relay") {
+      rtcConfig.iceTransportPolicy = "relay";
+    }
+    const pc = new this._PC(rtcConfig);
     this._pc = pc;
 
     const handleIce = (event) => {
       if (this._closed || !event?.candidate) return;
+      if (this.iceTransportPolicy === "relay") {
+        const candStr = String(event.candidate.candidate || "").toLowerCase();
+        if (!candStr.includes(" typ relay")) return;
+      }
       this._onIceCandidate(event.candidate);
     };
     const handleState = () => {

@@ -4,6 +4,7 @@
  */
 
 export const DEFAULT_PRESET = "campfire_dark";
+export const SYSTEM_PRESET = "system";
 export const CUSTOM_PREFIX = "custom:";
 export const MAX_THEME_FILE_BYTES = 16384;
 export const MAX_THEME_NAME_LEN = 48;
@@ -34,9 +35,12 @@ export const PRESET_ORDER = Object.freeze([
   "hacker",
   "tango_dark",
   "tango_light",
+  "pager_dark",
+  "pager_light",
 ]);
 
 export const PRESET_LABELS = Object.freeze({
+  system: "System (Auto)",
   campfire_dark: "Campfire Dark",
   light: "Light",
   terminal: "Terminal",
@@ -44,6 +48,8 @@ export const PRESET_LABELS = Object.freeze({
   hacker: "Hacker",
   tango_dark: "Tango Dark",
   tango_light: "Tango Light",
+  pager_dark: "Pager Dark",
+  pager_light: "Pager Light",
 });
 
 export const PRESETS = Object.freeze({
@@ -151,6 +157,36 @@ export const PRESETS = Object.freeze({
     danger: "#a40000",
     mention_bg: "#fce9c6",
     code_bg: "#dededa",
+  }),
+  pager_dark: Object.freeze({
+    bg_base: "#0f1015",
+    bg_surface: "#17181f",
+    bg_elevated: "#1e202a",
+    border: "#2b2e3a",
+    text_primary: "#eceef4",
+    text_muted: "#8b90a0",
+    accent: "#6c8cff",
+    accent_hover: "#829dff",
+    success: "#3dd68c",
+    warning: "#e5a93c",
+    danger: "#ef5d5d",
+    mention_bg: "#1e243a",
+    code_bg: "#14161c",
+  }),
+  pager_light: Object.freeze({
+    bg_base: "#fafbfc",
+    bg_surface: "#f1f2f6",
+    bg_elevated: "#ffffff",
+    border: "#d1d5dc",
+    text_primary: "#181b24",
+    text_muted: "#5c6374",
+    accent: "#3354c7",
+    accent_hover: "#2946ad",
+    success: "#167447",
+    warning: "#8a5900",
+    danger: "#b82b2b",
+    mention_bg: "#eef2fc",
+    code_bg: "#e4e7ee",
   }),
 });
 
@@ -262,12 +298,29 @@ export function tokenToCssVar(token) {
   return `--cf-${token.replaceAll("_", "-")}`;
 }
 
-export function getPalette(presetId, customThemes = {}) {
-  if (Object.hasOwn(PRESETS, presetId)) {
-    return { ...PRESETS[presetId] };
+export function resolveEffectivePreset(
+  presetId,
+  matchMediaFn = typeof globalThis.window?.matchMedia === "function"
+    ? (q) => globalThis.window.matchMedia(q)
+    : null,
+) {
+  if (presetId === SYSTEM_PRESET) {
+    try {
+      return matchMediaFn?.("(prefers-color-scheme: light)")?.matches ? "pager_light" : "pager_dark";
+    } catch {
+      return "pager_dark";
+    }
   }
-  if (Object.hasOwn(customThemes, presetId) && customThemes[presetId]?.tokens) {
-    return { ...customThemes[presetId].tokens };
+  return presetId;
+}
+
+export function getPalette(presetId, customThemes = {}, matchMediaFn = undefined) {
+  const effective = resolveEffectivePreset(presetId, matchMediaFn);
+  if (Object.hasOwn(PRESETS, effective)) {
+    return { ...PRESETS[effective] };
+  }
+  if (Object.hasOwn(customThemes, effective) && customThemes[effective]?.tokens) {
+    return { ...customThemes[effective].tokens };
   }
   return { ...PRESETS[DEFAULT_PRESET] };
 }
@@ -297,15 +350,20 @@ export function parseCustomThemeJson(rawJson) {
   return validateCustomTheme(parsed);
 }
 
-export function applyThemeToDocument(presetId, { customThemes = {}, uiScale = 1.0, root = globalThis.document?.documentElement } = {}) {
-  const palette = getPalette(presetId, customThemes);
+export function applyThemeToDocument(
+  presetId,
+  { customThemes = {}, uiScale = 1.0, root = globalThis.document?.documentElement, matchMedia = undefined } = {},
+) {
+  const effectivePreset = resolveEffectivePreset(presetId, matchMedia);
+  const palette = getPalette(effectivePreset, customThemes);
   if (!root || !root.style) return palette;
   for (const tok of REQUIRED_TOKENS) {
     root.style.setProperty(tokenToCssVar(tok), palette[tok]);
   }
   const clampedScale = Math.min(MAX_UI_SCALE, Math.max(MIN_UI_SCALE, Number(uiScale) || 1.0));
   root.style.setProperty("--cf-ui-scale", String(clampedScale));
-  root.setAttribute("data-theme", presetId);
+  root.setAttribute("data-theme", effectivePreset);
+  root.setAttribute("data-theme-mode", presetId);
   return palette;
 }
 
@@ -329,7 +387,12 @@ export function loadThemeState(storage = globalThis.localStorage) {
       }
     }
     const savedPreset = storage.getItem(STORAGE_KEY_PRESET);
-    if (savedPreset && (Object.hasOwn(PRESETS, savedPreset) || Object.hasOwn(customThemes, savedPreset))) {
+    if (
+      savedPreset &&
+      (savedPreset === SYSTEM_PRESET ||
+        Object.hasOwn(PRESETS, savedPreset) ||
+        Object.hasOwn(customThemes, savedPreset))
+    ) {
       preset = savedPreset;
     }
     const savedScale = Number(storage.getItem(STORAGE_KEY_SCALE));
