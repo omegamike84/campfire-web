@@ -2226,6 +2226,9 @@ export const viewMethods = {
                 el("option", { value: "peered_servers", selected: this.state.inboundReachability === "peered_servers" }, [
                   "Peered servers",
                 ]),
+                el("option", { value: "constellation_servers", selected: this.state.inboundReachability === "constellation_servers" }, [
+                  "Constellation & peered servers",
+                ]),
                 el("option", { value: "message_requests", selected: this.state.inboundReachability === "message_requests" }, [
                   "Message requests",
                 ]),

@@ -1050,6 +1050,7 @@ export const VALID_PORTAL_WARMTH = Object.freeze(["warm", "full", "offline"]);
 export const VALID_REACHABILITY_MODES = Object.freeze([
   "friends_only",
   "peered_servers",
+  "constellation_servers",
   "message_requests",
   "contact_card_only",
 ]);

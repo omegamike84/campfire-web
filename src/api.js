@@ -1439,12 +1439,13 @@ export class CampfireApiClient {
     const allowed = new Set([
       "friends_only",
       "peered_servers",
+      "constellation_servers",
       "message_requests",
       "contact_card_only",
     ]);
     if (!allowed.has(mode)) {
       throw new ApiError(
-        "Invalid reachability mode (must be friends_only, peered_servers, message_requests, or contact_card_only).",
+        "Invalid reachability mode (must be friends_only, peered_servers, constellation_servers, message_requests, or contact_card_only).",
         { code: "invalid_reachability" },
       );
     }
@@ -1773,5 +1774,40 @@ export class CampfireApiClient {
       method: "POST",
       body: payload ?? {},
     });
+  }
+
+  // --- Phase 19: Multi-Nexus Constellation Hubs ---
+  listConstellationHubs() {
+    return this.request("/api/v1/admin/constellations");
+  }
+
+  addConstellationHub(payload = {}) {
+    return this.request("/api/v1/admin/constellations", {
+      method: "POST",
+      body: {
+        nexus_url: String(payload?.nexus_url ?? "").trim(),
+        send_telemetry: Boolean(payload?.send_telemetry),
+        list_publicly: Boolean(payload?.list_publicly),
+        enable_constellation_dms: Boolean(payload?.enable_constellation_dms),
+        bootstrap: payload?.bootstrap !== false,
+      },
+    });
+  }
+
+  updateConstellationHub(hubId, payload = {}) {
+    return this.request(`/api/v1/admin/constellations/${encodeURIComponent(String(hubId))}`, {
+      method: "PATCH",
+      body: payload ?? {},
+    });
+  }
+
+  deleteConstellationHub(hubId) {
+    return this.request(`/api/v1/admin/constellations/${encodeURIComponent(String(hubId))}`, {
+      method: "DELETE",
+    });
+  }
+
+  syncConstellationHubs() {
+    return this.request("/api/v1/admin/constellations/sync", { method: "POST" });
   }
 }

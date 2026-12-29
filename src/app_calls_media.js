@@ -63,6 +63,7 @@ import {
   P2P_HEX_SHA384_RE,
   P2P_MAX_CHUNK_SIZE,
   P2P_MAX_INCOMING_SIZE_BYTES,
+  selectSafeIceConfig,
   sanitizeFilename,
   WebRtcP2pSession,
 } from "./p2p_file_transfer.js";
@@ -938,6 +939,13 @@ export const callsMediaMethods = {
     const fileKey = await generateAesKeyBytes();
     const expectedSha = await sha384Hex(bytes);
     const iceServers = await this._fetchIceServersSafe();
+    const iceSel = selectSafeIceConfig(iceServers, dm);
+    if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
+      zeroBytes(fileKey);
+      throw new Error(
+        "Direct P2P file transfer is disabled on non-peered DMs without a TURN relay to protect your IP. Send as an encrypted attachment instead.",
+      );
+    }
     const ctx = {
       transferId,
       dmId: String(dm.id),
@@ -952,7 +960,8 @@ export const callsMediaMethods = {
       mime,
       chunkSize: P2P_DEFAULT_CHUNK_SIZE,
       expectedSha384: expectedSha,
-      iceServers,
+      iceServers: iceSel.rtcConfig.iceServers,
+      iceTransportPolicy: iceSel.rtcConfig.iceTransportPolicy,
       session: null,
       objectUrl: null,
     };
@@ -962,7 +971,8 @@ export const callsMediaMethods = {
       fileKey,
       sizeBytes: bytes.byteLength,
       chunkSize: P2P_DEFAULT_CHUNK_SIZE,
-      iceServers,
+      iceServers: iceSel.rtcConfig.iceServers,
+      iceTransportPolicy: iceSel.rtcConfig.iceTransportPolicy,
       RTCPeerConnectionImpl: this._rtcPeerConnectionImpl,
       onIceCandidate: (candidate) => {
         void this._sendEncryptedP2pSignal({
@@ -1216,6 +1226,14 @@ export const callsMediaMethods = {
         return;
       }
       const iceServers = await this._fetchIceServersSafe();
+      const dmMeta = (this.state?.dms ?? []).find(
+        (d) => String(d?.id ?? d?.dm_id ?? "") === String(dmId),
+      );
+      const iceSel = selectSafeIceConfig(iceServers, dmMeta);
+      if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
+        zeroBytes(fileKey);
+        return;
+      }
       if (this._p2pSessions.has(transferId)) {
         zeroBytes(fileKey);
         return;
@@ -1234,7 +1252,8 @@ export const callsMediaMethods = {
         mime: String(decryptedObj.mime || "application/octet-stream"),
         chunkSize: rawChunkSize,
         expectedSha384: decryptedObj.sha384,
-        iceServers,
+        iceServers: iceSel.rtcConfig.iceServers,
+        iceTransportPolicy: iceSel.rtcConfig.iceTransportPolicy,
         session: null,
         objectUrl: null,
       };
@@ -1305,6 +1324,7 @@ export const callsMediaMethods = {
         expectedSha384: ctx.expectedSha384,
         chunkSize: ctx.chunkSize,
         iceServers: ctx.iceServers,
+        iceTransportPolicy: ctx.iceTransportPolicy ?? null,
         RTCPeerConnectionImpl: this._rtcPeerConnectionImpl,
         onIceCandidate: (candidate) => {
           void this._sendEncryptedP2pSignal({
