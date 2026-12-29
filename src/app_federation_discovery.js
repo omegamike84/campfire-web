@@ -1864,4 +1864,340 @@ export const federationDiscoveryMethods = {
     this.state.notice = noticeText ? { kind: noticeKind, text: noticeText } : null;
     this.render(RENDER_REGIONS.ALL);
   },
+
+  // --- Phase 20 R4: Owner/Admin Federation & Multi-Nexus Constellation Hubs Modal ---
+  isFederationAdmin() {
+    if (this.state.guestMode || this.state.demoMode) return false;
+    const role = String(this.state.user?.role ?? "").trim().toLowerCase();
+    return Boolean(this.state.user?.is_admin || role === "owner" || role === "admin");
+  },
+
+  async openFederationAdminModal() {
+    if (!this.isFederationAdmin()) {
+      this.setNotice("warning", "Owner or Admin privileges are required to manage Federation & Constellation hubs.");
+      return;
+    }
+    this.state.modal = "federation_admin";
+    this.state.fedAdminError = "";
+    this.render(RENDER_REGIONS.MODAL);
+    await this.refreshFederationAdminData();
+  },
+
+  async refreshFederationAdminData() {
+    if (!this.isFederationAdmin()) return;
+    this.state.fedAdminBusy = true;
+    this.state.fedAdminError = "";
+    this.render(RENDER_REGIONS.MODAL);
+    try {
+      const [settings, hubs] = await Promise.all([
+        this.api.getAdminFederationSettings(),
+        this.api.listConstellationHubs(),
+      ]);
+      this.state.fedAdminSettings = settings && typeof settings === "object" ? settings : null;
+      this.state.fedAdminHubs = Array.isArray(hubs) ? hubs : [];
+    } catch (err) {
+      this.state.fedAdminError = formatFederationError(err, "Failed loading Federation & Constellation settings.");
+    } finally {
+      this.state.fedAdminBusy = false;
+      this.render(RENDER_REGIONS.MODAL);
+    }
+  },
+
+  async saveFederationAdminSettings(patch) {
+    if (!this.isFederationAdmin()) return;
+    this.state.fedAdminBusy = true;
+    this.state.fedAdminError = "";
+    this.render(RENDER_REGIONS.MODAL);
+    try {
+      const updated = await this.api.updateAdminFederationSettings(patch);
+      this.state.fedAdminSettings = updated && typeof updated === "object" ? updated : this.state.fedAdminSettings;
+      if (updated && typeof updated === "object") {
+        this.state.federationEnabled = Boolean(updated.federation_enabled);
+        if (updated.dm_federation_policy) {
+          this.state.dmFederationPolicy = String(updated.dm_federation_policy);
+        }
+      }
+      this.setNotice("success", "Federation settings saved.");
+    } catch (err) {
+      this.state.fedAdminError = formatFederationError(err, "Failed saving Federation settings.");
+    } finally {
+      this.state.fedAdminBusy = false;
+      this.render(RENDER_REGIONS.MODAL);
+    }
+  },
+
+  async addFederationConstellationHub() {
+    if (!this.isFederationAdmin()) return;
+    const nexusUrl = String(this.state.fedAdminDraftUrl ?? "").trim();
+    if (!nexusUrl) {
+      this.state.fedAdminError = "Enter a valid Constellation Nexus URL.";
+      this.render(RENDER_REGIONS.MODAL);
+      return;
+    }
+    this.state.fedAdminBusy = true;
+    this.state.fedAdminError = "";
+    this.render(RENDER_REGIONS.MODAL);
+    try {
+      await this.api.addConstellationHub({
+        nexus_url: nexusUrl,
+        send_telemetry: Boolean(this.state.fedAdminDraftTelemetry),
+        list_publicly: Boolean(this.state.fedAdminDraftList),
+        enable_constellation_dms: Boolean(this.state.fedAdminDraftDms),
+        bootstrap: true,
+      });
+      this.state.fedAdminDraftUrl = "";
+      this.setNotice("success", "Constellation hub added.");
+      await this.refreshFederationAdminData();
+    } catch (err) {
+      this.state.fedAdminError = formatFederationError(err, "Failed adding Constellation hub.");
+      this.state.fedAdminBusy = false;
+      this.render(RENDER_REGIONS.MODAL);
+    }
+  },
+
+  async updateFederationConstellationHub(hubId, patch) {
+    if (!this.isFederationAdmin() || !hubId) return;
+    this.state.fedAdminBusy = true;
+    this.state.fedAdminError = "";
+    this.render(RENDER_REGIONS.MODAL);
+    try {
+      await this.api.updateConstellationHub(hubId, patch);
+      await this.refreshFederationAdminData();
+    } catch (err) {
+      this.state.fedAdminError = formatFederationError(err, "Failed updating Constellation hub.");
+      this.state.fedAdminBusy = false;
+      this.render(RENDER_REGIONS.MODAL);
+    }
+  },
+
+  async deleteFederationConstellationHub(hubId) {
+    if (!this.isFederationAdmin() || !hubId) return;
+    this.state.fedAdminBusy = true;
+    this.state.fedAdminError = "";
+    this.render(RENDER_REGIONS.MODAL);
+    try {
+      await this.api.deleteConstellationHub(hubId);
+      await this.refreshFederationAdminData();
+    } catch (err) {
+      this.state.fedAdminError = formatFederationError(err, "Failed removing Constellation hub.");
+      this.state.fedAdminBusy = false;
+      this.render(RENDER_REGIONS.MODAL);
+    }
+  },
+
+  async syncFederationConstellationHubs() {
+    if (!this.isFederationAdmin()) return;
+    this.state.fedAdminBusy = true;
+    this.state.fedAdminError = "";
+    this.render(RENDER_REGIONS.MODAL);
+    try {
+      const res = await this.api.syncConstellationHubs();
+      this.setNotice(
+        "success",
+        `Hub sync complete: synced=${Number(res?.synced ?? 0)}, failed_over=${Number(res?.failed_over ?? 0)}, failed_back=${Number(res?.failed_back ?? 0)}.`,
+      );
+      await this.refreshFederationAdminData();
+    } catch (err) {
+      this.state.fedAdminError = formatFederationError(err, "Failed syncing Constellation hubs.");
+      this.state.fedAdminBusy = false;
+      this.render(RENDER_REGIONS.MODAL);
+    }
+  },
+
+  renderFederationAdminModal(close) {
+    const s = this.state.fedAdminSettings ?? {};
+    const hubs = Array.isArray(this.state.fedAdminHubs) ? this.state.fedAdminHubs : [];
+    const busy = Boolean(this.state.fedAdminBusy);
+    const fedEnabledCheck = el("input", {
+      type: "checkbox",
+      checked: Boolean(s.federation_enabled ?? this.state.federationEnabled),
+      disabled: busy,
+    });
+    const policySelect = el(
+      "select",
+      { disabled: busy },
+      [
+        ["local_only", "Local Only"],
+        ["peered_only", "Peered Servers Only"],
+        ["constellation", "Constellation Mesh & Peered"],
+        ["open", "Open (Non-Blocked)"],
+      ].map(([val, label]) =>
+        el("option", { value: val, selected: String(s.dm_federation_policy ?? this.state.dmFederationPolicy) === val }, [label]),
+      ),
+    );
+    const contactCardCheck = el("input", {
+      type: "checkbox",
+      checked: Boolean(s.allow_contact_card_dms),
+      disabled: busy,
+    });
+    const urlInput = el("input", {
+      type: "url",
+      placeholder: "https://constellation.example",
+      value: String(this.state.fedAdminDraftUrl ?? ""),
+      disabled: busy,
+      onInput: (e) => {
+        this.state.fedAdminDraftUrl = e.target.value;
+      },
+    });
+    const telCheck = el("input", {
+      type: "checkbox",
+      checked: Boolean(this.state.fedAdminDraftTelemetry),
+      onChange: (e) => {
+        this.state.fedAdminDraftTelemetry = Boolean(e.target.checked);
+      },
+    });
+    const listCheck = el("input", {
+      type: "checkbox",
+      checked: Boolean(this.state.fedAdminDraftList),
+      onChange: (e) => {
+        this.state.fedAdminDraftList = Boolean(e.target.checked);
+      },
+    });
+    const dmsCheck = el("input", {
+      type: "checkbox",
+      checked: Boolean(this.state.fedAdminDraftDms),
+      onChange: (e) => {
+        this.state.fedAdminDraftDms = Boolean(e.target.checked);
+      },
+    });
+
+    return [
+      this.state.fedAdminError
+        ? el("div", { className: "notice danger", role: "alert" }, [this.state.fedAdminError])
+        : null,
+      el("div", { className: "stack" }, [
+        el("strong", {}, ["Federation Settings"]),
+        el("label", { className: "row-inline" }, [fedEnabledCheck, "Enable server federation"]),
+        el("label", { className: "row-inline" }, ["DM Policy", policySelect]),
+        el("label", { className: "row-inline" }, [contactCardCheck, "Allow Contact Card DMs (pair-scoped)"]),
+        el("div", { className: "row-inline" }, [
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary",
+              disabled: busy,
+              onClick: () => {
+                void this.saveFederationAdminSettings({
+                  federation_enabled: Boolean(fedEnabledCheck.checked),
+                  dm_federation_policy: policySelect.value,
+                  allow_contact_card_dms: Boolean(contactCardCheck.checked),
+                });
+              },
+            },
+            ["Save Settings"],
+          ),
+        ]),
+      ]),
+      el("div", { className: "stack" }, [
+        el("strong", {}, [`Constellation Supernode Hubs (${hubs.length}/5)`]),
+        el("div", { className: "row-inline" }, [
+          urlInput,
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary",
+              disabled: busy || hubs.length >= 5,
+              onClick: () => {
+                void this.addFederationConstellationHub();
+              },
+            },
+            ["Add Hub"],
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "ghost",
+              disabled: busy,
+              onClick: () => {
+                void this.syncFederationConstellationHubs();
+              },
+            },
+            ["Sync All"],
+          ),
+        ]),
+        el("div", { className: "row-inline" }, [
+          el("label", { className: "row-inline" }, [telCheck, "Telemetry"]),
+          el("label", { className: "row-inline" }, [listCheck, "List Publicly"]),
+          el("label", { className: "row-inline" }, [dmsCheck, "Constellation DMs"]),
+        ]),
+        hubs.length
+          ? el(
+              "div",
+              { className: "stack" },
+              hubs.map((hub) => {
+                const hubId = String(hub?.id ?? "");
+                const nid = String(hub?.nexus_id ?? "").slice(0, 12) || "unbootstrapped";
+                const dmsOn = Boolean(hub?.enable_constellation_dms);
+                const telOn = Boolean(hub?.send_telemetry);
+                const listOn = Boolean(hub?.list_publicly);
+                return el("div", { className: "card" }, [
+                  el("div", {}, [
+                    el("strong", {}, [String(hub?.nexus_url ?? "")]),
+                    el("div", { className: "muted" }, [
+                      `ID: ${nid} · mesh peers: ${Number(hub?.endorsed_mesh_peers_count ?? 0)}${hub?.active_failover_url ? ` · failover: ${String(hub.active_failover_url)}` : ""}${hub?.last_error ? ` · err: ${String(hub.last_error)}` : ""}`,
+                    ]),
+                  ]),
+                  el("div", { className: "row-inline" }, [
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "ghost",
+                        disabled: busy,
+                        onClick: () => {
+                          void this.updateFederationConstellationHub(hubId, { enable_constellation_dms: !dmsOn });
+                        },
+                      },
+                      [dmsOn ? "Disable DMs" : "Enable DMs"],
+                    ),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "ghost",
+                        disabled: busy,
+                        onClick: () => {
+                          void this.updateFederationConstellationHub(hubId, { send_telemetry: !telOn });
+                        },
+                      },
+                      [telOn ? "Disable Telemetry" : "Enable Telemetry"],
+                    ),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "ghost",
+                        disabled: busy,
+                        onClick: () => {
+                          void this.updateFederationConstellationHub(hubId, { list_publicly: !listOn });
+                        },
+                      },
+                      [listOn ? "Unlist" : "List Publicly"],
+                    ),
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "danger",
+                        disabled: busy,
+                        onClick: () => {
+                          void this.deleteFederationConstellationHub(hubId);
+                        },
+                      },
+                      ["Remove"],
+                    ),
+                  ]),
+                ]);
+              }),
+            )
+          : el("div", { className: "muted" }, ["No Constellation hubs configured."]),
+      ]),
+      el("div", { className: "row-inline" }, [
+        el("button", { type: "button", onClick: close }, ["Close"]),
+      ]),
+    ];
+  },
 };

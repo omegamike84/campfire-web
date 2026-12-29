@@ -1780,7 +1780,18 @@ export class CampfireApiClient {
     });
   }
 
-  // --- Phase 19: Multi-Nexus Constellation Hubs ---
+  // --- Phase 19/20: Multi-Nexus Constellation Hubs & Federation Settings ---
+  getAdminFederationSettings() {
+    return this.request("/api/v1/admin/federation/settings");
+  }
+
+  updateAdminFederationSettings(payload = {}) {
+    return this.request("/api/v1/admin/federation/settings", {
+      method: "PATCH",
+      body: payload ?? {},
+    });
+  }
+
   listConstellationHubs() {
     return this.request("/api/v1/admin/constellations");
   }

@@ -1874,6 +1874,7 @@ export const viewMethods = {
         this.state.modal === "group_members" ||
         this.state.modal === "ai_agents" ||
         this.state.modal === "campsite" ||
+        this.state.modal === "federation_admin" ||
         this.state.modal === "spark" ||
         this.state.modal === "traces")
     ) {
@@ -2968,6 +2969,11 @@ export const viewMethods = {
           el("button", { type: "button", onClick: close }, ["Close"]),
         ]),
       ];
+    } else if (this.state.modal === "federation_admin") {
+      if (!this.isFederationAdmin()) return null;
+      title = "Federation & Constellation Hubs";
+      cardClass = "modal-card modal-card-wide";
+      body = this.renderFederationAdminModal(close);
     } else if (this.state.modal === "campsite") {
       title = "Explore Campsite";
       cardClass = "modal-card modal-card-wide";
@@ -3369,6 +3375,20 @@ export const viewMethods = {
                 },
               },
               ["Explore"],
+            )
+          : null,
+        this.isFederationAdmin()
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "ghost",
+                "aria-label": "Federation and Constellation Hubs",
+                onClick: () => {
+                  void this.openFederationAdminModal();
+                },
+              },
+              ["Fed / Hubs"],
             )
           : null,
         el("button", { className: "ghost", onClick: () => this.openVerifyModal() }, ["Verify"]),

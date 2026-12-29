@@ -289,6 +289,14 @@ export class CampfireApp {
       verifyError: "",
       themeImportError: "",
       demoMode: false,
+      fedAdminSettings: null,
+      fedAdminHubs: [],
+      fedAdminBusy: false,
+      fedAdminError: "",
+      fedAdminDraftUrl: "",
+      fedAdminDraftTelemetry: false,
+      fedAdminDraftList: false,
+      fedAdminDraftDms: false,
       campsiteSource: "neighborhood", // "neighborhood" | "nexus"
       campsiteView: "map", // "map" | "list"
       campsiteRelayUrl: "",
