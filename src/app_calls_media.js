@@ -659,7 +659,27 @@ export const callsMediaMethods = {
     try {
       mek = await deriveMek(keyInfo.cek, keyInfo.channelId, keyInfo.epoch);
       let joinRes;
-      if (federatedJoin?.passport && federatedJoin?.host_api_base_url) {
+      let livekitUrl = "";
+      let relayOnly = false;
+      let relayIceServers = [];
+      if (federatedJoin?.relay_only || federatedJoin?.proxied_join) {
+        joinRes = { ...(federatedJoin.proxied_join ?? {}) };
+        const wsPath = String(federatedJoin.proxied_ws_path ?? joinRes.proxied_ws_path ?? "").trim();
+        if (!wsPath.startsWith("/api/v1/dms/") || wsPath.split("/").includes("..")) {
+          throw new Error("Relayed federated DM call is missing a valid home WebSocket relay path.");
+        }
+        const rawBase = String(this.api?._baseUrl || globalThis.location?.origin || "").replace(/\/+$/, "");
+        if (rawBase.startsWith("https://")) {
+          livekitUrl = `wss://${rawBase.slice("https://".length)}${wsPath}`;
+        } else if (rawBase.startsWith("http://")) {
+          livekitUrl = `ws://${rawBase.slice("http://".length)}${wsPath}`;
+        } else {
+          throw new Error("Unable to resolve home server WebSocket relay URL.");
+        }
+        relayOnly = true;
+        const rawIce = federatedJoin.relay_ice_servers ?? joinRes.relay_ice_servers;
+        relayIceServers = Array.isArray(rawIce) ? rawIce : [];
+      } else if (federatedJoin?.passport && federatedJoin?.host_api_base_url) {
         const hostBaseUrl = validateFederatedCallHostUrl(
           federatedJoin.host_api_base_url,
           federatedJoin.host_domain,
@@ -674,19 +694,25 @@ export const callsMediaMethods = {
           exchanged.access_token,
           {},
         );
+        livekitUrl = joinRes?.livekit_url || "";
       } else {
         joinRes = await this.api.joinRoom(dmId);
+        livekitUrl = joinRes?.livekit_url || "";
+        relayOnly = Boolean(joinRes?.relay_only);
+        relayIceServers = Array.isArray(joinRes?.relay_ice_servers) ? joinRes.relay_ice_servers : [];
       }
       if (joinRes?.room_snapshot) {
         this.applyRoomSnapshot(dmId, joinRes.room_snapshot);
       }
       const lkRes = await this.livekit.join({
         channelId: dmId,
-        livekitUrl: joinRes?.livekit_url || "",
+        livekitUrl,
         token: joinRes?.token || "",
         roomName: joinRes?.room_name || dmId,
         mode: mode === "video" ? "video" : "audio",
         sframeKeyBytes: mek,
+        relayOnly,
+        relayIceServers,
       });
       if (!lkRes?.ok) {
         this.setNotice("warning", formatFederationError(lkRes?.message || lkRes, "Unable to join DM call media."));
