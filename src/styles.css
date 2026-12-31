@@ -2339,6 +2339,39 @@ button.badge.ai-agent:hover:not(:disabled) {
   margin-top: 0.2rem;
 }
 
+.fed-posture-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 0.55rem;
+}
+
+.fed-posture-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  cursor: pointer;
+}
+
+.fed-posture-card.is-active {
+  border-color: var(--cf-accent);
+  background: var(--cf-bg-elevated, var(--cf-bg-base));
+}
+
+.fed-advanced-overrides {
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  padding: 0.5rem 0.7rem;
+}
+
+.fed-advanced-overrides > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.9em;
+}
+
 .contact-card-copied-label {
   font-size: 0.8em;
   color: var(--cf-success);
@@ -2547,6 +2580,31 @@ button.badge.ai-agent:hover:not(:disabled) {
   font-size: 0.82em;
   text-align: center;
   color: var(--cf-text-primary);
+}
+
+.filtered-requests-box {
+  margin-top: 0.75rem;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid var(--cf-border);
+  border-radius: var(--cf-radius-sm);
+  background: var(--cf-bg-elevated);
+}
+
+.filtered-requests-summary {
+  cursor: pointer;
+}
+
+.filtered-requests-hint {
+  font-size: 0.78em;
+  margin: 0.25rem 0 0.5rem;
+}
+
+.filtered-request-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.45rem 0;
+  border-top: 1px solid var(--cf-border);
 }
 
 

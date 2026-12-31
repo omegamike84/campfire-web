@@ -1772,9 +1772,15 @@ export const viewMethods = {
     const activeMembers = Array.isArray(this.state.channelMembersByChannel[this.state.activeChannelId])
       ? this.state.channelMembersByChannel[this.state.activeChannelId]
       : [];
+    const allFriends = !isGuest && Array.isArray(this.state.friends) ? this.state.friends : [];
+    const mainFriends = allFriends.filter(
+      (f) => !(f.status === "pending_in" && f.is_quarantined),
+    );
+    const filteredFriends = allFriends.filter(
+      (f) => f.status === "pending_in" && f.is_quarantined,
+    );
     return [
-      ...(!isGuest
-        ? this.state.friends.map((f) => {
+      ...mainFriends.map((f) => {
             const handle = formatCanonicalHandle(
               f.handle || f.username,
               f.home_domain || this.state.homeDomain,
@@ -1826,8 +1832,73 @@ export const viewMethods = {
                 ),
               ]),
             ]);
-          })
-        : []),
+          }),
+      filteredFriends.length > 0
+        ? el("details", { className: "filtered-requests-box" }, [
+            el("summary", { className: "section-label filtered-requests-summary" }, [
+              `Filtered Requests (${filteredFriends.length})`,
+            ]),
+            el("div", { className: "muted filtered-requests-hint" }, [
+              "Muted cold requests from unpeered servers (no remote avatar fetches).",
+            ]),
+            ...filteredFriends.map((f) => {
+              const handle = formatCanonicalHandle(
+                f.handle || f.username,
+                f.home_domain || this.state.homeDomain,
+              );
+              const uid = f.id || f.user_id;
+              return el("div", { className: "filtered-request-item" }, [
+                el("div", { className: "member-item-meta" }, [
+                  el("span", { className: "member-handle" }, [handle]),
+                  el("span", { className: "badge" }, [String(f.intro_trust_tier || "unpeered")]),
+                ]),
+                el("div", { className: "row-inline" }, [
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "compact-btn",
+                      onClick: async () => {
+                        await this.api.acceptFriendRequest(uid);
+                        f.status = "accepted";
+                        f.is_quarantined = false;
+                        this.render(RENDER_REGIONS.RIGHT_RAIL);
+                      },
+                    },
+                    ["Accept"],
+                  ),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "compact-btn",
+                      onClick: async () => {
+                        await this.api.removeFriend(uid);
+                        this.state.friends = this.state.friends.filter((item) => item !== f);
+                        this.render(RENDER_REGIONS.RIGHT_RAIL);
+                      },
+                    },
+                    ["Decline"],
+                  ),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      className: "compact-btn danger",
+                      onClick: async () => {
+                        await this.api.blockUser(uid, { reportSpam: true });
+                        this.state.friends = this.state.friends.filter((item) => item !== f);
+                        this.setNotice("success", "Blocked sender and flagged domain as spam.");
+                        this.render(RENDER_REGIONS.RIGHT_RAIL);
+                      },
+                    },
+                    ["Block & Flag Spam"],
+                  ),
+                ]),
+              ]);
+            }),
+          ])
+        : null,
       activeMembers.length > 0
         ? el("div", { className: "section-label" }, ["Visitors in Channel"])
         : null,
@@ -2239,7 +2310,20 @@ export const viewMethods = {
               ],
             ),
             el("div", { className: "muted reachability-help" }, [
-              "Friends only: accepted friends can DM you. Peered servers: members of peered communities can reach you. Constellation & peered servers: members of peered servers and shared Constellation mesh communities can reach you. Message requests: others wait in your request inbox. PQ Contact Card only: requires a valid campfire://contact URI.",
+              "This single control sets both who can start a DM or friend request with you and who can look up your PQ device keys, avatar, and WebFinger profile. Existing mutual friends retain persistent pair leases across policy changes. Friends only / PQ Contact Card only: hidden from unleased servers. Peered servers: visible to explicitly peered communities. Constellation & peered servers: visible to peered and shared Constellation communities. Message requests: visible openly when your server allows it.",
+            ]),
+            el("label", { className: "row-inline" }, [
+              el("input", {
+                type: "checkbox",
+                className: "quarantine-unpeered-checkbox",
+                checked: this.state.quarantineUnpeeredRequests !== false,
+                onChange: (e) => {
+                  void this.updateInboundReachability(this.state.inboundReachability, {
+                    quarantineUnpeeredRequests: Boolean(e.target.checked),
+                  });
+                },
+              }),
+              "Quarantine cold requests from unpeered servers (suppresses notifications & remote avatar fetches)",
             ]),
           ]),
           el("div", { className: "field" }, [

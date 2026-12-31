@@ -46,6 +46,72 @@ import { isPqAvailable, pqSigVerify } from "./crypto.js";
 import { clearMarkdownCache, sanitizeUrl } from "./sanitize.js";
 import { buildPeerWsUrl, CampfireWsClient } from "./ws.js";
 
+export const FEDERATION_POSTURES = Object.freeze([
+  Object.freeze({
+    id: "isolated",
+    label: "Isolated Hearth",
+    badge: "",
+    description: "Local members only. Disables all cross-server federation, DMs, and lookups.",
+    patch: Object.freeze({
+      federation_enabled: false,
+      dm_federation_policy: "local_only",
+      allow_contact_card_dms: false,
+      default_federation_discoverability: "leases_only",
+    }),
+  }),
+  Object.freeze({
+    id: "peered_cards",
+    label: "Peered + Contact Cards",
+    badge: "Recommended",
+    description: "Explicitly peered servers plus single-use PQ Contact Cards. Mutual friends keep persistent leases.",
+    patch: Object.freeze({
+      federation_enabled: true,
+      dm_federation_policy: "peered_only",
+      allow_contact_card_dms: true,
+      default_federation_discoverability: "leases_only",
+    }),
+  }),
+  Object.freeze({
+    id: "constellation",
+    label: "Constellation Vouched",
+    badge: "",
+    description: "Peered servers, Contact Cards, and shared Constellation hubs. Existing friendships survive hub outages.",
+    patch: Object.freeze({
+      federation_enabled: true,
+      dm_federation_policy: "constellation",
+      allow_contact_card_dms: true,
+      default_federation_discoverability: "constellation",
+    }),
+  }),
+  Object.freeze({
+    id: "open",
+    label: "Open Federation",
+    badge: "",
+    description: "Any verified non-blocked Campfire server, plus peered servers and Contact Cards.",
+    patch: Object.freeze({
+      federation_enabled: true,
+      dm_federation_policy: "open",
+      allow_contact_card_dms: true,
+      default_federation_discoverability: "anyone",
+    }),
+  }),
+]);
+
+export function deriveFederationPosture(settings = {}, fallback = {}) {
+  const enabled = settings?.federation_enabled ?? fallback?.federation_enabled ?? true;
+  if (!enabled) return "isolated";
+  const policy = String(settings?.dm_federation_policy ?? fallback?.dm_federation_policy ?? "peered_only").toLowerCase();
+  if (policy === "local_only") return "isolated";
+  if (policy === "constellation") return "constellation";
+  if (policy === "open") return "open";
+  return "peered_cards";
+}
+
+export function federationPosturePatch(postureId) {
+  const found = FEDERATION_POSTURES.find((p) => p.id === postureId) ?? FEDERATION_POSTURES[1];
+  return { ...found.patch };
+}
+
 export const federationDiscoveryMethods = {
   // --- Phase 14: Diegetic Portals, Party Travel, Squad Whisper, Reachability & Contact Cards ---
   _getChannelPortals(channelId) {
@@ -324,20 +390,38 @@ export const federationDiscoveryMethods = {
     return true;
   },
 
-  async updateInboundReachability(mode) {
+  async updateInboundReachability(mode, opts = {}) {
     const normalized = normalizeReachabilityMode(mode);
     const prev = this.state.inboundReachability;
+    const prevQ = this.state.quarantineUnpeeredRequests !== false;
+    const hasQ =
+      opts &&
+      typeof opts === "object" &&
+      (opts.quarantineUnpeeredRequests !== undefined ||
+        opts.quarantine_unpeered_requests !== undefined);
+    const nextQ = hasQ
+      ? Boolean(
+          opts.quarantine_unpeered_requests !== undefined
+            ? opts.quarantine_unpeered_requests
+            : opts.quarantineUnpeeredRequests,
+        )
+      : prevQ;
     this.state.inboundReachability = normalized;
+    this.state.quarantineUnpeeredRequests = nextQ;
     this.render(RENDER_REGIONS.MODAL);
     if (this.state.demoMode || typeof this.api.updateMyReachability !== "function") {
       return normalized;
     }
     try {
-      await this.api.updateMyReachability(normalized);
+      await this.api.updateMyReachability(
+        normalized,
+        hasQ ? { quarantine_unpeered_requests: nextQ } : undefined,
+      );
       this.setNotice("success", `Inbound reachability set to ${normalized.replace(/_/g, " ")}.`);
       return normalized;
     } catch (err) {
       this.state.inboundReachability = prev;
+      this.state.quarantineUnpeeredRequests = prevQ;
       this.setNotice("danger", err?.message || "Failed to update reachability.");
       this.render(RENDER_REGIONS.MODAL);
       return prev;
@@ -1889,12 +1973,16 @@ export const federationDiscoveryMethods = {
     this.state.fedAdminError = "";
     this.render(RENDER_REGIONS.MODAL);
     try {
-      const [settings, hubs] = await Promise.all([
+      const [settings, hubs, spamSignals] = await Promise.all([
         this.api.getAdminFederationSettings(),
         this.api.listConstellationHubs(),
+        typeof this.api.listFederationSpamSignals === "function"
+          ? this.api.listFederationSpamSignals().catch(() => [])
+          : Promise.resolve([]),
       ]);
       this.state.fedAdminSettings = settings && typeof settings === "object" ? settings : null;
       this.state.fedAdminHubs = Array.isArray(hubs) ? hubs : [];
+      this.state.fedAdminSpamSignals = Array.isArray(spamSignals) ? spamSignals : [];
     } catch (err) {
       this.state.fedAdminError = formatFederationError(err, "Failed loading Federation & Constellation settings.");
     } finally {
@@ -1944,8 +2032,12 @@ export const federationDiscoveryMethods = {
         list_publicly: Boolean(this.state.fedAdminDraftList),
         enable_constellation_dms: Boolean(this.state.fedAdminDraftDms),
         bootstrap: true,
+        ...(String(this.state.fedAdminDraftInvite ?? "").trim()
+          ? { invite_token: String(this.state.fedAdminDraftInvite).trim() }
+          : {}),
       });
       this.state.fedAdminDraftUrl = "";
+      this.state.fedAdminDraftInvite = "";
       this.setNotice("success", "Constellation hub added.");
       await this.refreshFederationAdminData();
     } catch (err) {
@@ -2008,6 +2100,10 @@ export const federationDiscoveryMethods = {
     const s = this.state.fedAdminSettings ?? {};
     const hubs = Array.isArray(this.state.fedAdminHubs) ? this.state.fedAdminHubs : [];
     const busy = Boolean(this.state.fedAdminBusy);
+    const currentPosture = deriveFederationPosture(s, {
+      federation_enabled: this.state.federationEnabled,
+      dm_federation_policy: this.state.dmFederationPolicy,
+    });
     const fedEnabledCheck = el("input", {
       type: "checkbox",
       checked: Boolean(s.federation_enabled ?? this.state.federationEnabled),
@@ -2025,11 +2121,70 @@ export const federationDiscoveryMethods = {
         el("option", { value: val, selected: String(s.dm_federation_policy ?? this.state.dmFederationPolicy) === val }, [label]),
       ),
     );
+    const discSelect = el(
+      "select",
+      { disabled: busy },
+      [
+        ["leases_only", "Leases & Peers Only"],
+        ["constellation", "Constellation Hubs"],
+        ["anyone", "Anyone (Open)"],
+      ].map(([val, label]) =>
+        el("option", { value: val, selected: String(s.default_federation_discoverability ?? "leases_only") === val }, [label]),
+      ),
+    );
     const contactCardCheck = el("input", {
       type: "checkbox",
       checked: Boolean(s.allow_contact_card_dms),
       disabled: busy,
     });
+    const nexusFallbackCheck = el("input", {
+      type: "checkbox",
+      checked: Boolean(s.allow_nexus_domain_fallback),
+      disabled: busy,
+    });
+    const minAgeInput = el("input", {
+      type: "number",
+      min: "0",
+      max: "720",
+      value: String(s.min_constellation_domain_age_hours ?? 0),
+      disabled: busy,
+    });
+    const powBitsInput = el("input", {
+      type: "number",
+      min: "0",
+      max: "24",
+      value: String(s.s2s_intro_pow_difficulty_bits ?? 0),
+      disabled: busy,
+    });
+    const powModeSelect = el(
+      "select",
+      { disabled: busy },
+      [
+        ["fixed", "Fixed"],
+        ["auto", "Auto (High Load)"],
+      ].map(([val, label]) =>
+        el("option", { value: val, selected: String(s.s2s_intro_pow_mode ?? "fixed") === val }, [label]),
+      ),
+    );
+    const breakerInput = el("input", {
+      type: "number",
+      min: "0",
+      max: "100",
+      value: String(s.spam_circuit_breaker_unique_users ?? 3),
+      disabled: busy,
+    });
+    const inviteInput = el("input", {
+      type: "password",
+      placeholder: "Optional invite token (cfnx_...)",
+      value: String(this.state.fedAdminDraftInvite ?? ""),
+      disabled: busy,
+      onInput: (e) => {
+        this.state.fedAdminDraftInvite = e.target.value;
+      },
+    });
+    const spamSignals = Array.isArray(this.state.fedAdminSpamSignals)
+      ? this.state.fedAdminSpamSignals
+      : [];
     const urlInput = el("input", {
       type: "url",
       placeholder: "https://constellation.example",
@@ -2066,10 +2221,55 @@ export const federationDiscoveryMethods = {
         ? el("div", { className: "notice danger", role: "alert" }, [this.state.fedAdminError])
         : null,
       el("div", { className: "stack" }, [
-        el("strong", {}, ["Federation Settings"]),
-        el("label", { className: "row-inline" }, [fedEnabledCheck, "Enable server federation"]),
-        el("label", { className: "row-inline" }, ["DM Policy", policySelect]),
-        el("label", { className: "row-inline" }, [contactCardCheck, "Allow Contact Card DMs (pair-scoped)"]),
+        el("strong", {}, ["Federation Posture"]),
+        el(
+          "div",
+          { className: "fed-posture-grid", role: "radiogroup", "aria-label": "Server federation posture" },
+          FEDERATION_POSTURES.map((opt) => {
+            const active = currentPosture === opt.id;
+            return el(
+              "label",
+              { className: active ? "fed-posture-card is-active" : "fed-posture-card" },
+              [
+                el("div", { className: "row-inline" }, [
+                  el("input", {
+                    type: "radio",
+                    name: "web-fed-posture",
+                    value: opt.id,
+                    checked: active,
+                    disabled: busy,
+                    onChange: () => {
+                      const patch = federationPosturePatch(opt.id);
+                      this.state.fedAdminSettings = { ...s, ...patch };
+                      fedEnabledCheck.checked = patch.federation_enabled;
+                      policySelect.value = patch.dm_federation_policy;
+                      contactCardCheck.checked = patch.allow_contact_card_dms;
+                      discSelect.value = patch.default_federation_discoverability;
+                      this.render(RENDER_REGIONS.MODAL);
+                    },
+                  }),
+                  el("strong", {}, [opt.label]),
+                  opt.badge ? el("span", { className: "pill" }, [opt.badge]) : null,
+                ]),
+                el("div", { className: "muted" }, [opt.description]),
+              ],
+            );
+          }),
+        ),
+        el("details", { className: "fed-advanced-overrides" }, [
+          el("summary", {}, ["Advanced Policy Overrides"]),
+          el("div", { className: "stack" }, [
+            el("label", { className: "row-inline" }, [fedEnabledCheck, "Enable server federation"]),
+            el("label", { className: "row-inline" }, ["DM Policy", policySelect]),
+            el("label", { className: "row-inline" }, ["Discoverability Ceiling", discSelect]),
+            el("label", { className: "row-inline" }, [contactCardCheck, "Allow PQ Contact Card introductions"]),
+            el("label", { className: "row-inline" }, [nexusFallbackCheck, "Allow Nexus /resolve fallback for DNS domains"]),
+            el("label", { className: "row-inline" }, ["Min domain age (hours)", minAgeInput]),
+            el("label", { className: "row-inline" }, ["Intro PoW bits (0 or 16–24)", powBitsInput]),
+            el("label", { className: "row-inline" }, ["Intro PoW mode", powModeSelect]),
+            el("label", { className: "row-inline" }, ["Spam circuit breaker (users / 24h)", breakerInput]),
+          ]),
+        ]),
         el("div", { className: "row-inline" }, [
           el(
             "button",
@@ -2078,10 +2278,17 @@ export const federationDiscoveryMethods = {
               className: "primary",
               disabled: busy,
               onClick: () => {
+                const rawBits = Number(powBitsInput.value) || 0;
                 void this.saveFederationAdminSettings({
                   federation_enabled: Boolean(fedEnabledCheck.checked),
                   dm_federation_policy: policySelect.value,
                   allow_contact_card_dms: Boolean(contactCardCheck.checked),
+                  default_federation_discoverability: discSelect.value,
+                  allow_nexus_domain_fallback: Boolean(nexusFallbackCheck.checked),
+                  min_constellation_domain_age_hours: Math.max(0, Math.min(720, Number(minAgeInput.value) || 0)),
+                  s2s_intro_pow_difficulty_bits: rawBits === 0 ? 0 : Math.max(16, Math.min(24, rawBits)),
+                  s2s_intro_pow_mode: powModeSelect.value === "auto" ? "auto" : "fixed",
+                  spam_circuit_breaker_unique_users: Math.max(0, Math.min(100, Number(breakerInput.value) || 0)),
                 });
               },
             },
@@ -2093,6 +2300,7 @@ export const federationDiscoveryMethods = {
         el("strong", {}, [`Constellation Supernode Hubs (${hubs.length}/5)`]),
         el("div", { className: "row-inline" }, [
           urlInput,
+          inviteInput,
           el(
             "button",
             {
@@ -2194,6 +2402,53 @@ export const federationDiscoveryMethods = {
               }),
             )
           : el("div", { className: "muted" }, ["No Constellation hubs configured."]),
+      ]),
+      el("div", { className: "stack" }, [
+        el("strong", {}, ["Flagged Spam Domains"]),
+        spamSignals.length
+          ? el(
+              "div",
+              { className: "stack" },
+              spamSignals.map((sig) =>
+                el("div", { className: "card" }, [
+                  el("div", {}, [
+                    el("strong", {}, [String(sig?.origin_domain ?? "")]),
+                    el("div", { className: "muted" }, [
+                      `${Number(sig?.unique_reporters_24h ?? 0)} flags (24h) · ${sig?.is_blocked ? "Auto-blocked" : "Active"}`,
+                    ]),
+                  ]),
+                  el("div", { className: "row-inline" }, [
+                    el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "danger",
+                        disabled: busy,
+                        onClick: async () => {
+                          if (typeof this.api.reportSpamDomainToNexus !== "function") return;
+                          this.state.fedAdminBusy = true;
+                          this.render(RENDER_REGIONS.MODAL);
+                          try {
+                            await this.api.reportSpamDomainToNexus(String(sig?.origin_domain ?? ""), {
+                              reason: "spam",
+                              ...(sig?.issuer_nexus_url ? { nexus_url: String(sig.issuer_nexus_url) } : {}),
+                            });
+                            this.setNotice("success", `Submitted abuse report for ${String(sig?.origin_domain ?? "")}.`);
+                          } catch (err) {
+                            this.state.fedAdminError = formatFederationError(err, "Failed submitting abuse report to Nexus.");
+                          } finally {
+                            this.state.fedAdminBusy = false;
+                            this.render(RENDER_REGIONS.MODAL);
+                          }
+                        },
+                      },
+                      ["Submit Abuse Report to Issuing Nexus"],
+                    ),
+                  ]),
+                ]),
+              ),
+            )
+          : el("div", { className: "muted" }, ["No domains have been flagged for spam."]),
       ]),
       el("div", { className: "row-inline" }, [
         el("button", { type: "button", onClick: close }, ["Close"]),

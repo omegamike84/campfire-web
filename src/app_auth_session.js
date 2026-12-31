@@ -1791,6 +1791,9 @@ export const authSessionMethods = {
                 status: res?.status || "accepted",
                 presence: res?.presence || "offline",
                 isBot: Boolean(res?.is_bot),
+                intro_trust_tier: res?.intro_trust_tier ? String(res.intro_trust_tier) : "local",
+                is_quarantined: Boolean(res?.is_quarantined),
+                issuer_nexus_id: res?.issuer_nexus_id ? String(res.issuer_nexus_id) : null,
               };
             });
             if (sawActivity) {
@@ -1996,6 +1999,7 @@ export const authSessionMethods = {
     this.state.rekeyChannelId = null;
     this.state.replyToId = null;
     this.state.inboundReachability = "friends_only";
+    this.state.quarantineUnpeeredRequests = true;
     this.state.contactCards = [];
     this.state.contactCardDraftLabel = "";
     this.state.contactCardDraftMaxUses = "10";

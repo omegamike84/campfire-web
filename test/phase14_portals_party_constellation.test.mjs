@@ -770,7 +770,7 @@ test("Portal warmth, Party Travel state, WS events, room_snapshot hydration, and
     app._patchModal();
     const modalText = collectText(app._shell.modalHost);
     assert.match(modalText, /Inbound Reachability & PQ Contact Cards/);
-    assert.match(modalText, /Friends only: accepted friends can DM you/);
+    assert.match(modalText, /Friends only \/ PQ Contact Card only: hidden from unleased servers/);
     assert.equal(modalText.includes(validCardUri), true);
     assert.equal(findByClass(app._shell.modalHost, "reachability-select").length, 1);
     assert.equal(findByClass(app._shell.modalHost, "contact-card-copy-btn").length, 1);

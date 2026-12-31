@@ -862,10 +862,12 @@ export class CampfireApiClient {
     });
   }
 
-  blockUser(peerUserId) {
-    return this.request(`/api/v1/friends/${encodeURIComponent(peerUserId)}/block`, {
-      method: "POST",
-    });
+  blockUser(peerUserId, opts = {}) {
+    const reqOpts = { method: "POST" };
+    if (opts && opts.reportSpam) {
+      reqOpts.body = { report_spam: true };
+    }
+    return this.request(`/api/v1/friends/${encodeURIComponent(peerUserId)}/block`, reqOpts);
   }
 
   unblockUser(peerUserId) {
@@ -1438,7 +1440,7 @@ export class CampfireApiClient {
     return this.request(qs ? `${base}?${qs}` : base);
   }
 
-  updateMyReachability(inboundReachability) {
+  updateMyReachability(inboundReachability, opts = null) {
     const mode = String(inboundReachability ?? "").trim().toLowerCase();
     const allowed = new Set([
       "friends_only",
@@ -1453,9 +1455,17 @@ export class CampfireApiClient {
         { code: "invalid_reachability" },
       );
     }
+    const body = { inbound_reachability: mode };
+    if (opts && typeof opts === "object") {
+      if (opts.quarantine_unpeered_requests !== undefined) {
+        body.quarantine_unpeered_requests = Boolean(opts.quarantine_unpeered_requests);
+      } else if (opts.quarantineUnpeeredRequests !== undefined) {
+        body.quarantine_unpeered_requests = Boolean(opts.quarantineUnpeeredRequests);
+      }
+    }
     return this.request("/api/v1/users/me/reachability", {
       method: "PUT",
-      body: { inbound_reachability: mode },
+      body,
     });
   }
 
@@ -1797,15 +1807,20 @@ export class CampfireApiClient {
   }
 
   addConstellationHub(payload = {}) {
+    const body = {
+      nexus_url: String(payload?.nexus_url ?? "").trim(),
+      send_telemetry: Boolean(payload?.send_telemetry),
+      list_publicly: Boolean(payload?.list_publicly),
+      enable_constellation_dms: Boolean(payload?.enable_constellation_dms),
+      bootstrap: payload?.bootstrap !== false,
+    };
+    const inviteTok = String(payload?.invite_token ?? "").trim();
+    if (inviteTok) {
+      body.invite_token = inviteTok;
+    }
     return this.request("/api/v1/admin/constellations", {
       method: "POST",
-      body: {
-        nexus_url: String(payload?.nexus_url ?? "").trim(),
-        send_telemetry: Boolean(payload?.send_telemetry),
-        list_publicly: Boolean(payload?.list_publicly),
-        enable_constellation_dms: Boolean(payload?.enable_constellation_dms),
-        bootstrap: payload?.bootstrap !== false,
-      },
+      body,
     });
   }
 
@@ -1824,5 +1839,23 @@ export class CampfireApiClient {
 
   syncConstellationHubs() {
     return this.request("/api/v1/admin/constellations/sync", { method: "POST" });
+  }
+
+  listFederationSpamSignals() {
+    return this.request("/api/v1/admin/federation/spam-signals");
+  }
+
+  reportSpamDomainToNexus(domain, payload = {}) {
+    const body = {
+      reason: String(payload?.reason ?? "spam").trim() || "spam",
+      details: String(payload?.details ?? "").trim(),
+    };
+    if (payload?.nexus_url) {
+      body.nexus_url = String(payload.nexus_url).trim();
+    }
+    return this.request(
+      `/api/v1/admin/federation/spam-signals/${encodeURIComponent(String(domain))}/report-nexus`,
+      { method: "POST", body },
+    );
   }
 }

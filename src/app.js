@@ -379,6 +379,7 @@ export class CampfireApp {
       rekeyChannelId: null,
       replyToId: null,
       inboundReachability: "friends_only",
+      quarantineUnpeeredRequests: true,
       contactCards: [],
       contactCardDraftLabel: "",
       contactCardDraftMaxUses: "10",
